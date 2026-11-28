@@ -12,6 +12,7 @@ import type { DmxOutput } from '../../shared/schema'
 import type { MainContext, SliceRegister } from '../context'
 import { attachBleChooser, type BleChooser } from './bleChooser'
 import { BleCommandSender } from './bleCommands'
+import { enableWebBluetooth } from './bluetoothSwitches'
 import { loadOrCreateCid } from './cid'
 import type { DriverContext, DriverFactory } from './driver'
 import { openEnttec } from './enttec'
@@ -23,6 +24,14 @@ import { LightingService } from './service'
 import { listIpv4Interfaces, openArtNet, openSacn } from './udp'
 
 export const SACN_SOURCE_NAME = 'Cue Control'
+
+/**
+ * Called by the bootstrap before app 'ready': Chromium switches only take effect then. Enables
+ * Web Bluetooth (needed on Linux) and navigator.bluetooth.getDevices(); see bluetoothSwitches.ts.
+ */
+export function preReady(): void {
+  enableWebBluetooth(app.commandLine)
+}
 
 export function createDriverFactory(cid: () => Promise<Uint8Array>): DriverFactory {
   return async (output: DmxOutput, ctx: DriverContext) => {

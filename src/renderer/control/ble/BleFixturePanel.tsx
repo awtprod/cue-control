@@ -31,6 +31,7 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
   const light = snap.lights[fixtureId]
   const chooser = snap.chooser?.fixtureId === fixtureId ? snap.chooser : null
   const connection = light?.connection ?? 'disconnected'
+  const noAdapter = snap.availability === 'unavailable'
 
   const run = (how: 'choose' | 'reselect') => {
     if (bridge === null) return
@@ -55,9 +56,18 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
       {snapshot === null ? (
         <p className="ble-panel__message">The Bluetooth bridge is not running in this window.</p>
       ) : !snap.supported ? (
-        <p className="ble-panel__message">Web Bluetooth is not available in this window.</p>
+        <p className="ble-panel__message" data-testid="ble-availability">
+          {snap.availabilityMessage ?? 'Web Bluetooth is not available in this window.'}
+        </p>
       ) : (
         <>
+          {snap.availability === 'checking' ? (
+            <p className="ble-panel__note" data-testid="ble-availability">Checking for a Bluetooth adapter…</p>
+          ) : snap.availabilityMessage !== null ? (
+            <p className="ble-panel__message ble-panel__message--error" data-testid="ble-availability">
+              {snap.availabilityMessage}
+            </p>
+          ) : null}
           <dl className="ble-panel__facts">
             <dt>Device</dt>
             <dd>{light?.deviceName ?? 'None chosen'}</dd>
@@ -70,11 +80,11 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
 
           <div className="ble-panel__actions">
             {light?.needsReselect ? (
-              <button type="button" className="ble-panel__primary" onClick={() => run('reselect')} disabled={chooser !== null} data-testid="ble-reselect">
+              <button type="button" className="ble-panel__primary" onClick={() => run('reselect')} disabled={chooser !== null || noAdapter} data-testid="ble-reselect">
                 Re-select {light.deviceName}
               </button>
             ) : null}
-            <button type="button" onClick={() => run('choose')} disabled={chooser !== null}>
+            <button type="button" onClick={() => run('choose')} disabled={chooser !== null || noAdapter}>
               {light?.hasDevice || light?.needsReselect ? 'Choose another device…' : 'Choose device…'}
             </button>
             {light?.hasDevice && connection !== 'connected' && connection !== 'connecting' ? (

@@ -16,6 +16,11 @@ export const CONNECT_TIMEOUT_MS = 10_000
 export const MAX_RECONNECT_ATTEMPTS = 5
 export const MAX_RECONNECT_DELAY_MS = 16_000
 export const TEST_FLASH_MS = 600
+export const AVAILABILITY_TIMEOUT_MS = 3_000
+/** The main-side chooser gives up after 60 s; this is the outer bound on requestDevice(). */
+export const REQUEST_TIMEOUT_MS = 70_000
+export const NO_ADAPTER_MESSAGE = 'No Bluetooth adapter available on this computer.'
+export const NOT_SUPPORTED_MESSAGE = 'Web Bluetooth is not available in this window.'
 /** A failed write re-applies the latest state after 250 ms, doubling up to 4 s, at most this many times per link. */
 export const MAX_WRITE_RETRIES = 6
 export const WRITE_RETRY_MS = 250
@@ -51,8 +56,14 @@ export interface ChooserView {
   preselect: string | null
 }
 
+export type BleAvailability = 'checking' | 'available' | 'unavailable' | 'unknown'
+
 export interface BridgeSnapshot {
   supported: boolean
+  /** From navigator.bluetooth.getAvailability(): 'unavailable' = no Bluetooth adapter. */
+  availability: BleAvailability
+  /** For people: why Bluetooth cannot be used, null when it can (or while checking). */
+  availabilityMessage: string | null
   lights: Readonly<Record<string, LightView>>
   chooser: ChooserView | null
 }
@@ -110,18 +121,62 @@ export class BleBridge {
   private readonly listeners = new Set<() => void>()
   private unsubscribe: Array<() => void> = []
   private stopped = false
+  private availability: BleAvailability = 'checking'
+  private availabilityMessage: string | null = null
 
   constructor(
     private readonly api: BridgeApi,
     private readonly bluetooth: BluetoothLike | null,
     private readonly clock: QueueClock,
   ) {
-    this.snapshot = { supported: bluetooth !== null, lights: {}, chooser: null }
+    if (bluetooth === null) {
+      this.availability = 'unavailable'
+      this.availabilityMessage = NOT_SUPPORTED_MESSAGE
+    }
+    this.snapshot = { supported: bluetooth !== null, availability: this.availability, availabilityMessage: this.availabilityMessage, lights: {}, chooser: null }
   }
 
   start(): void {
     this.unsubscribe.push(this.api.on('ble.command', (cmd) => this.onCommand(cmd)))
     this.unsubscribe.push(this.api.on('ble.devices', (list) => this.onDevices(list)))
+    const bt = this.bluetooth
+    if (bt?.addEventListener && bt.removeEventListener) {
+      const listener = (event: Event) => {
+        const value = (event as Event & { value?: unknown }).value
+        if (typeof value === 'boolean') this.setAvailability(value ? 'available' : 'unavailable')
+      }
+      bt.addEventListener('availabilitychanged', listener)
+      this.unsubscribe.push(() => bt.removeEventListener?.('availabilitychanged', listener))
+    }
+    void this.checkAvailability()
+  }
+
+  /** Ask getAvailability(), bounded; the answer lands in the snapshot. */
+  private async checkAvailability(): Promise<BleAvailability> {
+    const bt = this.bluetooth
+    if (bt === null) return this.availability
+    if (!bt.getAvailability) {
+      this.setAvailability('unknown', null)
+      return this.availability
+    }
+    try {
+      const available = await withTimeout(bt.getAvailability(), AVAILABILITY_TIMEOUT_MS, this.clock, 'Checking for a Bluetooth adapter')
+      this.setAvailability(available ? 'available' : 'unavailable')
+    } catch (err) {
+      const why = err instanceof Error && /took longer than/.test(err.message)
+        ? `Could not find out whether this computer has a Bluetooth adapter: the system did not answer within ${AVAILABILITY_TIMEOUT_MS / 1000} s.`
+        : `Could not find out whether this computer has a Bluetooth adapter: ${message(err)}`
+      this.setAvailability('unknown', why)
+    }
+    return this.availability
+  }
+
+  private setAvailability(a: BleAvailability, msg?: string | null): void {
+    const text = msg !== undefined ? msg : a === 'unavailable' ? NO_ADAPTER_MESSAGE : null
+    if (this.stopped || (this.availability === a && this.availabilityMessage === text)) return
+    this.availability = a
+    this.availabilityMessage = text
+    this.notify()
   }
 
   stop(): void {
@@ -159,22 +214,42 @@ export class BleBridge {
   }
 
   private async request(fixtureId: string, preselect: string | null): Promise<string | null> {
-    if (this.bluetooth === null) throw new Error('Web Bluetooth is not available in this window.')
+    const bt = this.bluetooth
+    if (bt === null) throw new Error(NOT_SUPPORTED_MESSAGE)
     const light = this.light(fixtureId)
     this.chooser = { fixtureId, requestId: null, devices: [], preselect }
     this.notify()
+    // Re-check availability every time (an adapter may have appeared since start). requestDevice()
+    // runs straight away inside the operator's click unless no adapter was seen; then it waits for
+    // the (fast) re-check, well within the click's transient user activation.
+    const availability = this.checkAvailability()
     let device: BleDevice
     try {
-      device = await this.bluetooth.requestDevice(
-        preselect !== null
-          ? { filters: [{ name: preselect }], optionalServices: [NEEWER_SERVICE_UUID] }
-          : { acceptAllDevices: true, optionalServices: [NEEWER_SERVICE_UUID] },
+      if (this.availability === 'unavailable' && (await availability) === 'unavailable') throw new Error(NO_ADAPTER_MESSAGE)
+      device = await withTimeout(
+        bt.requestDevice(
+          preselect !== null
+            ? { filters: [{ name: preselect }], optionalServices: [NEEWER_SERVICE_UUID] }
+            : { acceptAllDevices: true, optionalServices: [NEEWER_SERVICE_UUID] },
+        ),
+        REQUEST_TIMEOUT_MS,
+        this.clock,
+        'The Bluetooth device chooser',
       )
     } catch (err) {
       if (this.chooser?.fixtureId === fixtureId) this.chooser = null
       this.notify()
-      if (err instanceof Error && err.name === 'NotFoundError') return null // cancelled
-      throw err
+      const name = err instanceof Error ? err.name : ''
+      const text = message(err)
+      if (text === NO_ADAPTER_MESSAGE) throw err
+      if (name === 'NotFoundError' && /adapter/i.test(text)) {
+        this.setAvailability('unavailable')
+        throw new Error(NO_ADAPTER_MESSAGE, { cause: err })
+      }
+      if (name === 'NotFoundError') return null // the operator cancelled, or nothing was found
+      if (name === 'NotAllowedError' || name === 'SecurityError') throw new Error(`Bluetooth was not allowed: ${text}`, { cause: err })
+      if (/took longer than/.test(text)) throw new Error(`The Bluetooth device chooser did not answer within ${REQUEST_TIMEOUT_MS / 1000} s.`, { cause: err })
+      throw new Error(`Could not choose a Bluetooth device: ${text}`, { cause: err })
     }
     if (this.chooser?.fixtureId === fixtureId) this.chooser = null
     this.bind(light, device)
@@ -564,7 +639,13 @@ export class BleBridge {
         ]
       }),
     )
-    this.snapshot = { supported: this.bluetooth !== null, lights, chooser: this.chooser }
+    this.snapshot = {
+      supported: this.bluetooth !== null,
+      availability: this.availability,
+      availabilityMessage: this.availabilityMessage,
+      lights,
+      chooser: this.chooser,
+    }
     for (const listener of this.listeners) {
       try {
         listener()

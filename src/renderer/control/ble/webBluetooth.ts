@@ -33,6 +33,11 @@ export interface RequestDeviceOptions {
 
 export interface BluetoothLike {
   requestDevice(options: RequestDeviceOptions): Promise<BleDevice>
+  /** Whether the computer has a usable Bluetooth adapter (false without one). */
+  getAvailability?(): Promise<boolean>
+  /** navigator.bluetooth is an EventTarget: 'availabilitychanged' carries `value: boolean`. */
+  addEventListener?(type: 'availabilitychanged', listener: (event: Event) => void): void
+  removeEventListener?(type: 'availabilitychanged', listener: (event: Event) => void): void
   /** Devices this origin was already granted. Only in Chromium with the new permissions backend. */
   getDevices?(): Promise<BleDevice[]>
 }

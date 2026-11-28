@@ -10,7 +10,7 @@ import { showPathFromArgs } from './args'
 import { Emitter, type MainContext, type SliceRegister } from './context'
 import { createEngine } from './engine'
 import { createTypedIpc } from './ipc'
-import { register as registerLighting } from './lighting'
+import { preReady as lightingPreReady, register as registerLighting } from './lighting'
 import { createLogger } from './logger'
 import { register as registerMedia } from './media'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
@@ -25,6 +25,7 @@ const SHUTDOWN_BUDGET_MS = 3_000
 const log = createLogger('main')
 
 // Must happen before 'ready'.
+lightingPreReady() // Chromium switches for Web Bluetooth
 protocol.registerSchemesAsPrivileged([
   { scheme: MEDIA_SCHEME, privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } },
 ])

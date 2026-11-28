@@ -37,7 +37,7 @@ export function getBleBridge(): BleBridge | null {
   return current
 }
 
-export const NOT_RUNNING: BridgeSnapshot = Object.freeze({ supported: false, lights: {}, chooser: null })
+export const NOT_RUNNING: BridgeSnapshot = Object.freeze({ supported: false, availability: 'unknown', availabilityMessage: null, lights: {}, chooser: null })
 
 export function subscribeBleBridge(listener: () => void): () => void {
   storeListeners.add(listener)

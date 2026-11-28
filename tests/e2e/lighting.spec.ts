@@ -86,6 +86,19 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   const ports = await page.evaluate(() => (window as unknown as CueWindow).cue.invoke('system.serialPorts'))
   expect(Array.isArray(ports)).toBe(true)
   for (const p of ports) expect(typeof p.label).toBe('string')
+  // Web Bluetooth exists in the control page (the bootstrap's preReady() switches), and its
+  // availability answers within a bounded time (false on a machine without an adapter).
+  const bt = await page.evaluate(async () => {
+    const b = (navigator as Navigator & { bluetooth?: { getDevices?: unknown; getAvailability?: () => Promise<boolean> } }).bluetooth
+    const t0 = performance.now()
+    const available = b?.getAvailability
+      ? await Promise.race([b.getAvailability(), new Promise<string>((r) => setTimeout(() => r('no answer'), 5_000))])
+      : 'missing'
+    return { bluetooth: typeof b, getDevices: typeof b?.getDevices, available, ms: performance.now() - t0 }
+  })
+  expect(bt).toMatchObject({ bluetooth: 'object', getDevices: 'function' })
+  expect(typeof bt.available).toBe('boolean')
+  expect(bt.ms).toBeLessThan(5_000)
   // system.networkInterfaces lists IPv4 interfaces, loopback included.
   const nics = await page.evaluate(() => (window as unknown as CueWindow).cue.invoke('system.networkInterfaces'))
   expect(nics.find((n) => n.address === '127.0.0.1')).toMatchObject({ netmask: '255.0.0.0', broadcast: '127.255.255.255', internal: true })
