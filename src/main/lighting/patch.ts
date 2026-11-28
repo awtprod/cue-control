@@ -47,34 +47,55 @@ export interface Patch {
  */
 export function buildPatch(show: Pick<Show, 'lighting'>): Patch {
   const outputIds = show.lighting.outputs.map((o) => o.id)
-  const outputs = new Set(outputIds)
+  const outputNames = new Map(show.lighting.outputs.map((o) => [o.id, o.name.trim() || o.id]))
+  const fixtureNames = new Map(show.lighting.fixtures.map((f) => [f.id, f.name.trim() || f.id]))
+  const nameOf = (id: string) => fixtureNames.get(id) ?? id
   const fixtures: PatchedFixture[] = []
   const problems: PatchProblem[] = []
   /** outputId -> channel index -> fixture id that last claimed it. */
   const owners = new Map<string, Array<string | undefined>>()
+  const problem = (p: Partial<PatchProblem> & Pick<PatchProblem, 'kind' | 'fixtureId' | 'message'>): PatchProblem => ({
+    otherFixtureId: null,
+    outputId: null,
+    profileId: null,
+    firstChannel: null,
+    lastChannel: null,
+    overlapRole: null,
+    ...p,
+  })
 
   for (const fixture of show.lighting.fixtures) {
     if (fixture.kind !== 'dmx') continue
-    if (!outputs.has(fixture.outputId)) {
-      problems.push({ fixtureId: fixture.id, message: `Patched to output "${fixture.outputId}", which does not exist; not output.` })
+    const name = nameOf(fixture.id)
+    const base = { fixtureId: fixture.id, outputId: fixture.outputId, profileId: fixture.profileId }
+    const outputName = outputNames.get(fixture.outputId)
+    if (outputName === undefined) {
+      problems.push(problem({ ...base, kind: 'missing-output', message: `${name} is patched to an output that is not in the show, so it is not output.` }))
       continue
     }
     const profile: FixtureProfile | null = findProfile(show, fixture.profileId)
     if (profile === null) {
-      problems.push({ fixtureId: fixture.id, message: `Unknown profile "${fixture.profileId}"; not output.` })
+      problems.push(
+        problem({ ...base, kind: 'missing-profile', message: `${name} uses a fixture profile that is not in the show ("${fixture.profileId}"), so it is not output.` }),
+      )
       continue
     }
     const offset = fixture.address - 1
     const count = profile.channels.length
     if (count === 0) {
-      problems.push({ fixtureId: fixture.id, message: `Profile "${profile.id}" has no channels; nothing to output.` })
+      problems.push(problem({ ...base, kind: 'empty-profile', message: `${name} uses a fixture profile with no channels, so there is nothing to output.` }))
       continue
     }
     if (offset < 0 || offset + count > UNIVERSE_SIZE) {
-      problems.push({
-        fixtureId: fixture.id,
-        message: `Address ${fixture.address} + ${count} channels runs past channel ${UNIVERSE_SIZE}; not output.`,
-      })
+      problems.push(
+        problem({
+          ...base,
+          kind: 'overflow',
+          firstChannel: fixture.address,
+          lastChannel: fixture.address + count - 1,
+          message: `${name} (channels ${fixture.address}-${fixture.address + count - 1} on ${outputName}) runs past channel ${UNIVERSE_SIZE}, so it is not output.`,
+        }),
+      )
       continue
     }
     let claimed = owners.get(fixture.outputId)
@@ -82,17 +103,41 @@ export function buildPatch(show: Pick<Show, 'lighting'>): Patch {
       claimed = new Array<string | undefined>(UNIVERSE_SIZE)
       owners.set(fixture.outputId, claimed)
     }
-    const overlapped = new Set<string>()
+    /** other fixture id -> [first, last] 0-based shared channel. */
+    const overlapped = new Map<string, [number, number]>()
     for (let i = offset; i < offset + count; i++) {
       const previous = claimed[i]
-      if (previous !== undefined) overlapped.add(previous)
+      if (previous !== undefined) {
+        const span = overlapped.get(previous)
+        overlapped.set(previous, span === undefined ? [i, i] : [span[0], i])
+      }
       claimed[i] = fixture.id
     }
-    for (const other of overlapped) {
-      problems.push({
-        fixtureId: fixture.id,
-        message: `Overlaps fixture "${other}" on output "${fixture.outputId}"; this fixture wins the shared channels.`,
-      })
+    for (const [other, [first, last]] of overlapped) {
+      const channels = `channels ${first + 1}-${last + 1}`
+      const otherFixture = show.lighting.fixtures.find((f) => f.id === other)
+      problems.push(
+        problem({
+          ...base,
+          kind: 'overlap',
+          otherFixtureId: other,
+          firstChannel: first + 1,
+          lastChannel: last + 1,
+          overlapRole: 'wins',
+          message: `${name} shares ${channels} on ${outputName} with ${nameOf(other)} and wins them (it comes later in the patch).`,
+        }),
+        problem({
+          kind: 'overlap',
+          fixtureId: other,
+          otherFixtureId: fixture.id,
+          outputId: fixture.outputId,
+          profileId: otherFixture?.kind === 'dmx' ? otherFixture.profileId : null,
+          firstChannel: first + 1,
+          lastChannel: last + 1,
+          overlapRole: 'loses',
+          message: `${nameOf(other)} shares ${channels} on ${outputName} with ${name} and loses them (${name} comes later in the patch).`,
+        }),
+      )
     }
     fixtures.push({ fixtureId: fixture.id, outputId: fixture.outputId, offset, channels: profile.channels })
   }

@@ -427,7 +427,10 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 - control -> main (invoke): `show.get`, `show.replace(show)`, `show.new`, `show.open`, `show.save`,
   `show.saveAs`, `media.pick(kind)`, `transport.*` (the Engine verbs above plus `transport.status`),
   `system.displays`, `system.serialPorts`, `system.networkInterfaces` (IPv4 interfaces: name,
-  address, netmask, broadcast, internal; for an output's interface picker), `lighting.testOutput(outputId)`,
+  address, netmask, broadcast, internal; for an output's interface picker), `lighting.testOutput(outputId)`
+  (opens a failed output now and sends the current frame; on success `{ ok: true, proof, message }`
+  where `proof` says what was shown: `'sending'` for Art-Net/sACN, the OS took the packet and nothing
+  confirms a receiver; `'port-accepting'` for Enttec, the port is open and a frame was written),
   `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
 - main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
   `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
@@ -558,12 +561,25 @@ state after 250 ms, doubling to 4 s, at most 6 times per link; past that, or aft
 (when no further GATT write is started on that link), the link is restarted and the reconnect
 re-applies the state.
 
-Bluetooth after a reload or restart: Electron 45 has no way to restore a Web Bluetooth grant
-without a user gesture (no device-permission handler covers Bluetooth, and `getDevices()` needs a
-Chromium feature flag). The bridge still tries `getDevices()` where it exists (reconnect without a
-click, best effort). Otherwise a fixture with a saved `deviceName` reports "Needs re-selecting"
-(`LightView.needsReselect`), and the panel offers a one-click Re-select that scans for that name
-only and picks the first match.
+Web Bluetooth switches: the lighting slice's `preReady()` (called by the bootstrap before 'ready')
+adds `--enable-features=WebBluetooth` (without it `navigator.bluetooth` is undefined on Linux;
+Chromium ships the API enabled on Windows and macOS) and `--enable-blink-features=WebBluetoothGetDevices`
+(`navigator.bluetooth.getDevices()`), merged into any existing values. It must **not** enable
+`WebBluetoothNewPermissionsBackend`: Electron 45's Bluetooth delegate does not implement the
+permission methods that backend calls, so every GATT call would be refused and the renderer
+killed. On Linux the OS needs BlueZ. On macOS the system asks the operator for Bluetooth access on
+first use; Electron's default Info.plist already declares `NSBluetoothAlwaysUsageDescription`
+(generic wording), which a packaged build should keep, ideally with app-specific text. The bridge asks `getAvailability()` (bounded to 3 s) at start and before each
+choose, follows `availabilitychanged`, and bounds `requestDevice()` to 70 s; without an adapter
+the panel says "No Bluetooth adapter available on this computer." and does not open a chooser.
+
+Bluetooth after a reload or restart: Electron 45 cannot restore a Web Bluetooth grant without a
+user gesture. Its delegate's `GetPermittedDevices()` is not implemented, and no device-permission
+handler covers Bluetooth. With `WebBluetoothGetDevices`, `getDevices()` can return devices chosen
+earlier in the same run (e.g. after a window reload), which the bridge uses to reconnect without a
+click; nothing survives an app restart. Otherwise a fixture with a saved `deviceName` reports
+"Needs re-selecting" (`LightView.needsReselect`), and the panel offers a one-click Re-select that
+scans for that name only and picks the first match.
 
 Encoding (`src/main/lighting/patch.ts`): values are `round(v * 255)`. A profile without an
 `intensity` channel multiplies intensity into red/green/blue/white/amber. `white` takes
@@ -571,7 +587,13 @@ min(r, g, b) out of the RGB channels; `amber` then takes min(r, g) of what is le
 2700..6500 K linearly onto 0..255 and sits at 5600 K when the topmost entry is not a CCT entry; it is
 never scaled by intensity. Fixtures past channel 512 or with a missing output/profile are skipped;
 on overlapping addresses the later fixture in the show wins. Both are reported in `lighting.frame`
-(`patch`). Health per output is `opening | ok | failing | retrying` with the next retry time; the backoff
+(`patch`) as structured `PatchProblem`s: `kind` (`overlap | overflow | missing-output |
+missing-profile | empty-profile`), `fixtureId`, `otherFixtureId`, `outputId`, `profileId`,
+`firstChannel`/`lastChannel` (1-based) and, for overlaps, `overlapRole` (`wins` for the later
+fixture, `loses` for the earlier; an overlap is reported once on each of the two). `message` is for
+people and uses fixture and output names. Error texts in `OutputHealth.error`,
+`TestOutputResult.error` and Bluetooth messages are plain messages (`src/shared/errorMessage.ts`:
+no "Error:" prefixes). Health per output is `opening | ok | failing | retrying` with the next retry time; the backoff
 doubles from 0.5 s to 10 s and resets after 5 s without a fault. sACN uses a CID stored once per
 install in the app's userData folder and sends three Stream_Terminated packets on close.
 

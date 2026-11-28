@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { BleBridge, MAX_RECONNECT_ATTEMPTS, MAX_WRITE_RETRIES, type BridgeApi } from '../../../src/renderer/control/ble/bridge'
+import {
+  AVAILABILITY_TIMEOUT_MS,
+  BleBridge,
+  MAX_RECONNECT_ATTEMPTS,
+  MAX_WRITE_RETRIES,
+  NO_ADAPTER_MESSAGE,
+  REQUEST_TIMEOUT_MS,
+  type BridgeApi,
+} from '../../../src/renderer/control/ble/bridge'
 import { hex, NEEWER_SERVICE_UUID, NEEWER_WRITE_UUID } from '../../../src/renderer/control/ble/neewer'
 import type { BleCharacteristic, BleDevice, BleGattServer, BluetoothLike } from '../../../src/renderer/control/ble/webBluetooth'
 import type { BleCommand, EventChannel, EventPayload, SendChannel, SendPayload } from '../../../src/shared/ipc'
@@ -272,5 +280,87 @@ describe('BleBridge', () => {
     expect(Object.hasOwn(lights, '__proto__')).toBe(true)
     expect(Object.getPrototypeOf(lights)).toBe(Object.prototype)
     bridge.stop()
+  })
+
+  describe('availability and chooser failures surface as clear messages, in bounded time', () => {
+    it('no adapter: the snapshot says so, and choosing fails at once without opening a chooser', async () => {
+      const clock = new FakeTimers()
+      let requested = 0
+      const bluetooth: BluetoothLike = {
+        getAvailability: () => Promise.resolve(false),
+        requestDevice: () => {
+          requested++
+          return Promise.reject(new Error('unreachable'))
+        },
+      }
+      const { api } = fakeApi()
+      const bridge = new BleBridge(api, bluetooth, clock)
+      bridge.start()
+      await flush()
+      expect(bridge.getSnapshot()).toMatchObject({ availability: 'unavailable', availabilityMessage: NO_ADAPTER_MESSAGE })
+      await expect(bridge.choose('key')).rejects.toThrow(NO_ADAPTER_MESSAGE)
+      expect(requested).toBe(0)
+      bridge.stop()
+    })
+
+    it('an adapter that appears later is picked up from availabilitychanged', async () => {
+      const clock = new FakeTimers()
+      const target = new EventTarget()
+      const bluetooth: BluetoothLike = Object.assign(target, {
+        getAvailability: () => Promise.resolve(false),
+        requestDevice: () => Promise.reject(new Error('x')),
+      })
+      const { api } = fakeApi()
+      const bridge = new BleBridge(api, bluetooth, clock)
+      bridge.start()
+      await flush()
+      expect(bridge.getSnapshot().availability).toBe('unavailable')
+      target.dispatchEvent(Object.assign(new Event('availabilitychanged'), { value: true }))
+      expect(bridge.getSnapshot()).toMatchObject({ availability: 'available', availabilityMessage: null })
+      bridge.stop()
+    })
+
+    it('getAvailability that never answers is reported after 3 s instead of hanging', async () => {
+      const clock = new FakeTimers()
+      const bluetooth: BluetoothLike = { getAvailability: () => new Promise(() => undefined), requestDevice: () => Promise.reject(new Error('x')) }
+      const { api } = fakeApi()
+      const bridge = new BleBridge(api, bluetooth, clock)
+      bridge.start()
+      expect(bridge.getSnapshot().availability).toBe('checking')
+      await clock.advance(AVAILABILITY_TIMEOUT_MS)
+      expect(bridge.getSnapshot()).toMatchObject({ availability: 'unknown' })
+      expect(bridge.getSnapshot().availabilityMessage).toMatch(/did not answer within 3 s/)
+      bridge.stop()
+    })
+
+    it('requestDevice failures become clear messages: no adapter, not allowed, and a chooser that never answers', async () => {
+      const clock = new FakeTimers()
+      const errors: Record<string, () => Promise<never>> = {
+        adapter: () => Promise.reject(Object.assign(new Error('Bluetooth adapter not available.'), { name: 'NotFoundError' })),
+        denied: () => Promise.reject(Object.assign(new Error('Must be handling a user gesture to show a permission request.'), { name: 'SecurityError' })),
+        hang: () => new Promise<never>(() => undefined),
+      }
+      let mode = 'adapter'
+      const bluetooth: BluetoothLike = { getAvailability: () => Promise.resolve(true), requestDevice: () => (errors[mode] as () => Promise<never>)() }
+      const { api } = fakeApi()
+      const bridge = new BleBridge(api, bluetooth, clock)
+      bridge.start()
+      await flush()
+      await expect(bridge.choose('key')).rejects.toThrow(NO_ADAPTER_MESSAGE)
+      expect(bridge.getSnapshot().availability).toBe('unavailable')
+      mode = 'denied'
+      // availability is re-checked on every attempt, so the adapter is "back" here
+      await expect(bridge.choose('key')).rejects.toThrow('Bluetooth was not allowed: Must be handling a user gesture to show a permission request.')
+      mode = 'hang'
+      const hanging = bridge.choose('key')
+      const outcome = hanging.then(
+        () => 'resolved',
+        (e: unknown) => (e as Error).message,
+      )
+      await clock.advance(REQUEST_TIMEOUT_MS)
+      expect(await outcome).toMatch(/The Bluetooth device chooser did not answer within 70 s/)
+      expect(bridge.getSnapshot().chooser).toBeNull()
+      bridge.stop()
+    })
   })
 })

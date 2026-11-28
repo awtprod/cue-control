@@ -1,5 +1,6 @@
 // The interface between the output manager and one DMX output's driver.
 
+import type { TestOutputProof } from '../../shared/ipc'
 import type { DmxOutput } from '../../shared/schema'
 import type { Logger } from '../context'
 
@@ -12,6 +13,16 @@ export interface DmxDriver {
   send(universe: Uint8Array): void
   /** Release the socket / port. Must settle; the manager bounds the wait anyway. */
   close(): Promise<void>
+  /**
+   * lighting.testOutput: send `universe` now and resolve once the transport has taken it, saying
+   * what that proves; reject with the reason when it did not. The manager bounds the wait.
+   */
+  probe?(universe: Uint8Array): Promise<TestProof>
+}
+
+export interface TestProof {
+  proof: TestOutputProof
+  message: string
 }
 
 export interface DriverContext {

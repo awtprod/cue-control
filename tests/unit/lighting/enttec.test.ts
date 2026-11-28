@@ -222,3 +222,20 @@ describe('Enttec write watchdog', () => {
     await manager.dispose()
   })
 })
+
+describe('lighting.testOutput proof (serial)', () => {
+  it('an Enttec output proves "port open and accepting data" once a frame was written', async () => {
+    const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
+    const manager = new OutputManager({
+      factory: (o, c) => (o.kind === 'enttec-pro' ? openEnttec(o, c, { opener: recordingOpener([], ports) }) : Promise.reject(new Error('x'))),
+      timers: realTimers(() => performance.now()),
+      log: testLogger(),
+    })
+    manager.reconcile([output])
+    await settle()
+    const result = await manager.test('usb', frame(0x42))
+    expect(result).toEqual({ ok: true, proof: 'port-accepting', message: `Port ${PATH} is open and accepting data. Nothing confirms that a DMX device is listening.` })
+    expect([...recording().subarray(0, 6)]).toEqual([0x7e, 6, 0x01, 0x02, 0x00, 0x42]) // the frame really was written
+    await manager.dispose()
+  })
+})
