@@ -145,6 +145,7 @@ interface Layer {
 }
 interface Voice {
   instanceId: string
+  state: string
   mode: string | null
   receivedAt: number
   startedAt: number | null
@@ -544,7 +545,8 @@ test('audio: a streamed loop from an in point (no out point) loops at least twic
   const t0 = Date.now()
   while (Date.now() - t0 < 4_200) {
     const v = (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id)
-    if (v?.position !== null && v?.position !== undefined && v.mode === 'stream') positions.push(v.position)
+    // Only once it is playing: while starting, the element still sits at 0 before its seek.
+    if (v?.state === 'playing' && v.position !== null && v.mode === 'stream') positions.push(v.position)
     await sleep(40)
   }
   let wraps = 0
