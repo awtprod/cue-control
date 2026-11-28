@@ -1,0 +1,55 @@
+/* Output window: black, no cursor, no scrollbars. Layers fill the window and stack by z-index. */
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  cursor: none;
+  user-select: none;
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: #000;
+}
+
+.layer {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  will-change: opacity;
+  pointer-events: none;
+}
+
+/* Layer 0 is opaque: letterbox areas are black, never whatever lies beneath. */
+.layer.base {
+  background: #000;
+}
+
+.layer > video,
+.layer > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.fit-contain > video,
+.fit-contain > img {
+  object-fit: contain;
+}
+
+.fit-cover > video,
+.fit-cover > img {
+  object-fit: cover;
+}
+
+.fit-stretch > video,
+.fit-stretch > img {
+  object-fit: fill;
+}

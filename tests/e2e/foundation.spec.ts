@@ -1,23 +1,32 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 
 const root = join(__dirname, '../..')
 const demo = join(root, 'examples/demo.cueshow')
 let app: ElectronApplication | undefined
+let profile: string | undefined
 
 test.afterEach(async () => {
   await app?.close()
   app = undefined
+  if (profile) rmSync(profile, { recursive: true, force: true })
+  profile = undefined
 })
 
 test('GO runs the first step of the demo show end to end', async () => {
+  // Own profile: the single-instance lock is per profile, so another running copy cannot swallow this launch.
+  profile = mkdtempSync(join(tmpdir(), 'cue-foundation-e2e-'))
   app = await electron.launch({
-    args: [join(root, 'out/main/index.js'), '--no-sandbox', '--show', demo],
+    args: [join(root, 'out/main/index.js'), '--no-sandbox', `--user-data-dir=${profile}`, '--show', demo],
     cwd: root,
     env: { ...process.env, ELECTRON_ENABLE_LOGGING: '1' },
   })
-  const page = await app.firstWindow()
+  // The control window by its page, not by which window happened to open first.
+  const launched = app
+  await expect.poll(() => launched.windows().some((w) => w.url().includes('/renderer/control/'))).toBe(true)
+  const page = launched.windows().find((w) => w.url().includes('/renderer/control/'))!
   await expect(page.getByTestId('show-name')).toHaveText('The Lighthouse Keeper (demo)')
   await expect(page.getByTestId('scene')).toHaveCount(3)
   await expect(page.getByTestId('playhead')).toHaveText('1 House music')
