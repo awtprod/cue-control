@@ -275,7 +275,8 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
       const info = JSON.parse(await run('plutil', ['-convert', 'json', '-o', '-', plist])) as Record<string, unknown>
       console.log(`  Info.plist usage strings: ${JSON.stringify(Object.fromEntries(Object.entries(info).filter(([k]) => k.endsWith('UsageDescription'))))}`)
       check(info['NSBluetoothAlwaysUsageDescription'] === 'Cue Control uses Bluetooth to control lights you have paired with it.', 'Info.plist explains the Bluetooth use')
-      check(!('NSMicrophoneUsageDescription' in info) && !('NSCameraUsageDescription' in info), 'Info.plist claims no microphone or camera use')
+      const recording = ['NSMicrophoneUsageDescription', 'NSCameraUsageDescription', 'NSAudioCaptureUsageDescription'].filter((k) => k in info)
+      check(recording.length === 0, `Info.plist claims no microphone, camera or audio-capture use${recording.length ? ` (found ${recording.join(', ')})` : ''}`)
       const archs = (await run('lipo', ['-archs', exe])).trim()
       check(archs.split(/\s+/).includes(process.arch === 'arm64' ? 'arm64' : 'x86_64'), `executable architecture ${archs}`)
       check(existsSync(join(app, 'Contents', 'Resources', 'examples', 'demo.cueshow')), 'demo show in Contents/Resources')

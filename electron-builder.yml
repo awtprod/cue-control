@@ -94,13 +94,14 @@ mac:
   identity: "-"
   hardenedRuntime: false
   gatekeeperAssess: false
-  # Info.plist: say why Bluetooth is used (Web Bluetooth lights); drop Electron's microphone and
-  # camera strings: the app never records (capture requests are denied) and must not claim to.
+  # Info.plist: say why Bluetooth is used (Web Bluetooth lights); drop Electron's microphone, camera
+  # and audio-capture strings: the app never records (capture requests are denied) and must not claim to.
   extendInfo:
     NSBluetoothAlwaysUsageDescription: Cue Control uses Bluetooth to control lights you have paired with it.
     NSBluetoothPeripheralUsageDescription: Cue Control uses Bluetooth to control lights you have paired with it.
     NSMicrophoneUsageDescription: null
     NSCameraUsageDescription: null
+    NSAudioCaptureUsageDescription: null
   target:
     - dmg
     - zip
