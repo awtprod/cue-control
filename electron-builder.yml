@@ -1,0 +1,133 @@
+# Packaging (electron-builder). Unsigned builds: no code signing, no notarisation, no auto-update.
+# Build on each OS's own machine: `npm run dist` (see README "Download and install").
+appId: io.github.awtprod.cuecontrol
+productName: Cue Control
+# Written into the packaged package.json so app.getName() (and so the userData folder, the window
+# class and the macOS menu) is "Cue Control" rather than the npm package name.
+extraMetadata:
+  productName: Cue Control
+copyright: Copyright © 2026 Cue Control contributors
+
+directories:
+  output: dist
+  buildResources: build
+
+# Only the built app and its production dependencies. Never: source, tests, firmware/, artifacts/,
+# source maps, dev dependencies (electron-builder only ever copies production dependencies).
+files:
+  - out/**/*
+  - "!out/**/*.map"
+  - package.json
+  # serialport's native addon: keep the N-API prebuilds, drop the C++ sources and build files.
+  - "!node_modules/@serialport/bindings-cpp/{src,binding.gyp,*.md}"
+  - "!node_modules/node-addon-api/**"
+  - "!node_modules/**/*.map"
+  - "!node_modules/**/*.{ts,mts,cts}"
+  # Only the prebuild for the target: other OSes, then other architectures of this OS (the macOS
+  # prebuild is one universal binary, darwin-x64+arm64). ${platform} is darwin, linux or win32.
+  - "!node_modules/@serialport/bindings-cpp/prebuilds/!(${platform}-*)/**"
+  - "!node_modules/@serialport/bindings-cpp/prebuilds/${platform}-!(${arch}|*+*)/**"
+
+# The demo show and the media it uses (not the e2e test clips), as <resources>/examples.
+extraResources:
+  - from: examples
+    to: examples
+    filter:
+      - demo.cueshow
+      - media/tone.ogg
+      - media/logo.png
+      - media/test-pattern.webm
+
+asar: true
+# Native addons cannot be loaded from inside app.asar; Electron loads them from app.asar.unpacked.
+asarUnpack:
+  - node_modules/@serialport/bindings-cpp/prebuilds/**
+
+# Electron fuses (flipped in the binary at package time; electron-builder re-signs macOS afterwards).
+electronFuses:
+  # ELECTRON_RUN_AS_NODE must not turn the app into a general-purpose Node runtime.
+  runAsNode: false
+  # NODE_OPTIONS must not inject code or flags into the app.
+  enableNodeOptionsEnvironmentVariable: false
+  # Only ever run the app from resources/app.asar (native addons still load from app.asar.unpacked).
+  onlyLoadAppFromAsar: true
+  # Left ON on purpose: the packaged-app smoke test (Playwright's _electron.launch with executablePath)
+  # attaches through the Node inspector (--inspect=0); with this off electron.launch times out (tried).
+  enableNodeCliInspectArguments: true
+
+# serialport ships N-API prebuilds for every target; nothing to compile, so no rebuild against Electron.
+npmRebuild: false
+
+fileAssociations:
+  - ext: cueshow
+    name: Cue Control show
+    description: Cue Control show
+    mimeType: application/x-cue-control-show
+    role: Editor
+
+win:
+  icon: build/icon.ico
+  # The portable zip (the NSIS installer has its own name below).
+  artifactName: CueControl-${version}-win-x64-portable.${ext}
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: zip
+      arch: [x64]
+
+nsis:
+  # Per-user install: no administrator rights needed. One click, then the app starts.
+  oneClick: true
+  perMachine: false
+  runAfterFinish: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Cue Control
+  deleteAppDataOnUninstall: false
+  artifactName: CueControl-${version}-win-x64.${ext}
+
+mac:
+  icon: build/icon.icns
+  category: public.app-category.entertainment
+  # Ad-hoc signature ("-"): not a developer identity, so Gatekeeper still treats the app as unsigned,
+  # but Apple silicon refuses to run a binary with no signature at all.
+  identity: "-"
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  # Info.plist: say why Bluetooth is used (Web Bluetooth lights); drop Electron's microphone, camera
+  # and audio-capture strings: the app never records (capture requests are denied) and must not claim to.
+  extendInfo:
+    NSBluetoothAlwaysUsageDescription: Cue Control uses Bluetooth to control lights you have paired with it.
+    NSBluetoothPeripheralUsageDescription: Cue Control uses Bluetooth to control lights you have paired with it.
+    NSMicrophoneUsageDescription: null
+    NSCameraUsageDescription: null
+    NSAudioCaptureUsageDescription: null
+  target:
+    - dmg
+    - zip
+  artifactName: CueControl-${version}-mac-${arch}.${ext}
+
+dmg:
+  artifactName: CueControl-${version}-mac-${arch}.${ext}
+
+linux:
+  icon: build/icons
+  category: AudioVideo
+  executableName: cue-control
+  # Window association (WM_CLASS / app_id) with the .desktop entry: package.json "desktopName".
+  syncDesktopName: true
+  synopsis: Show controller for audio, video and lighting cues
+  maintainer: Cue Control <awtprod@users.noreply.github.com>
+  target:
+    - target: AppImage
+      arch: [x64]
+    - target: deb
+      arch: [x64]
+
+appImage:
+  artifactName: CueControl-${version}-linux-x64.${ext}
+
+deb:
+  artifactName: CueControl-${version}-linux-x64.${ext}
+
+publish: null

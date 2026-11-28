@@ -2,7 +2,7 @@
 // points at a loopback address unique to the run, a UDP listener on 6454 there, and the engine driven over IPC.
 
 import { createSocket, type Socket } from 'node:dgram'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { randomInt } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -68,7 +68,8 @@ test.afterEach(async () => {
 
 test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic', async () => {
   // A temporary copy of the demo show (with its media) whose Art-Net output targets loopback.
-  dir = mkdtempSync(join(tmpdir(), 'cue-lighting-e2e-'))
+  // Real path: on macOS the temp dir is under /var, a symlink to /private/var, and Electron reports the resolved path.
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'cue-lighting-e2e-')))
   cpSync(join(root, 'examples'), dir, { recursive: true })
   const showPath = join(dir, 'demo.cueshow')
   const show = JSON.parse(readFileSync(showPath, 'utf8')) as {

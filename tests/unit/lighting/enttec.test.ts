@@ -171,7 +171,9 @@ describe('Enttec write watchdog', () => {
       factory: (o, c) =>
         o.kind === 'enttec-pro'
           ? openEnttec(o, c, {
-              writeStallMs: 60,
+              // Wide enough that all 8 sends below (10 ms apart; ~16 ms each with Windows' timer
+              // resolution) happen while the first write is still stuck.
+              writeStallMs: 250,
               opener: () => {
                 const p = new StallPort()
                 p.stall = opened.length === 0 // the first port hangs on its first write
@@ -206,7 +208,7 @@ describe('Enttec write watchdog', () => {
     const r = states.indexOf('retrying')
     expect(r).toBeGreaterThan(0) // it stopped claiming 'ok' while nothing went out
     expect(states.slice(0, r)).not.toContain('retrying')
-    expect(errors[r]).toMatch(/has not completed in 60 ms/)
+    expect(errors[r]).toMatch(/has not completed in 250 ms/)
     expect(opened[0]?.isOpen).toBe(false) // closed for the retry
 
     // The old port's write finally "completes" (and once more with an error): nothing changes.

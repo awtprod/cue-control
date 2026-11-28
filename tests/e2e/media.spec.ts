@@ -215,6 +215,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 // ---------------------------------------------------------------- tests
 
 test('audio: the measured level follows the fade-in, holds, and reaches silence at the end of the fade-out', async () => {
+  // FIXME(macOS): on GitHub's macOS runners the in-page trace below (a 5 ms setTimeout chain in the
+  // hidden audio window) only gets a sample every ~25 ms (24-33 samples over the 600 ms fade-out,
+  // where this test needs > 80), although the sampled levels follow the ramp within tolerance.
+  // Timers in the never-shown audio window run coarse on macOS; App Nap off did not change it. The
+  // fades themselves run on the audio thread, not on these timers. Needs a sampler that does not
+  // depend on page timers (e.g. an AudioWorklet tap) before this can run on macOS.
+  test.fixme(process.platform === 'darwin', 'in-page level trace samples every ~25 ms on macOS runners; see comment')
   const { control } = await launch()
   const audio = await windowFor('audio')
   expect(await audio.evaluate(() => typeof (window as unknown as { __cueTest?: unknown }).__cueTest)).toBe('object')
