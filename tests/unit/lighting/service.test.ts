@@ -144,4 +144,14 @@ describe('LightingService', () => {
     expect(h.bleCommands).toHaveLength(2)
     expect(h.bleCommands[1]?.state.intensity).toBe(0.3)
   })
+
+  it('a fixture id of "__proto__" survives into lighting.frame', async () => {
+    const h = await setup()
+    h.setStates(new Map([['__proto__', lit(0.7)]]))
+    h.service.frame(0)
+    const fixtures = h.frames.at(-1)?.fixtures as Record<string, unknown>
+    expect(Object.hasOwn(fixtures, '__proto__')).toBe(true)
+    expect(fixtures['__proto__']).toMatchObject({ intensity: 0.7 })
+    expect(Object.getPrototypeOf(fixtures)).toBe(Object.prototype)
+  })
 })

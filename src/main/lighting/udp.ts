@@ -1,9 +1,15 @@
 // Art-Net and sACN drivers over UDP (node:dgram). One socket per output.
+//
+// Send errors (ENETUNREACH, EHOSTUNREACH, EPERM, ENOBUFS: a cable pulled, a network that has not
+// come up yet) are SOFT: the socket is kept and every frame is still sent, the output is reported
+// 'failing', and it is healthy again on the first send that succeeds. Only a socket-level 'error'
+// makes the manager close and reopen the driver.
 
-import { createSocket, type Socket } from 'node:dgram'
+import { createSocket as createDgramSocket } from 'node:dgram'
 import { lookup } from 'node:dns/promises'
 import { isIPv4 } from 'node:net'
 import { networkInterfaces } from 'node:os'
+import type { NetworkInterfaceInfo } from '../../shared/ipc'
 import type { DmxOutput } from '../../shared/schema'
 import { toError, type DmxDriver, type DriverContext } from './driver'
 import {
@@ -23,6 +29,18 @@ export const SACN_TERMINATE_PACKETS = 3
 
 type InterfaceMap = ReturnType<typeof networkInterfaces>
 
+/** The slice of a dgram socket the drivers use (a fake one in tests). */
+export interface UdpSocketLike {
+  bind(port: number, address: string | undefined, callback: () => void): unknown
+  setBroadcast(flag: boolean): void
+  setMulticastInterface(address: string): void
+  send(msg: Uint8Array, port: number, address: string, callback: (err: Error | null) => void): void
+  close(callback: () => void): unknown
+  on(event: 'error', listener: (err: Error) => void): unknown
+  once(event: 'error', listener: (err: Error) => void): unknown
+  off(event: 'error', listener: (err: Error) => void): unknown
+}
+
 function ipv4ToInt(ip: string): number {
   return ip.split('.').reduce((acc, part) => ((acc << 8) | Number(part)) >>> 0, 0)
 }
@@ -31,18 +49,22 @@ function intToIpv4(n: number): string {
   return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff].join('.')
 }
 
-/** Directed-broadcast addresses of the local IPv4 interfaces. */
-export function interfaceBroadcasts(ifaces: InterfaceMap = networkInterfaces()): Set<string> {
-  const out = new Set<string>()
-  for (const list of Object.values(ifaces)) {
+/** The machine's IPv4 interfaces with their directed-broadcast address (system.networkInterfaces). */
+export function listIpv4Interfaces(ifaces: InterfaceMap = networkInterfaces()): NetworkInterfaceInfo[] {
+  const out: NetworkInterfaceInfo[] = []
+  for (const [name, list] of Object.entries(ifaces)) {
     for (const i of list ?? []) {
-      if (i.family !== 'IPv4' || !isIPv4(i.netmask)) continue
-      const addr = ipv4ToInt(i.address)
-      const mask = ipv4ToInt(i.netmask)
-      out.add(intToIpv4((addr | ~mask) >>> 0))
+      if (i.family !== 'IPv4' || !isIPv4(i.address) || !isIPv4(i.netmask)) continue
+      const broadcast = intToIpv4((ipv4ToInt(i.address) | ~ipv4ToInt(i.netmask)) >>> 0)
+      out.push({ name, address: i.address, netmask: i.netmask, broadcast, internal: i.internal })
     }
   }
-  return out
+  return out.sort((a, b) => Number(a.internal) - Number(b.internal) || a.name.localeCompare(b.name) || a.address.localeCompare(b.address))
+}
+
+/** Directed-broadcast addresses of the local IPv4 interfaces. */
+export function interfaceBroadcasts(ifaces: InterfaceMap = networkInterfaces()): Set<string> {
+  return new Set(listIpv4Interfaces(ifaces).map((i) => i.broadcast))
 }
 
 /**
@@ -65,20 +87,34 @@ export async function resolveIpv4(host: string): Promise<string> {
   return address
 }
 
-function bindSocket(socket: Socket): Promise<void> {
+/**
+ * The local address to send from: null for the OS default, else it must be an IPv4 address of
+ * this machine (checked at every open, so an adapter plugged in later is picked up on retry).
+ */
+export function checkInterfaceAddress(address: string | null, ifaces: InterfaceMap = networkInterfaces()): string | null {
+  if (address === null || address.trim() === '') return null
+  const a = address.trim()
+  if (!isIPv4(a)) throw new Error(`Network interface "${a}" is not an IPv4 address`)
+  if (!listIpv4Interfaces(ifaces).some((i) => i.address === a)) {
+    throw new Error(`Network interface ${a} is not present on this machine; pick another interface for this output or connect that adapter`)
+  }
+  return a
+}
+
+function bindSocket(socket: UdpSocketLike, address: string | null): Promise<void> {
   return new Promise((resolve, reject) => {
     const onError = (err: Error) => reject(err)
     socket.once('error', onError)
     // Ephemeral source port: binding 6454/5568 would collide with other lighting software (or a
     // visualiser) on the same machine. Receivers do not require a fixed source port.
-    socket.bind(0, () => {
+    socket.bind(0, address ?? undefined, () => {
       socket.off('error', onError)
       resolve()
     })
   })
 }
 
-function closeSocket(socket: Socket): Promise<void> {
+function closeSocket(socket: UdpSocketLike): Promise<void> {
   return new Promise((resolve) => {
     try {
       socket.close(() => resolve())
@@ -90,17 +126,26 @@ function closeSocket(socket: Socket): Promise<void> {
 }
 
 interface UdpSender {
-  socket: Socket
+  socket: UdpSocketLike
   send(packet: Uint8Array): void
   /** Send now, waiting for the OS to take it (used for the final terminate packets). */
   sendAndWait(packet: Uint8Array): Promise<void>
 }
 
-async function openUdp(address: string, port: number, ctx: DriverContext, opts: { broadcast: boolean }): Promise<UdpSender> {
-  const socket = createSocket({ type: 'udp4' })
+/** Log the first failure, then at most once per this period while it persists. */
+const SEND_ERROR_LOG_MS = 10_000
+
+async function openUdp(
+  address: string,
+  port: number,
+  ctx: DriverContext,
+  opts: { broadcast: boolean; bindAddress: string | null; multicastInterface: string | null; createSocket: () => UdpSocketLike },
+): Promise<UdpSender> {
+  const socket = opts.createSocket()
   try {
-    await bindSocket(socket)
+    await bindSocket(socket, opts.bindAddress)
     if (opts.broadcast) socket.setBroadcast(true)
+    if (opts.multicastInterface !== null) socket.setMulticastInterface(opts.multicastInterface)
   } catch (err) {
     await closeSocket(socket)
     throw err
@@ -108,6 +153,31 @@ async function openUdp(address: string, port: number, ctx: DriverContext, opts: 
   socket.on('error', (err) => ctx.onFault(err))
   let inFlight = 0
   let dropped = 0
+  let failing = false
+  let failedSends = 0
+  let lastLog = Number.NEGATIVE_INFINITY
+  const onSent = (err: Error | null) => {
+    inFlight--
+    if (err) {
+      failedSends++
+      const now = performance.now()
+      if (!failing || now - lastLog >= SEND_ERROR_LOG_MS) {
+        lastLog = now
+        ctx.log.warn(`sending to ${address}:${port} failed (${err.message}); ${failedSends} failed so far, still sending`)
+      }
+      if (!failing) {
+        failing = true
+        ctx.onSendError(err)
+      }
+      return
+    }
+    if (failing) {
+      failing = false
+      ctx.log.info(`sending to ${address}:${port} works again after ${failedSends} failed send(s)`)
+      failedSends = 0
+      ctx.onSendError(null)
+    }
+  }
   return {
     socket,
     send(packet) {
@@ -117,10 +187,7 @@ async function openUdp(address: string, port: number, ctx: DriverContext, opts: 
         return
       }
       inFlight++
-      socket.send(packet, port, address, (err) => {
-        inFlight--
-        if (err) ctx.onFault(err)
-      })
+      socket.send(packet, port, address, onSent)
     },
     sendAndWait(packet) {
       return new Promise((resolve) => {
@@ -138,15 +205,28 @@ export interface UdpDriverOptions {
   port?: number
   /** Override the broadcast decision (tests). */
   broadcasts?: ReadonlySet<string>
+  /** The machine's interfaces (tests). */
+  interfaces?: () => InterfaceMap
+  /** Socket factory (tests inject a fake one to produce send errors). */
+  createSocket?: () => UdpSocketLike
 }
+
+const realSocket = (): UdpSocketLike => createDgramSocket({ type: 'udp4' })
 
 export async function openArtNet(
   output: Extract<DmxOutput, { kind: 'artnet' }>,
   ctx: DriverContext,
   options: UdpDriverOptions = {},
 ): Promise<DmxDriver> {
+  const ifaces = (options.interfaces ?? networkInterfaces)()
+  const local = checkInterfaceAddress(output.interfaceAddress, ifaces)
   const address = await resolveIpv4(output.host)
-  const sender = await openUdp(address, options.port ?? ARTNET_PORT, ctx, { broadcast: needsBroadcast(address, options.broadcasts) })
+  const sender = await openUdp(address, options.port ?? ARTNET_PORT, ctx, {
+    broadcast: needsBroadcast(address, options.broadcasts ?? interfaceBroadcasts(ifaces)),
+    bindAddress: local,
+    multicastInterface: null,
+    createSocket: options.createSocket ?? realSocket,
+  })
   let sequence = 0
   let closed = false
   return {
@@ -173,10 +253,15 @@ export async function openSacn(
   ctx: DriverContext,
   options: SacnDriverOptions,
 ): Promise<DmxDriver> {
+  const ifaces = (options.interfaces ?? networkInterfaces)()
+  const local = checkInterfaceAddress(output.interfaceAddress, ifaces)
   const multicast = output.host === null || output.host.trim() === ''
   const address = multicast ? sacnMulticastAddress(output.universe) : await resolveIpv4(output.host ?? '')
   const sender = await openUdp(address, options.port ?? SACN_PORT, ctx, {
-    broadcast: !multicast && needsBroadcast(address, options.broadcasts),
+    broadcast: !multicast && needsBroadcast(address, options.broadcasts ?? interfaceBroadcasts(ifaces)),
+    bindAddress: local,
+    multicastInterface: multicast ? local : null,
+    createSocket: options.createSocket ?? realSocket,
   })
   let sequence = 0
   let last: Uint8Array = new Uint8Array(512)

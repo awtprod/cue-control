@@ -178,4 +178,15 @@ describe('OutputManager', () => {
     expect(await h.manager.test('missing', frame(3))).toMatchObject({ ok: false })
     expect(h.timers.now()).toBe(0) // no waiting for the backoff
   })
+
+  it('an output id of "__proto__" is an ordinary key in health()', async () => {
+    const h = harness()
+    h.manager.reconcile([artnet('__proto__'), artnet('constructor')])
+    await flush()
+    const health = h.manager.health()
+    expect(Object.hasOwn(health, '__proto__')).toBe(true)
+    expect(Object.keys(health).sort()).toEqual(['__proto__', 'constructor'])
+    expect(Object.getPrototypeOf(health)).toBe(Object.prototype)
+    expect(health['__proto__']).toMatchObject({ ok: true, state: 'ok' })
+  })
 })

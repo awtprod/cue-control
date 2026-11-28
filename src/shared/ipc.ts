@@ -43,6 +43,18 @@ export interface SerialPortInfo {
   label: string
 }
 
+/** One IPv4 address of a local network interface (system.networkInterfaces), for an output's interface picker. */
+export interface NetworkInterfaceInfo {
+  /** OS interface name, e.g. 'eth0', 'en0', 'Ethernet 2'. */
+  name: string
+  address: string
+  netmask: string
+  /** Directed-broadcast address of the interface's network. */
+  broadcast: string
+  /** Loopback and similar. */
+  internal: boolean
+}
+
 export type TestOutputResult = { ok: true } | { ok: false; error: string }
 
 // ---------- invoke: request schemas ----------
@@ -76,6 +88,7 @@ export const invokeRequestSchemas = {
   'transport.status': none,
   'system.displays': none,
   'system.serialPorts': none,
+  'system.networkInterfaces': none,
   'lighting.testOutput': z.object({ outputId: z.string().min(1) }),
   'lighting.identify': z.object({ fixtureId: z.string().min(1) }),
   /** Start or stop the 10 Hz `lighting.frame` event for the sending window. */
@@ -103,6 +116,7 @@ export interface InvokeResults {
   'transport.status': EngineStatus
   'system.displays': DisplayInfo[]
   'system.serialPorts': SerialPortInfo[]
+  'system.networkInterfaces': NetworkInterfaceInfo[]
   'lighting.testOutput': TestOutputResult
   'lighting.identify': void
   'lighting.subscribeFrames': void
@@ -147,8 +161,12 @@ export type SendRequest<C extends SendChannel> = z.output<(typeof sendPayloadSch
 export interface OutputHealth {
   ok: boolean
   error: string | null
-  /** 'opening': driver starting. 'retrying': failed, next attempt in `retryInMs`. */
-  state: 'opening' | 'ok' | 'retrying'
+  /**
+   * 'opening': driver starting. 'ok': frames are going out. 'failing': the driver is open and keeps
+   * sending every frame but sends fail (e.g. network unreachable); it turns 'ok' on the first send
+   * that succeeds. 'retrying': the driver failed and is closed; next attempt in `retryInMs`.
+   */
+  state: 'opening' | 'ok' | 'failing' | 'retrying'
   retryInMs: number | null
 }
 

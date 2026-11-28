@@ -172,6 +172,8 @@ export const DmxOutputSchema = z.discriminatedUnion('kind', [
     host: z.string().min(1),
     /** 15-bit Art-Net port-address */
     universe: clampedInt(0, ARTNET_MAX_UNIVERSE),
+    /** IPv4 address of the local network interface to send from. null = the OS default route. */
+    interfaceAddress: z.string().min(1).nullable().default(null),
   }),
   z.object({
     id,
@@ -181,6 +183,8 @@ export const DmxOutputSchema = z.discriminatedUnion('kind', [
     /** null = multicast */
     host: z.string().min(1).nullable().default(null),
     priority: clampedInt(0, 200).default(100),
+    /** IPv4 address of the local network interface to send from. null = the OS default route. */
+    interfaceAddress: z.string().min(1).nullable().default(null),
   }),
   z.object({
     id,

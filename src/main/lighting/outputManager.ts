@@ -38,7 +38,10 @@ export interface OutputManagerOptions {
   stableMs?: number
 }
 
-type State = 'opening' | 'ok' | 'retrying'
+type State = OutputHealth['state']
+
+/** Driver open and usable: 'failing' still sends every frame (soft send errors). */
+const isOpen = (s: State) => s === 'ok' || s === 'failing'
 
 interface Entry {
   output: DmxOutput
@@ -113,7 +116,7 @@ export class OutputManager {
   /** Hand a universe to an output's driver. Frames for outputs that are not ok are dropped. */
   send(outputId: string, universe: Uint8Array): void {
     const entry = this.entries.get(outputId)
-    if (entry === undefined || entry.state !== 'ok' || entry.driver === null) return
+    if (entry === undefined || !isOpen(entry.state) || entry.driver === null) return
     try {
       entry.driver.send(universe)
     } catch (err) {
@@ -128,16 +131,18 @@ export class OutputManager {
 
   health(): Record<string, OutputHealth> {
     const now = this.opts.timers.now()
-    const out: Record<string, OutputHealth> = {}
-    for (const [id, e] of this.entries) {
-      out[id] = {
-        ok: e.state === 'ok',
-        error: e.error,
-        state: e.state,
-        retryInMs: e.state === 'retrying' && e.retryAt !== null ? Math.max(0, Math.round(e.retryAt - now)) : null,
-      }
-    }
-    return out
+    // Object.fromEntries defines own properties, so an output id such as "__proto__" stays an ordinary key.
+    return Object.fromEntries(
+      [...this.entries].map(([id, e]): [string, OutputHealth] => [
+        id,
+        {
+          ok: e.state === 'ok',
+          error: e.error,
+          state: e.state,
+          retryInMs: e.state === 'retrying' && e.retryAt !== null ? Math.max(0, Math.round(e.retryAt - now)) : null,
+        },
+      ]),
+    )
   }
 
   /**
@@ -153,7 +158,7 @@ export class OutputManager {
       this.open(entry)
     }
     if (entry.opening) await entry.opening
-    if (entry.state !== 'ok') return { ok: false, error: entry.error ?? 'The output is not ready.' }
+    if (!isOpen(entry.state)) return { ok: false, error: entry.error ?? 'The output is not ready.' }
     this.send(outputId, universe)
     const after = this.entries.get(outputId)
     if (after !== entry || entry.state !== 'ok') return { ok: false, error: entry.error ?? 'The output failed.' }
@@ -187,6 +192,7 @@ export class OutputManager {
     try {
       attempt = this.opts.factory(entry.output, {
         onFault: (err) => this.fault(entry, generation, err),
+        onSendError: (err) => this.sendHealth(entry, generation, err),
         log: log.child(entry.output.id),
       })
     } catch (err) {
@@ -220,11 +226,23 @@ export class OutputManager {
   }
 
   private fault(entry: Entry, generation: number, err: Error): void {
-    if (entry.removed || entry.generation !== generation || entry.state !== 'ok') return
+    if (entry.removed || entry.generation !== generation || !isOpen(entry.state)) return
     const driver = entry.driver
     entry.driver = null
     if (driver) this.closeDriver(entry.output.id, driver)
     this.scheduleRetry(entry, err)
+  }
+
+  /** Soft send failures: keep the driver, report 'failing', back to 'ok' on the first good send. */
+  private sendHealth(entry: Entry, generation: number, err: Error | null): void {
+    if (entry.removed || entry.generation !== generation || !isOpen(entry.state)) return
+    if (err === null) {
+      entry.state = 'ok'
+      entry.error = null
+    } else {
+      entry.state = 'failing'
+      entry.error = err.message || 'Sending failed'
+    }
   }
 
   private scheduleRetry(entry: Entry, err: Error): void {

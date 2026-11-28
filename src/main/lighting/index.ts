@@ -19,7 +19,7 @@ import { FrameSubscribers } from './frameSubscribers'
 import { OutputManager, realTimers } from './outputManager'
 import { listSerialPorts, type RawPortInfo } from './serialPorts'
 import { LightingService } from './service'
-import { openArtNet, openSacn } from './udp'
+import { listIpv4Interfaces, openArtNet, openSacn } from './udp'
 
 export const SACN_SOURCE_NAME = 'Cue Control'
 
@@ -105,6 +105,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
       }
     }),
   )
+  disposers.push(ctx.ipc.handle('system.networkInterfaces', () => listIpv4Interfaces()))
   disposers.push(ctx.ipc.handle('lighting.testOutput', ({ outputId }) => service.testOutput(outputId)))
   disposers.push(
     ctx.ipc.handle('lighting.identify', ({ fixtureId }) => {

@@ -76,8 +76,8 @@ export function showWith(lighting: { outputs?: DmxOutput[]; fixtures?: Fixture[]
   }
 }
 
-export function artnet(id: string, host = '127.0.0.1', universe = 0): DmxOutput {
-  return { id, name: id, kind: 'artnet', host, universe }
+export function artnet(id: string, host = '127.0.0.1', universe = 0, interfaceAddress: string | null = null): DmxOutput {
+  return { id, name: id, kind: 'artnet', host, universe, interfaceAddress }
 }
 
 export function dmx(id: string, outputId: string, address: number, profileId: string): Fixture {

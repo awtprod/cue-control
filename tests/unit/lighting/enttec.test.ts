@@ -62,7 +62,7 @@ afterEach(() => {
 })
 
 function ctx(faults: Error[]): DriverContext {
-  return { onFault: (e) => faults.push(e), log: testLogger() }
+  return { onFault: (e) => faults.push(e), onSendError: () => undefined, log: testLogger() }
 }
 
 const output = { id: 'usb', name: 'usb', kind: 'enttec-pro' as const, portPath: PATH }

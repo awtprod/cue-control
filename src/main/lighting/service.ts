@@ -111,8 +111,8 @@ export class LightingService {
     }
     if ((force || nowMs - this.lastPublish >= FRAME_EVENT_PERIOD_MS) && this.deps.hasSubscribers()) {
       this.lastPublish = nowMs
-      const fixtures: LightingFrame['fixtures'] = {}
-      for (const [id, s] of states) fixtures[id] = s
+      // Object.fromEntries defines own properties: a fixture id such as "__proto__" stays an ordinary key.
+      const fixtures: LightingFrame['fixtures'] = Object.fromEntries(states)
       this.deps.publish({
         timeMs: nowMs,
         fixtures,

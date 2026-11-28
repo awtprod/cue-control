@@ -22,6 +22,7 @@ export const INVOKE_CHANNELS = [
   'transport.status',
   'system.displays',
   'system.serialPorts',
+  'system.networkInterfaces',
   'lighting.testOutput',
   'lighting.identify',
   'lighting.subscribeFrames',

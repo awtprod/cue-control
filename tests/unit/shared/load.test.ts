@@ -8,7 +8,7 @@ import { ShowSchema, type Show } from '../../../src/shared/schema'
 function demo(): Show {
   const show = createShow('Demo')
   const out = show.videoOutputs[0]!.id
-  show.lighting.outputs.push({ id: 'dmx', name: 'Art-Net', kind: 'artnet', host: '10.0.0.255', universe: 0 })
+  show.lighting.outputs.push({ id: 'dmx', name: 'Art-Net', kind: 'artnet', host: '10.0.0.255', universe: 0, interfaceAddress: null })
   show.lighting.fixtures.push({ id: 'fx', name: 'Front', kind: 'dmx', outputId: 'dmx', address: 1, profileId: 'dimmer' })
   show.scenes[0]!.cues.push(
     createAudioCue({ media: { path: 'a.wav', kind: 'audio', durationMs: 1_000, width: null, height: null } }),

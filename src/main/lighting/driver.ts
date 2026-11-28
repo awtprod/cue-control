@@ -17,6 +17,13 @@ export interface DmxDriver {
 export interface DriverContext {
   /** Report an asynchronous failure (socket error, port unplugged). Calling it more than once is harmless. */
   onFault(error: Error): void
+  /**
+   * Report a SOFT failure: frames are not getting through (e.g. a UDP send failed with
+   * ENETUNREACH) but the driver itself is fine and keeps sending every frame. Call with the error
+   * when sends start failing and with null on the first send that succeeds again. The manager
+   * marks the output 'failing' meanwhile and never reopens it for this.
+   */
+  onSendError(error: Error | null): void
   log: Logger
 }
 
