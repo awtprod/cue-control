@@ -732,7 +732,7 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   await expect(page.getByTestId('output-health')).toHaveText('Working', { timeout: 10_000 })
   await expect(page.getByTestId('output-health')).toHaveAttribute('data-state', 'ok')
   await page.getByTestId('test-output').click()
-  await expect(page.getByTestId('test-result')).toHaveText('Test passed: the output is open and sending.')
+  await expect(page.getByTestId('test-result')).toHaveText('Test passed: a frame left this computer (nothing confirms a receiver got it).')
   // Sending from the loopback adapter keeps it working.
   await adapter.selectOption({ value: '127.0.0.1' })
   await expect(page.getByTestId('sync-error')).toHaveCount(0)
@@ -745,14 +745,17 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   const address = page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address')
   await address.fill('1')
   await address.press('Enter')
-  await expect(page.locator('[data-fixture-id="fx-front-r"]').getByTestId('patch-problem')).toHaveText(['Shares channels with “Front wash L”; this one wins them (it comes later in the list).'])
-  await expect(page.locator('[data-fixture-id="fx-front-l"]').getByTestId('patch-problem')).toHaveText(['Shares channels with “Front wash R”, which wins them (it comes later in the list).'])
+  // The backend reports the overlap on both fixtures, by name; each row shows it once.
+  await expect(page.locator('[data-fixture-id="fx-front-r"]').getByTestId('patch-problem')).toHaveCount(1)
+  await expect(page.locator('[data-fixture-id="fx-front-r"]').getByTestId('patch-problem')).toContainText('Front wash L')
+  await expect(page.locator('[data-fixture-id="fx-front-l"]').getByTestId('patch-problem')).toHaveCount(1)
+  await expect(page.locator('[data-fixture-id="fx-front-l"]').getByTestId('patch-problem')).toContainText('Front wash R')
 
   // The Bluetooth fixture renders the real panel; with no device it says so plainly.
   const ble = page.locator('[data-testid="fixture"][data-fixture-id="fx-key"]')
   await expect(ble.getByTestId('ble-panel')).toBeVisible()
   await expect(ble.getByTestId('ble-connection')).toHaveText('Not connected')
-  await expect(ble.getByTestId('ble-panel')).toContainText(/Web Bluetooth is not available in this window|None chosen/)
+  await expect(ble.getByTestId('ble-availability')).toHaveText('No Bluetooth adapter available on this computer.')
   await expect(ble.getByTestId('ble-panel')).toContainText('Unverified against real lights')
   await ble.getByTestId('ble-model').selectOption('RGB660 PRO')
   await expect(ble.getByTestId('ble-model')).toHaveValue('RGB660 PRO')

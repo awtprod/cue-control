@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { buildPatch } from '../../../src/main/lighting/patch'
-import { CCT_CHANNEL_MAX_K, CCT_CHANNEL_MIN_K, colourCaps, colourModeOf, colourModes, describeHealth, fixturePatchProblems, withCct, withColourMode } from '../../../src/renderer/control/model/lighting'
+import { CCT_CHANNEL_MAX_K, CCT_CHANNEL_MIN_K, colourCaps, colourModeOf, colourModes, describeHealth, describeTest, fixturePatchProblems, withCct, withColourMode } from '../../../src/renderer/control/model/lighting'
 import type { OutputHealth } from '../../../src/shared/ipc'
 import { parseShowJson } from '../../../src/shared/load'
 import type { Fixture, LookEntry, Show } from '../../../src/shared/schema'
@@ -22,27 +22,24 @@ describe('output health in plain words', () => {
     expect(describeHealth(h('failing', 'send ENETUNREACH 10.0.0.9:6454'))).toEqual({ tone: 'bad', text: 'Not reachable, still sending: send ENETUNREACH 10.0.0.9:6454' })
     expect(describeHealth(h('retrying', 'port not found', 4_200))).toEqual({ tone: 'bad', text: 'Retrying in 5 s: port not found' })
     expect(describeHealth(h('retrying', null, 300)).text).toBe('Retrying in 1 s')
-    // The serial driver's errors arrive as "Error: ..."; the prefix is dropped.
-    expect(describeHealth(h('retrying', 'Error: No such file or directory, cannot open /dev/ttyX', 900)).text).toBe('Retrying in 1 s: No such file or directory, cannot open /dev/ttyX')
   })
 })
 
-describe('fixture patch problems: the show checks and the backend agree, one message each', () => {
-  it('reports an overlap once on each fixture, with names, matching the backend’s winner', () => {
+describe('fixture patch problems come from the backend’s structured report', () => {
+  it('an overlap shows once on each of the two fixtures, in the backend’s words (names, not ids)', () => {
     const show = withFixtures(demo(), (fs) => fs.map((f) => (f.id === 'fx-front-r' && f.kind === 'dmx' ? { ...f, address: 1 } : f)))
     const backend = buildPatch(show).problems
-    // The backend reports the later fixture only, naming the other by id.
-    expect(backend.map((p) => p.fixtureId)).toEqual(['fx-front-r'])
     const left = fixturePatchProblems(show, fixture(show, 'fx-front-l'), backend)
     const right = fixturePatchProblems(show, fixture(show, 'fx-front-r'), backend)
-    expect(left).toEqual(['Shares channels with “Front wash R”, which wins them (it comes later in the list).'])
-    expect(right).toEqual(['Shares channels with “Front wash L”; this one wins them (it comes later in the list).'])
-    // Without the backend the same words come from the show alone.
-    expect(fixturePatchProblems(show, fixture(show, 'fx-front-r'), null)).toEqual(right)
+    expect(left).toHaveLength(1)
+    expect(right).toHaveLength(1)
+    expect(left[0]).toContain('Front wash R')
+    expect(right[0]).toContain('Front wash L')
+    for (const m of [...left, ...right]) expect(m).not.toMatch(/fx-front|dmx-artnet/)
     expect(fixturePatchProblems(demo(), fixture(demo(), 'fx-back'), buildPatch(demo()).problems)).toEqual([])
   })
 
-  it('missing output, unknown profile and past channel 512: one message each, in plain words', () => {
+  it('missing output, unknown profile and past channel 512: one message each; the show’s checks stand in before the first frame', () => {
     const show = withFixtures(demo(), (fs) => [
       ...fs,
       { id: 'fx-lost', name: 'Lost', kind: 'dmx', outputId: 'gone', address: 1, profileId: 'dimmer' },
@@ -50,22 +47,19 @@ describe('fixture patch problems: the show checks and the backend agree, one mes
       { id: 'fx-far', name: 'Far', kind: 'dmx', outputId: 'dmx-artnet', address: 511, profileId: 'rgbw' },
     ])
     const backend = buildPatch(show).problems
-    expect(fixturePatchProblems(show, fixture(show, 'fx-lost'), backend)).toEqual(['Its output does not exist, so it is not sent.'])
-    expect(fixturePatchProblems(show, fixture(show, 'fx-odd'), backend)).toEqual(['Its profile is unknown, so it is not sent.'])
-    expect(fixturePatchProblems(show, fixture(show, 'fx-far'), backend)).toEqual(['Runs past channel 512, so it is not sent.'])
-    for (const p of backend) expect(fixturePatchProblems(show, fixture(show, p.fixtureId), backend).join(' ')).not.toMatch(/"fx-|"dmx-|"gone"/)
+    for (const id of ['fx-lost', 'fx-odd', 'fx-far']) {
+      expect(fixturePatchProblems(show, fixture(show, id), backend)).toHaveLength(1)
+      expect(fixturePatchProblems(show, fixture(show, id), null)).toHaveLength(1)
+    }
+    expect(backend.map((p) => p.kind).sort()).toEqual(['missing-output', 'missing-profile', 'overflow'])
   })
 })
 
-describe('structured patch problems from a newer backend are used when present', () => {
-  it('one message per problem, the backend’s named wording winning', () => {
-    const show = withFixtures(demo(), (fs) => fs.map((f) => (f.id === 'fx-front-r' && f.kind === 'dmx' ? { ...f, address: 1 } : f)))
-    const structured = [
-      { fixtureId: 'fx-front-l', kind: 'overlap', otherFixtureId: 'fx-front-r', outputId: 'dmx-artnet', message: 'Overlaps “Front wash R” on “Art-Net universe 0”; “Front wash R” wins.' },
-      { fixtureId: 'fx-front-r', kind: 'overlap', otherFixtureId: 'fx-front-l', outputId: 'dmx-artnet', message: 'Overlaps “Front wash L” on “Art-Net universe 0”; this fixture wins.' },
-    ]
-    expect(fixturePatchProblems(show, fixture(show, 'fx-front-l'), structured)).toEqual(['Overlaps “Front wash R” on “Art-Net universe 0”; “Front wash R” wins.'])
-    expect(fixturePatchProblems(show, fixture(show, 'fx-front-r'), structured)).toEqual(['Overlaps “Front wash L” on “Art-Net universe 0”; this fixture wins.'])
+describe('the Test button says what was proved', () => {
+  it('words each proof', () => {
+    expect(describeTest({ ok: true, proof: 'sending', message: 'x' })).toEqual({ ok: true, text: 'Test passed: a frame left this computer (nothing confirms a receiver got it).' })
+    expect(describeTest({ ok: true, proof: 'port-accepting', message: 'x' })).toEqual({ ok: true, text: 'Test passed: the USB port is open and took a frame.' })
+    expect(describeTest({ ok: false, error: 'Port not found' })).toEqual({ ok: false, text: 'Test failed: Port not found' })
   })
 })
 

@@ -2,10 +2,9 @@
 // and what colour a fixture can take.
 
 import { findProfile } from '../../../shared/fixtures'
-import type { OutputHealth, PatchProblem } from '../../../shared/ipc'
+import type { OutputHealth, PatchProblem, TestOutputResult } from '../../../shared/ipc'
 import { findProblems } from '../../../shared/problems'
-import { CCT_MAX_K, CCT_MIN_K, DMX_UNIVERSE_SIZE, type Fixture, type LookEntry, type Show } from '../../../shared/schema'
-import { footprint } from './setup'
+import { CCT_MAX_K, CCT_MIN_K, type Fixture, type LookEntry, type Show } from '../../../shared/schema'
 
 // ---------- output health ----------
 
@@ -14,15 +13,9 @@ export interface HealthWords {
   text: string
 }
 
-/** Driver errors arrive as "Error: ..." (a stringified Error); the prefix tells the operator nothing. */
-export function cleanError(message: string | null): string | null {
-  return message === null ? null : message.replace(/^(?:Error:\s*)+/, '')
-}
-
 /** opening / ok / failing / retrying in words an operator understands. */
-export function describeHealth(health: OutputHealth | undefined): HealthWords {
-  if (!health) return { tone: 'unknown', text: 'No live status yet' }
-  const h = { ...health, error: cleanError(health.error) }
+export function describeHealth(h: OutputHealth | undefined): HealthWords {
+  if (!h) return { tone: 'unknown', text: 'No live status yet' }
   switch (h.state) {
     case 'opening':
       return { tone: 'busy', text: 'Starting…' }
@@ -39,82 +32,25 @@ export function describeHealth(health: OutputHealth | undefined): HealthWords {
 
 // ---------- fixture problems ----------
 
-/** One kind of patch problem; the backend's and the show checks' versions of it are merged. */
-type ProblemKey = string
-
-interface Classified {
-  key: ProblemKey
-  text: string
-}
-
-const nameOf = (show: Show, fixtureId: string) => show.lighting.fixtures.find((f) => f.id === fixtureId)?.name || 'another fixture'
-
 /**
- * A newer backend sends structured problems (`kind`, `otherFixtureId`, a `message` that already uses
- * names, both fixtures of an overlap). Read them when present; otherwise fall back to the message.
- */
-function classifyStructured(p: PatchProblem): Classified | null {
-  const x = p as PatchProblem & { kind?: unknown; otherFixtureId?: unknown }
-  if (typeof x.kind !== 'string') return null
-  const kind = x.kind.toLowerCase()
-  if (kind.includes('overlap') && typeof x.otherFixtureId === 'string') return { key: `overlap:${x.otherFixtureId}`, text: p.message }
-  if (kind.includes('output')) return { key: 'no-output', text: p.message }
-  if (kind.includes('profile')) return { key: 'no-profile', text: p.message }
-  if (kind.includes('past') || kind.includes('512') || kind.includes('range')) return { key: 'past-512', text: p.message }
-  if (kind.includes('channel')) return { key: 'no-channels', text: p.message }
-  return { key: `other:${kind}:${p.message}`, text: p.message }
-}
-
-/** Turn the backend's message (which names fixtures and outputs by id) into the operator's words. */
-function classifyBackend(show: Show, p: PatchProblem): Classified {
-  const structured = classifyStructured(p)
-  if (structured) return structured
-  const overlap = /^Overlaps fixture "(.+)" on output/.exec(p.message)
-  if (overlap) return { key: `overlap:${overlap[1]}`, text: `Shares channels with “${nameOf(show, overlap[1] as string)}”; this one wins them (it comes later in the list).` }
-  if (/^Patched to output .* does not exist/.test(p.message)) return { key: 'no-output', text: 'Its output does not exist, so it is not sent.' }
-  if (/^Unknown profile/.test(p.message)) return { key: 'no-profile', text: 'Its profile is unknown, so it is not sent.' }
-  if (/runs past channel/.test(p.message)) return { key: 'past-512', text: `Runs past channel ${DMX_UNIVERSE_SIZE}, so it is not sent.` }
-  if (/has no channels/.test(p.message)) return { key: 'no-channels', text: 'Its profile has no channels, so nothing is sent.' }
-  return { key: `other:${p.message}`, text: p.message }
-}
-
-/**
- * Every problem with a fixture's patch, once each: the show's own checks (always available) merged
- * with what the lighting backend reports while it runs. Overlaps follow the backend's rule: the
- * fixture later in the list wins the shared channels.
+ * Every problem with a fixture's patch, once each. While the lighting backend runs, its structured
+ * report is the truth (`LightingFrame.patch`: an overlap is reported on both fixtures, the message
+ * already uses names). Before the first frame arrives, the show's own checks stand in (overlaps are
+ * left to the backend).
  */
 export function fixturePatchProblems(show: Show, fixture: Fixture, backend: readonly PatchProblem[] | null): string[] {
-  const found = new Map<ProblemKey, string>()
-  if (fixture.kind === 'dmx') {
-    for (const p of findProblems(show)) {
-      if (p.cueId !== null || p.fixtureId !== fixture.id) continue
-      if (/does not exist/.test(p.message)) found.set('no-output', 'Its output does not exist, so it is not sent.')
-      else if (/unknown profile/.test(p.message)) found.set('no-profile', 'Its profile is unknown, so it is not sent.')
-      else if (/runs past channel/.test(p.message)) found.set('past-512', `Runs past channel ${DMX_UNIVERSE_SIZE}, so it is not sent.`)
-    }
-    const mine = footprint(show, fixture)
-    const index = show.lighting.fixtures.findIndex((f) => f.id === fixture.id)
-    if (mine) {
-      show.lighting.fixtures.forEach((other, i) => {
-        if (other.id === fixture.id || other.kind !== 'dmx' || other.outputId !== fixture.outputId) return
-        const theirs = footprint(show, other)
-        if (!theirs || theirs.first > mine.last || mine.first > theirs.last) return
-        found.set(
-          `overlap:${other.id}`,
-          i < index
-            ? `Shares channels with “${other.name || 'another fixture'}”; this one wins them (it comes later in the list).`
-            : `Shares channels with “${other.name || 'another fixture'}”, which wins them (it comes later in the list).`,
-        )
-      })
-    }
-  }
-  for (const p of backend ?? []) {
-    if (p.fixtureId !== fixture.id) continue
-    const c = classifyBackend(show, p)
-    // A structured backend message already uses names and is authoritative; otherwise ours is kept.
-    if (!found.has(c.key) || 'kind' in p) found.set(c.key, c.text)
-  }
-  return [...found.values()]
+  if (backend !== null) return backend.filter((p) => p.fixtureId === fixture.id).map((p) => p.message)
+  return findProblems(show)
+    .filter((p) => p.cueId === null && p.fixtureId === fixture.id)
+    .map((p) => p.message)
+}
+
+/** The Test button's result, worded from what the backend proved. */
+export function describeTest(r: TestOutputResult): { ok: boolean; text: string } {
+  if (!r.ok) return { ok: false, text: `Test failed: ${r.error}` }
+  return r.proof === 'port-accepting'
+    ? { ok: true, text: 'Test passed: the USB port is open and took a frame.' }
+    : { ok: true, text: 'Test passed: a frame left this computer (nothing confirms a receiver got it).' }
 }
 
 // ---------- colour ----------

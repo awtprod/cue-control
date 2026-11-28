@@ -2,6 +2,7 @@
 // without one switching the stream off for the other.
 
 import { useEffect, useState } from 'react'
+import { errorMessage } from '../../../shared/errorMessage'
 import type { CueApi, LightingFrame } from '../../../shared/ipc'
 
 export interface FrameFeed {
@@ -10,9 +11,7 @@ export interface FrameFeed {
 
 function describe(err: unknown): string {
   const m = err instanceof Error ? err.message : String(err)
-  return /No handler registered/i.test(m)
-    ? 'Live lighting output is not available yet: it arrives with the lighting update. Looks still run in the engine.'
-    : `Live lighting output failed: ${m.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`
+  return `Live lighting output is not available: ${errorMessage(m.replace(/^Error invoking remote method '[^']+':\s*/, ''))}. Looks still run in the engine.`
 }
 
 export function createFrameFeed(api: CueApi): FrameFeed {

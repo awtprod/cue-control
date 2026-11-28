@@ -2,6 +2,7 @@
 // Components call these; they never talk to window.cue or the session directly for actions.
 
 import type { EngineStatus } from '../../../shared/engine'
+import { errorMessage } from '../../../shared/errorMessage'
 import type { CueApi, ShowState } from '../../../shared/ipc'
 import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
 import { copyCues, pasteCues } from '../model/clipboard'
@@ -13,8 +14,10 @@ import { ShowSession } from './session'
 import type { Store } from './store'
 import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type Mode, type StatusState, type UiState } from './ui'
 
+/** A failed invoke in plain words: Electron's "Error invoking remote method" wrapper removed, then the shared helper. */
 function message(err: unknown): string {
-  return err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : String(err)
+  const m = err instanceof Error ? err.message : String(err)
+  return errorMessage(m.replace(/^Error invoking remote method '[^']+':\s*/, ''))
 }
 
 export class Controller {

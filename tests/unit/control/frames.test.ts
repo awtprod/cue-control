@@ -46,7 +46,7 @@ describe('frame feed', () => {
     const off = feed.subscribe(() => undefined, e1)
     await Promise.resolve()
     await Promise.resolve()
-    expect(e1).toHaveBeenCalledWith(expect.stringMatching(/arrives with the lighting update/))
+    expect(e1).toHaveBeenCalledWith("Live lighting output is not available: No handler registered for 'lighting.subscribeFrames'. Looks still run in the engine.")
     const e2 = vi.fn()
     feed.subscribe(() => undefined, e2)
     expect(e2).toHaveBeenCalledTimes(1)

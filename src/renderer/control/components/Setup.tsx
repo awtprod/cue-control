@@ -17,7 +17,8 @@ import {
   type VideoOutput,
 } from '../../../shared/schema'
 import * as E from '../model/edits'
-import { cleanError, describeHealth, fixturePatchProblems } from '../model/lighting'
+import { errorMessage } from '../../../shared/errorMessage'
+import { describeHealth, describeTest, fixturePatchProblems } from '../model/lighting'
 import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, footprint, newBleFixture, newDmxFixture, newProfile, type DmxKind } from '../model/setup'
 import { useLightingFrame } from '../state/frames'
 import { useController, useSession, useUi } from '../state/hooks'
@@ -35,9 +36,10 @@ const TABS: Array<{ id: SetupTab; label: string }> = [
   { id: 'show', label: 'Show settings' },
 ]
 
+/** A failed invoke in plain words: Electron's "Error invoking remote method" wrapper removed, then the shared helper. */
 function errText(err: unknown): string {
   const m = err instanceof Error ? err.message : String(err)
-  return m.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+  return errorMessage(m.replace(/^Error invoking remote method '[^']+':\s*/, ''))
 }
 
 function useChange() {
@@ -238,7 +240,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: OutputHea
               .ready('Test')
               .then((ok) => (ok ? c.api.invoke('lighting.testOutput', { outputId: output.id }) : { ok: false as const, error: 'the show on screen is not applied yet' }))
               .then(
-                (r) => setTest(r.ok ? 'Test passed: the output is open and sending.' : `Test failed: ${cleanError(r.error) ?? ''}`),
+                (r) => setTest(describeTest(r).text),
                 (err: unknown) => setTest(`Test failed: ${errText(err)}`),
               )
           }}
