@@ -133,8 +133,16 @@ export function TransportBar() {
             </ul>
           </>
         ) : (
-          <div className="standby-lead none" data-testid="playhead">
-            {playhead ? `End of ${sceneName || 'the scene'}` : 'Nothing to stand by on'}
+          <div className="standby-parked">
+            <div className="standby-lead none" data-testid="playhead">
+              {playhead ? `End of ${sceneName || 'the scene'}` : 'Nothing to stand by on'}
+            </div>
+            {playhead && (show.scenes.find((s) => s.id === playhead.sceneId)?.cues.length ?? 0) > 0 && (
+              <button type="button" onClick={() => c.standbyToTop(playhead.sceneId)} data-testid="standby-top">
+                Back to the top of {sceneName || 'the scene'}
+              </button>
+            )}
+            {!playhead && <span className="muted">Add a cue to get started.</span>}
           </div>
         )}
       </div>

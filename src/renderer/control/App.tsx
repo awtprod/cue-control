@@ -178,12 +178,12 @@ export function App() {
   const clampW = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v))
   const sidebar = clampW(layout.sidebar, 150, 340)
   const inspector = clampW(layout.inspector, 320, 720)
-  // The inspector gives way on narrow windows so the cue list always keeps ~470 px.
-  const inspectorCol = `max(320px, min(${inspector}px, calc(100vw - ${sidebar + 482}px)))`
+  // The inspector gives way on narrow windows so the cue list always keeps ~550 px.
+  const inspectorCol = `max(320px, min(${inspector}px, calc(100vw - ${sidebar + 560}px)))`
   const edit = mode === 'edit'
 
   return (
-    <div className={`app mode-${mode}`} data-mode={mode}>
+    <div className={`app mode-${mode}`} data-mode={mode} style={{ ['--sidebar-w' as string]: `${sidebar}px` }}>
       <FileBar />
       <TransportBar />
       <SyncBanner />

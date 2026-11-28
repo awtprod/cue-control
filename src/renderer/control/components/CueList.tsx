@@ -51,7 +51,7 @@ function LiveCell({ cueId }: { cueId: string }) {
     <div className={`cell live-cell on s-${inst.state}`} data-testid="row-live" data-state={inst.state}>
       <div className="live-top">
         <span className="live-state">{STATE_LABEL[inst.state]}</span>
-        <span className="live-time">{inst.remainingMs === null ? 'open' : formatRemaining(inst.remainingMs)}</span>
+        <span className="live-time">{inst.remainingMs === null ? '' : formatRemaining(inst.remainingMs)}</span>
       </div>
       <div className="meter" role="meter" aria-label="Level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
         <div style={{ width: `${pct}%` }} />

@@ -1,9 +1,10 @@
 // The operator UI end to end: build on the demo show, edit envelopes, run it, save, relaunch.
 
-import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Locator, type Page } from '@playwright/test'
+import { createAudioCue, createLightCue, createScene, createShow, createVideoCue } from '../../src/shared/defaults'
 
 const root = join(__dirname, '../..')
 let app: ElectronApplication | undefined
@@ -308,4 +309,63 @@ test('moves cues between scenes by dragging, copies and pastes, and opens setup 
     return (window as unknown as { __cspProbe?: boolean }).__cspProbe === true
   })
   expect(inlineRan).toBe(false)
+})
+
+test('a 50-scene show with a 500-cue scene stays responsive', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
+  const show = createShow('Big show')
+  const output = show.videoOutputs[0]?.id ?? ''
+  show.scenes = Array.from({ length: 50 }, (_, s) => {
+    const sc = createScene(`Scene ${s + 1}`)
+    const n = s === 49 ? 500 : 20
+    sc.cues = Array.from({ length: n }, (_, i) => {
+      const number = `${s + 1}.${i + 1}`
+      const start = { trigger: i % 3 === 0 ? ('go' as const) : ('with-previous' as const) }
+      if (i % 3 === 0) return createLightCue({ number, name: `Look ${number}`, start })
+      if (i % 3 === 1) return createAudioCue({ number, name: `Sound ${number}`, start })
+      return createVideoCue(output, { number, name: `Picture ${number}`, start })
+    })
+    return sc
+  })
+  const file = join(dir, 'big.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+  const page = await launch(file)
+  await expect(page.getByTestId('scene')).toHaveCount(50)
+
+  const t0 = Date.now()
+  await selectScene(page, 'Scene 50')
+  await expect(page.getByTestId('scene-title')).toHaveText('Scene 50')
+  await expect(rows(page).first().getByTestId('cue-name')).toHaveText('Look 50.1')
+  expect(Date.now() - t0).toBeLessThan(2_000)
+  // Virtualised: only the visible rows (plus a margin) are in the page.
+  expect(await rows(page).count()).toBeLessThan(60)
+
+  // Keyboard to the bottom and edit the last cue.
+  await rows(page).first().click()
+  await page.keyboard.press('End')
+  const last = rows(page).filter({ has: page.getByTestId('cue-name').getByText('Look 50.499', { exact: true }) })
+  await expect(page.locator('[data-testid="cue-row"][data-selected="true"]').getByTestId('cue-name')).toHaveText('Sound 50.500')
+  await last.click()
+  const t1 = Date.now()
+  await typeInto(page.getByTestId('cue-name-input'), 'Final look')
+  await expect(rows(page).filter({ has: page.getByText('Final look', { exact: true }) })).toHaveCount(1)
+  expect(Date.now() - t1).toBeLessThan(1_500)
+
+  // GO a few times while the list is live; the UI keeps up.
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Home')
+  await row(page, 'Look 50.1').getByTestId('set-standby').click()
+  await expect(page.getByTestId('playhead')).toHaveText('50.1 Look 50.1')
+  for (let i = 0; i < 3; i++) {
+    await page.getByTestId('go').click()
+    await page.waitForTimeout(300)
+  }
+  // These generated cues have no files and empty looks, so they finish at once and report errors;
+  // standby still walks down the list.
+  await expect(page.getByTestId('engine-error').first()).toBeVisible()
+  await expect(page.getByTestId('playhead')).toHaveText('50.10 Look 50.10')
+  const t2 = Date.now()
+  await selectScene(page, 'Scene 1')
+  await selectScene(page, 'Scene 50')
+  expect(Date.now() - t2).toBeLessThan(2_000)
 })

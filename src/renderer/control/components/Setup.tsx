@@ -182,7 +182,7 @@ function OutputsTab() {
   return (
     <div>
       <p className="note">One output sends one DMX universe. Fixtures are patched to an output in the Fixtures tab.</p>
-      {error !== null && <p className="note">Live output status is not available yet ({error}).</p>}
+      {error !== null && <p className="note">{error}</p>}
       <ul className="setup-list">
         {outputs.map((o) => (
           <OutputEditor key={o.id} output={o} health={frame?.outputs[o.id]} />
@@ -213,53 +213,59 @@ function FixtureEditor({ fixture, show, clashes }: { fixture: Fixture; show: Sho
   const fp = footprint(show, fixture)
   const profiles = [...BUILT_IN_PROFILES, ...show.lighting.customProfiles]
   return (
-    <li className="setup-item" data-testid="fixture" data-fixture-id={fixture.id}>
-      <div className="setup-item-head">
+    <li className="setup-item fixture-item" data-testid="fixture" data-fixture-id={fixture.id}>
+      <div className="fixture-line">
         <NameField value={fixture.name} onCommit={(name) => set((f) => ({ ...f, name }))} testId="fixture-name" />
-        <span className="kind-tag">{fixture.kind === 'dmx' ? 'DMX' : 'Bluetooth'}</span>
+        {fixture.kind === 'dmx' ? (
+          <>
+            <Select<string>
+              label="Output"
+              value={show.lighting.outputs.some((o) => o.id === fixture.outputId) ? fixture.outputId : ''}
+              options={show.lighting.outputs.map((o) => ({ value: o.id, label: o.name || DMX_KIND_LABEL[o.kind] }))}
+              onChange={(outputId) => set((f) => ({ ...f, outputId }) as Fixture)}
+            />
+            <NumberField label="Address" value={fixture.address} min={1} max={DMX_UNIVERSE_SIZE} width={62} testId="fixture-address" onCommit={(address) => set((f) => ({ ...f, address: Math.round(address) }) as Fixture)} />
+            <Select<string>
+              label="Profile"
+              value={profiles.some((p) => p.id === fixture.profileId) ? fixture.profileId : ''}
+              options={profiles.map((p) => ({ value: p.id, label: `${p.name} (${p.channels.length} ch)` }))}
+              onChange={(profileId) => set((f) => ({ ...f, profileId }) as Fixture)}
+            />
+            <span className="footprint muted">{fp ? (fp.first === fp.last ? `Ch ${fp.first}` : `Ch ${fp.first}–${fp.last}`) : 'Unknown profile'}</span>
+          </>
+        ) : (
+          <span className="kind-tag">Bluetooth</span>
+        )}
+        <span className="fixture-buttons">
+          <button
+            type="button"
+            onClick={() =>
+              void c.session
+                .flush()
+                .then(() => c.api.invoke('lighting.identify', { fixtureId: fixture.id }))
+                .catch((err: unknown) => c.error(`Cannot identify yet: ${errText(err)}`))
+            }
+          >
+            Identify
+          </button>
+          <button
+            type="button"
+            className="danger-text icon-btn"
+            aria-label={`Remove ${fixture.name}`}
+            title="Remove"
+            onClick={() => change((s) => ({ ...s, lighting: { ...s.lighting, fixtures: s.lighting.fixtures.filter((f) => f.id !== fixture.id) } }))}
+          >
+            ×
+          </button>
+        </span>
       </div>
-      {fixture.kind === 'dmx' ? (
-        <div className="setup-fields">
-          <Select<string>
-            label="Output"
-            value={show.lighting.outputs.some((o) => o.id === fixture.outputId) ? fixture.outputId : ''}
-            options={show.lighting.outputs.map((o) => ({ value: o.id, label: o.name || DMX_KIND_LABEL[o.kind] }))}
-            onChange={(outputId) => set((f) => ({ ...f, outputId }) as Fixture)}
-          />
-          <NumberField label="Start address" value={fixture.address} min={1} max={DMX_UNIVERSE_SIZE} width={70} testId="fixture-address" onCommit={(address) => set((f) => ({ ...f, address: Math.round(address) }) as Fixture)} />
-          <Select<string>
-            label="Profile"
-            value={profiles.some((p) => p.id === fixture.profileId) ? fixture.profileId : ''}
-            options={profiles.map((p) => ({ value: p.id, label: `${p.name} (${p.channels.length} ch)` }))}
-            onChange={(profileId) => set((f) => ({ ...f, profileId }) as Fixture)}
-          />
-          <span className="footprint muted">{fp ? (fp.first === fp.last ? `Channel ${fp.first}` : `Channels ${fp.first}–${fp.last}`) : 'Unknown profile'}</span>
-        </div>
-      ) : (
-        <BleFixtureSlot fixtureId={fixture.id} />
-      )}
+      {fixture.kind === 'ble' && <BleFixtureSlot fixtureId={fixture.id} />}
       {clashes.length > 0 && (
         <p className="note warn" data-testid="overlap-warning">
           Shares channels with {clashes.map((f) => `“${f.name}”`).join(', ')}. That is fine if they should move together; otherwise change the address.
         </p>
       )}
       {fp && fp.last > DMX_UNIVERSE_SIZE && <p className="note warn">Runs past channel {DMX_UNIVERSE_SIZE}.</p>}
-      <div className="setup-item-foot">
-        <button
-          type="button"
-          onClick={() =>
-            void c.session
-              .flush()
-              .then(() => c.api.invoke('lighting.identify', { fixtureId: fixture.id }))
-              .catch((err: unknown) => c.error(`Cannot identify yet: ${errText(err)}`))
-          }
-        >
-          Identify
-        </button>
-        <button type="button" className="danger-text" onClick={() => change((s) => ({ ...s, lighting: { ...s.lighting, fixtures: s.lighting.fixtures.filter((f) => f.id !== fixture.id) } }))}>
-          Remove
-        </button>
-      </div>
     </li>
   )
 }

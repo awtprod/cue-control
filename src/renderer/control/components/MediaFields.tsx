@@ -123,9 +123,10 @@ function VolumeControl({ cue, change }: { cue: AudioCue | VideoCue; change: (fn:
         value={cue.volumeDb}
         format={formatDb}
         testId="volume-fader"
+        showValue={false}
         onChange={(volumeDb) => change((q) => ({ ...q, volumeDb }) as Cue, `vol:${cue.id}`)}
       />
-      <NumberField label="dB" value={cue.volumeDb} min={VOLUME_DB_MIN} max={VOLUME_DB_MAX} decimals={1} width={64} testId="volume-db" onCommit={(volumeDb) => change((q) => ({ ...q, volumeDb }) as Cue)} />
+      <NumberField label="Volume in dB" className="label-hidden" unit="dB" value={cue.volumeDb} min={VOLUME_DB_MIN} max={VOLUME_DB_MAX} decimals={1} width={64} testId="volume-db" onCommit={(volumeDb) => change((q) => ({ ...q, volumeDb }) as Cue)} />
     </div>
   )
 }

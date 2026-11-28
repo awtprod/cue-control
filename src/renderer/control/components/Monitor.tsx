@@ -1,7 +1,7 @@
 // Live lighting monitor: a swatch per fixture with its current colour and level, and the 512
 // channels of every DMX output. Subscribes to `lighting.frame` only while open.
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FixtureState } from '../../../shared/engine'
 import { cctToRgb } from '../../../shared/color'
 import { own } from '../../../shared/own'
@@ -22,12 +22,19 @@ const COLS = 32
 
 function ChannelGrid({ values, name }: { values: Uint8Array | undefined; name: string }) {
   const canvas = useRef<HTMLCanvasElement>(null)
+  const [w, setW] = useState(0)
+  useLayoutEffect(() => {
+    const el = canvas.current
+    if (!el) return
+    const ro = new ResizeObserver(([e]) => e && setW(Math.floor(e.contentRect.width)))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
   useEffect(() => {
     const el = canvas.current
     const ctx = el?.getContext('2d')
-    if (!el || !ctx) return
+    if (!el || !ctx || w === 0) return
     const dpr = window.devicePixelRatio || 1
-    const w = el.clientWidth
     const cell = w / COLS
     const rows = DMX_UNIVERSE_SIZE / COLS
     el.width = Math.round(w * dpr)
@@ -51,7 +58,7 @@ function ChannelGrid({ values, name }: { values: Uint8Array | undefined; name: s
         ctx.fillText(String(v), x + cell / 2, y + cell / 2)
       }
     }
-  }, [values])
+  }, [values, w])
   return <canvas ref={canvas} className="channel-grid" role="img" aria-label={`${name}: channel levels`} />
 }
 
@@ -64,7 +71,7 @@ export function LightMonitor() {
     <Dialog title="Light monitor" modal={false} onClose={() => c.closeDialog()} className="monitor" testId="monitor">
       {error !== null && (
         <p className="note" data-testid="monitor-unavailable">
-          Live lighting output is not available yet ({error}). It arrives with the lighting update; looks still run in the engine.
+          {error}
         </p>
       )}
       {error === null && frame === null && <p className="note">Waiting for the first frame…</p>}

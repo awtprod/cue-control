@@ -211,7 +211,35 @@ export class Controller {
       this.toast('Show mode is on: switch to Edit to change the show.')
       return false
     }
-    return this.session.edit(fn, key)
+    const parkedEmpty = this.parkedOnEmptyScene()
+    const changed = this.session.edit(fn, key)
+    if (changed && parkedEmpty !== false) this.standbyOnFirstCue(parkedEmpty)
+    return changed
+  }
+
+  /**
+   * Standby parked in a scene that has no cues (a new show, a new scene) would leave GO dead once
+   * cues are added. Returns that scene's id, null when there is no standby at all, false otherwise.
+   */
+  private parkedOnEmptyScene(): string | null | false {
+    const ph = this.status.get().status?.playhead
+    if (ph === undefined) return false
+    if (ph === null) return null
+    if (ph.cueId !== null) return false
+    const scene = this.session.show.scenes.find((s) => s.id === ph.sceneId)
+    return scene && scene.cues.length === 0 ? scene.id : false
+  }
+
+  private standbyOnFirstCue(sceneId: string | null): void {
+    const show = this.session.show
+    const scene = sceneId === null ? show.scenes.find((s) => s.cues.length > 0) : show.scenes.find((s) => s.id === sceneId)
+    const first = scene?.cues.find((c) => c.enabled) ?? scene?.cues[0]
+    if (first) void this.setStandby(first.id)
+  }
+
+  /** Standby parked at the end of a scene: go back to its first step. */
+  standbyToTop(sceneId: string): void {
+    this.standbyOnFirstCue(sceneId)
   }
 
   /** Edits from inspector fields and setup. `key` merges quick repeats (fader drags) into one undo step. */
@@ -410,9 +438,9 @@ export class Controller {
     try {
       ref = await this.api.invoke('media.pick', { kind })
     } catch (err) {
-      this.toast(
-        `${justAdded ? 'Cue added without a file: ' : ''}the file picker is not available yet (${message(err)}). Reuse a file already in this show from the inspector.`,
-      )
+      const missing = /No handler registered/i.test(message(err))
+      const why = missing ? 'choosing files arrives with the media update' : `the file picker failed (${message(err)})`
+      this.toast(`${justAdded ? 'Cue added without a file: ' : 'No file chosen: '}${why}. Until then, reuse a file already in this show from the inspector.`)
       return
     }
     if (ref === null) return

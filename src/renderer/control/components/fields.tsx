@@ -124,13 +124,14 @@ interface NumberFieldProps {
   disabled?: boolean
   testId?: string
   width?: number
+  className?: string
 }
 
-export function NumberField({ label, value, min, max, unit, decimals = 0, onCommit, mixed, disabled, testId, width }: NumberFieldProps) {
+export function NumberField({ label, value, min, max, unit, decimals = 0, onCommit, mixed, disabled, testId, width, className }: NumberFieldProps) {
   const id = useId()
   const shown = value === null || mixed ? '' : String(Number(value.toFixed(decimals)))
   return (
-    <div className="labelled">
+    <div className={`labelled ${className ?? ''}`}>
       <label htmlFor={id}>{label}</label>
       <span className="with-unit">
         <DraftInput
@@ -231,10 +232,12 @@ interface SliderProps {
   disabled?: boolean
   testId?: string
   className?: string
+  /** Hide the readout when a number field next to the slider already shows the value. */
+  showValue?: boolean
 }
 
 /** A range input with a live readout. Keep `onChange` cheap: it fires on every movement. */
-export function Slider({ label, value, min, max, step, onChange, format, disabled, testId, className }: SliderProps) {
+export function Slider({ label, value, min, max, step, onChange, format, disabled, testId, className, showValue = true }: SliderProps) {
   const id = useId()
   return (
     <div className={`slider ${className ?? ''}`}>
@@ -251,7 +254,7 @@ export function Slider({ label, value, min, max, step, onChange, format, disable
         aria-valuetext={format(value)}
         onChange={(e) => onChange(Number(e.target.value))}
       />
-      <output htmlFor={id}>{format(value)}</output>
+      {showValue && <output htmlFor={id}>{format(value)}</output>}
     </div>
   )
 }
