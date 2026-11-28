@@ -2,7 +2,7 @@
 // ends (in words), then what it plays. With several cues selected, the shared timing fields edit
 // all of them at once.
 
-import { useMemo, useId, type ReactNode } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { Section } from './Section'
 import type { Cue, CueRelease, CueTiming, CueTrigger, Scene, Show } from '../../../shared/schema'
 import { cueLabel, describeEnding, describeStart, releaseOptions, TRIGGER_OPTIONS, TYPE_LABEL, type ReleaseKind } from '../model/describe'
@@ -332,6 +332,12 @@ export function Inspector() {
     return ids.map((id) => E.locateCue(show, id)).filter((x): x is E.CueLocation => x !== null)
   }, [show, selection])
   const scene = show.scenes.find((s) => s.id === sceneId) ?? null
+  // A different cue (or selection) starts at the top of the inspector: its name, start and envelope.
+  const panel = useRef<HTMLElement>(null)
+  const subject = picked.length === 1 ? (picked[0] as E.CueLocation).cue.id : picked.length > 1 ? 'multi' : `scene:${sceneId ?? ''}`
+  useLayoutEffect(() => {
+    if (panel.current) panel.current.scrollTop = 0
+  }, [subject])
   let body: ReactNode
   if (picked.length === 1) {
     const loc = picked[0] as E.CueLocation
@@ -344,7 +350,7 @@ export function Inspector() {
     body = <p className="empty">Nothing selected.</p>
   }
   return (
-    <aside className="inspector" aria-label="Inspector">
+    <aside className="inspector" aria-label="Inspector" ref={panel}>
       {body}
     </aside>
   )
