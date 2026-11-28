@@ -1,0 +1,37 @@
+menu "Cue DMX dongle"
+
+    choice CUE_BOARD
+        prompt "Board"
+        default CUE_BOARD_WAVESHARE_S3_ETH
+        help
+            Selects the pin map in main/board.h.
+
+        config CUE_BOARD_WAVESHARE_S3_ETH
+            bool "Waveshare ESP32-S3-ETH (onboard W5500)"
+        config CUE_BOARD_DEVKIT_W5500
+            bool "Generic ESP32-S3 devkit + external W5500 module"
+    endchoice
+
+    config CUE_ARTNET_PORT_ADDRESS
+        int "Art-Net port-address (15-bit Net:Sub-Net:Universe)"
+        range 0 32767
+        default 0
+        help
+            ArtDmx packets addressed to this port-address are output.
+            0 is Net 0, Sub-Net 0, Universe 0.
+
+    config CUE_SACN_UNIVERSE
+        int "sACN (E1.31) universe"
+        range 1 63999
+        default 1
+        help
+            E1.31 data packets for this universe are output. The dongle joins
+            multicast group 239.255.<universe high byte>.<universe low byte>
+            and also accepts unicast.
+
+    config CUE_W5500_SPI_CLOCK_MHZ
+        int "W5500 SPI clock (MHz)"
+        range 1 40
+        default 20
+
+endmenu

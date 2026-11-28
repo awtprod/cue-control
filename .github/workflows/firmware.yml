@@ -1,0 +1,59 @@
+name: firmware
+
+on:
+  pull_request:
+    paths:
+      - "firmware/**"
+      - ".github/workflows/firmware.yml"
+  push:
+    branches: [dev, main]
+    paths:
+      - "firmware/**"
+      - ".github/workflows/firmware.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    name: Host unit tests (protocol core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and run
+        run: firmware/test/run.sh
+
+  build:
+    name: Firmware (${{ matrix.board }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # ESP-IDF v5.5.6, pinned by digest (multi-arch index of espressif/idf:v5.5.6).
+    container:
+      image: espressif/idf:v5.5.6@sha256:bf72fe7a15c22849a9a94147301165a545fb8905d97c176cf748e3e4614cac84
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [waveshare_s3_eth, devkit_w5500]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          . "$IDF_PATH/export.sh"
+          firmware/tools/build.sh "${{ matrix.board }}"
+      - name: Collect flashable binaries
+        shell: bash
+        run: |
+          out="firmware/build/${{ matrix.board }}"
+          dist="dist/cue-dmx-${{ matrix.board }}"
+          mkdir -p "$dist/bootloader" "$dist/partition_table"
+          cp "$out/cue_dmx.bin" "$out/flash_args" "$out/cue_dmx-${{ matrix.board }}-merged.bin" "$dist/"
+          cp "$out/bootloader/bootloader.bin" "$dist/bootloader/"
+          cp "$out/partition_table/partition-table.bin" "$dist/partition_table/"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: cue-dmx-${{ matrix.board }}
+          path: dist/cue-dmx-${{ matrix.board }}
+          if-no-files-found: error
