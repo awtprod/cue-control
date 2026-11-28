@@ -10,6 +10,14 @@ import type { Show } from '../../shared/schema'
 import { writeFileAtomic } from './atomicWrite'
 import { rebaseMediaPaths } from './paths'
 
+/** A save was queued for a show that New or Open has since replaced; nothing was written. */
+export class SaveSupersededError extends Error {
+  override readonly name = 'SaveSupersededError'
+  constructor() {
+    super('Not saved: another show was opened or created before this save could run.')
+  }
+}
+
 export type ReplaceOutcome = { ok: true } | { ok: false; error: string }
 
 export interface ShowStoreEvents {
@@ -134,10 +142,13 @@ export class ShowStore {
   }
 
   private async writeTo(target: string, rebase: boolean): Promise<string> {
+    // Everything about the save is decided when it is requested. A queued save that would run
+    // after New or Open must not write the new show into the old file.
+    const fromPath = this.filePath
+    const before = this.show
+    const generation = this.generation
     const run = async (): Promise<string> => {
-      const fromPath = this.filePath
-      const before = this.show
-      const generation = this.generation
+      if (generation !== this.generation) throw new SaveSupersededError()
       const written = rebase ? rebaseMediaPaths(before, fromPath, target) : before
       const json = serializeShow(written)
       await this.writeFile(target, json)
@@ -145,13 +156,13 @@ export class ShowStore {
       // document its path or mark it saved.
       if (generation !== this.generation) return target
       const wasDirty = this.isDirty()
-      const pathChanged = target !== fromPath
+      const pathChanged = target !== this.filePath
       if (this.show === before) {
-        // Nothing was edited while writing: what is on disk is now the show.
+        // Nothing was edited since the save was requested: what is on disk is now the show.
         this.show = written
         this.currentJson = json
       } else if (rebase) {
-        // Edits arrived while writing. Keep them (they stay dirty), but re-point their media paths.
+        // Edits arrived meanwhile. Keep them (they stay dirty), but re-point their media paths.
         this.show = rebaseMediaPaths(this.show, fromPath, target)
         this.currentJson = serializeShow(this.show)
       }

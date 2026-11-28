@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAudioCue, createShow } from '../../../src/shared/defaults'
 import { serializeShow } from '../../../src/shared/load'
-import { ShowStore } from '../../../src/main/show'
+import { SaveSupersededError, ShowStore } from '../../../src/main/show'
 
 let dir: string
 beforeEach(async () => {
@@ -156,5 +156,57 @@ describe('ShowStore', () => {
     expect(store.get()).toEqual(before)
     store.adopt(loaded)
     expect(store.path()).toBe(path)
+  })
+
+  it('two saves queued back to back, then New: the queued one never writes the new show into the old file', async () => {
+    const path = join(dir, 'old.cueshow')
+    await writeFile(path, serializeShow(createShow('Old')))
+    const writes: string[] = []
+    const gates: Array<() => void> = []
+    const store = new ShowStore(undefined, {
+      writeFile: async (target, data) => {
+        writes.push(`${target === path ? 'old' : target} <- ${(JSON.parse(data) as { name: string }).name}`)
+        await new Promise<void>((r) => gates.push(r))
+      },
+    })
+    await store.open(path)
+    const first = store.save()
+    await vi.waitFor(() => expect(writes).toHaveLength(1))
+    store.replace({ ...store.current(), name: 'Old edited' })
+    const second = store.save()
+    store.newShow('Brand new')
+    gates.shift()?.()
+    await first
+    await expect(second).rejects.toThrow(SaveSupersededError)
+    expect(writes).toEqual(['old <- Old'])
+    expect(store.path()).toBeNull()
+    expect(store.current().name).toBe('Brand new')
+  })
+
+  it('a queued save writes the show as it was when the save was requested', async () => {
+    const path = join(dir, 'old.cueshow')
+    await writeFile(path, serializeShow(createShow('Old')))
+    const writes: string[] = []
+    const gates: Array<() => void> = []
+    const store = new ShowStore(undefined, {
+      writeFile: async (_target, data) => {
+        writes.push((JSON.parse(data) as { name: string }).name)
+        await new Promise<void>((r) => gates.push(r))
+      },
+    })
+    await store.open(path)
+    store.replace({ ...store.current(), name: 'One' })
+    const first = store.save()
+    store.replace({ ...store.current(), name: 'Two' })
+    const second = store.save()
+    store.replace({ ...store.current(), name: 'Three' })
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await first
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await second
+    expect(writes).toEqual(['One', 'Two'])
+    expect(store.isDirty()).toBe(true) // 'Three' was never saved
   })
 })
