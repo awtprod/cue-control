@@ -1,0 +1,219 @@
+// Review blockers 1 and 11 and items 3, 5, 14: the working copy, main's ShowStore and the controller.
+
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ShowStore } from '../../../src/main/show'
+import * as E from '../../../src/renderer/control/model/edits'
+import { describeRejection } from '../../../src/renderer/control/model/rejection'
+import { Controller } from '../../../src/renderer/control/state/controller'
+import { ShowSession } from '../../../src/renderer/control/state/session'
+import type { EngineStatus } from '../../../src/shared/engine'
+import type { CueApi, ReplaceResult, ShowState } from '../../../src/shared/ipc'
+import { parseShowJson } from '../../../src/shared/load'
+import { findProblems } from '../../../src/shared/problems'
+import type { Show } from '../../../src/shared/schema'
+
+const demo = (): Show => parseShowJson(readFileSync(join(__dirname, '../../../examples/demo.cueshow'), 'utf8'))
+const stateOf = (show: Show, filePath: string | null = '/shows/demo.cueshow'): ShowState => ({ show, filePath, dirty: false, problems: findProblems(show) })
+const rename = (name: string) => (s: Show) => E.updateCue(s, 'cue-house-music', (c) => ({ ...c, name }))
+/** What the old "+ Enttec USB" made: an output main's schema rejects. */
+const badEnttec = (s: Show): Show => ({
+  ...s,
+  lighting: { ...s.lighting, outputs: [...s.lighting.outputs, { id: 'enttec-1', name: 'Enttec USB', kind: 'enttec-pro', portPath: '' }] },
+})
+
+/** A session wired to a real ShowStore, as main wires show.replace. */
+function withStore() {
+  const store = new ShowStore(demo())
+  const replace = vi.fn(async (show: Show) => Promise.resolve(store.replace(show)))
+  const session = new ShowSession(stateOf(store.current()), { replace })
+  return { store, session, replace }
+}
+
+describe('a rejected show.replace (blocker 1)', () => {
+  it('flush reports it, later edits stay unapplied, and undo back to the last applied version recovers', async () => {
+    const { store, session } = withStore()
+    session.edit(rename('Applied'))
+    expect(await session.flush()).toBe(true)
+    expect(E.findCue(store.current(), 'cue-house-music')?.name).toBe('Applied')
+
+    session.edit(badEnttec)
+    expect(await session.flush()).toBe(false)
+    expect(session.store.get().blocked).toBe(true)
+    expect(session.store.get().syncError).toMatch(/portPath/)
+
+    // Everything after it is rejected too: main keeps the old show.
+    session.edit(rename('Never applied'))
+    expect(await session.flush()).toBe(false)
+    expect(E.findCue(store.current(), 'cue-house-music')?.name).toBe('Applied')
+    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('Never applied')
+
+    expect(session.undoToAccepted()).toBe(true)
+    expect(session.store.get().blocked).toBe(false)
+    expect(session.store.get().syncError).toBeNull()
+    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('Applied')
+
+    // The next replace is accepted.
+    session.edit(rename('After recovery'))
+    expect(await session.flush()).toBe(true)
+    expect(E.findCue(store.current(), 'cue-house-music')?.name).toBe('After recovery')
+  })
+
+  it('names the offending field in plain words, from either error format main uses', () => {
+    const show = badEnttec(demo())
+    const store = new ShowStore(demo())
+    const fromStore = store.replace(show)
+    expect(fromStore.ok).toBe(false)
+    const r1 = describeRejection(fromStore.ok ? '' : fromStore.error, show)
+    expect(r1).toEqual({ where: 'Lighting output “Enttec USB”, USB port', reason: 'must not be empty' })
+    const r2 = describeRejection('Invalid payload for show.replace: scenes.1.cues.2.timing.fadeInMs: Invalid input: expected number, received string', demo())
+    expect(r2.where).toBe('Scene “Act One”, cue “11 Door chime”, fade in')
+  })
+})
+
+describe('the controller refuses to act on a show main has not accepted (blocker 1b)', () => {
+  function fakeApi(replace: (show: Show) => ReplaceResult) {
+    const calls: string[] = []
+    const status: EngineStatus = { playhead: { sceneId: 'scene-preshow', cueId: 'cue-house-music' }, instances: [], lightMaster: 1, blackout: false, errors: [] }
+    const api = {
+      platform: 'linux',
+      send: () => undefined,
+      on: () => () => undefined,
+      invoke: vi.fn((channel: string, payload?: unknown) => {
+        calls.push(channel)
+        if (channel === 'show.replace') return Promise.resolve(replace(payload as Show))
+        if (channel === 'transport.status') return Promise.resolve(status)
+        if (channel === 'show.save' || channel === 'show.saveAs') return Promise.resolve({ ok: true, filePath: '/x.cueshow' })
+        return Promise.resolve(undefined)
+      }),
+    } as unknown as CueApi
+    return { api, calls }
+  }
+
+  it('GO, fire, standby, Save and Save As are refused; Fade all and Panic always go through', async () => {
+    const store = new ShowStore(demo())
+    const { api, calls } = fakeApi((show) => store.replace(show))
+    const c = new Controller(api, stateOf(store.current()))
+    c.connect()
+    await Promise.resolve()
+    c.change(badEnttec)
+    await c.session.flush()
+    calls.length = 0
+    await c.go()
+    await c.fire('cue-house-music')
+    await c.setStandby('cue-bows')
+    await c.save()
+    await c.save(true)
+    expect(calls.filter((ch) => !ch.startsWith('show.replace'))).toEqual([])
+    expect(c.ui.get().toasts.some((t) => t.kind === 'error' && /not been applied/.test(t.text))).toBe(true)
+    await c.fadeAll()
+    await c.panic()
+    expect(calls).toContain('transport.stopAll')
+    expect(calls).toContain('transport.panic')
+
+    // Recovered: GO goes through again.
+    c.session.undoToAccepted()
+    calls.length = 0
+    await c.go()
+    expect(calls).toContain('transport.go')
+  })
+
+  it('New and Open are refused in Show mode (item 3)', async () => {
+    const { api, calls } = fakeApi(() => ({ ok: true }))
+    const c = new Controller(api, stateOf(demo()))
+    c.setMode('show')
+    await c.newShow()
+    await c.openShow()
+    expect(calls).not.toContain('show.new')
+    expect(calls).not.toContain('show.open')
+    c.setMode('edit')
+    await c.newShow()
+    await vi.waitFor(() => expect(calls).toContain('show.new'))
+  })
+})
+
+describe('replies out of order (item 11)', () => {
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it('only the newest answer moves the acknowledged state', async () => {
+    const resolvers: Array<(r: ReplaceResult) => void> = []
+    const session = new ShowSession(stateOf(demo()), { replace: () => new Promise<ReplaceResult>((r) => resolvers.push(r)) })
+    session.edit(rename('First'))
+    session.edit(rename('Second'))
+    expect(resolvers).toHaveLength(2)
+    // Main answers the second first, then the (older) first.
+    resolvers[1]?.({ ok: true })
+    await Promise.resolve()
+    resolvers[0]?.({ ok: true })
+    await session.flush()
+    expect(session.store.get().pending).toBe(false)
+    expect(session.inSync()).toBe(true)
+  })
+
+  it('a late success for an older replace does not hide a newer rejection', async () => {
+    const resolvers: Array<(r: ReplaceResult) => void> = []
+    const session = new ShowSession(stateOf(demo()), { replace: () => new Promise<ReplaceResult>((r) => resolvers.push(r)) })
+    session.edit(rename('Good'))
+    session.edit(badEnttec)
+    resolvers[1]?.({ ok: false, error: 'lighting.outputs.1.portPath: Too small' })
+    await Promise.resolve()
+    resolvers[0]?.({ ok: true })
+    expect(await session.flush()).toBe(false)
+    expect(session.store.get().syncError).toMatch(/portPath/)
+    // Main accepted "Good", so undo back to it lands exactly on what main runs.
+    expect(session.undoToAccepted()).toBe(true)
+    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('Good')
+  })
+})
+
+describe('undo groups a drag by pointer-down to pointer-up (item 14)', () => {
+  it('one gesture is one undo step however long it takes', () => {
+    let now = 0
+    const session = new ShowSession(stateOf(demo()), { replace: () => Promise.resolve({ ok: true }), now: () => now })
+    session.beginGesture()
+    for (let i = 1; i <= 5; i++) {
+      now += 1_500 // slower than any time window
+      session.edit((s) => E.patchTiming(s, ['cue-house-music'], { fadeInMs: i * 100 }), 'env:fadein')
+    }
+    session.endGesture()
+    expect(session.store.get().history.past).toHaveLength(1)
+    session.undo()
+    expect(E.findCue(session.show, 'cue-house-music')?.timing.fadeInMs).toBe(500)
+    // A second drag is its own step.
+    session.redo()
+    session.beginGesture()
+    session.edit((s) => E.patchTiming(s, ['cue-house-music'], { fadeInMs: 900 }), 'env:fadein')
+    session.endGesture()
+    expect(session.store.get().history.past).toHaveLength(2)
+  })
+})
+
+describe('Save As keeps undo history and the selection (item 5)', () => {
+  it('adopts main’s rewritten media paths into the present and the history', async () => {
+    const replace = vi.fn(() => Promise.resolve<ReplaceResult>({ ok: true }))
+    const session = new ShowSession(stateOf(demo(), '/shows/a/demo.cueshow'), { replace })
+    session.edit(rename('Edited'))
+    session.edit((s) => E.patchTiming(s, ['cue-bows'], { fadeInMs: 3_000 }))
+    await session.flush()
+    const generation = session.generation
+    const rewrite = (s: Show) => E.remapMediaPaths(s, new Map([['media/tone.ogg', '../a/media/tone.ogg'], ['media/logo.png', '../a/media/logo.png'], ['media/test-pattern.webm', '../a/media/test-pattern.webm']]))
+    const fromMain = rewrite(structuredClone(session.show))
+    await session.fileAction('save', () => {
+      session.onShowChanged({ ...stateOf(fromMain, '/shows/b/demo.cueshow') })
+      return Promise.resolve()
+    })
+    expect(session.generation).toBe(generation) // not a reset
+    expect(session.store.get().canUndo).toBe(true)
+    expect(session.store.get().filePath).toBe('/shows/b/demo.cueshow')
+    expect(session.inSync()).toBe(true)
+    const audio = E.findCue(session.show, 'cue-house-music')
+    expect(audio?.type === 'audio' && audio.media?.path).toBe('../a/media/tone.ogg')
+    session.undo()
+    session.undo()
+    const older = E.findCue(session.show, 'cue-house-music')
+    expect(older?.name).toBe('House music')
+    expect(older?.type === 'audio' && older.media?.path).toBe('../a/media/tone.ogg')
+  })
+})

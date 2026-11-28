@@ -1,11 +1,10 @@
 // The cue list of the selected scene, grouped into steps. Virtualised (fixed row height) so a
 // scene of hundreds of cues stays fast; each row subscribes only to its own live instances.
 
-import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
-import type { InstanceStatus } from '../../../shared/engine'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type { ShowProblem } from '../../../shared/problems'
 import type { Cue, CueType, Show } from '../../../shared/schema'
-import { endingShort, triggerShort, TYPE_LABEL } from '../model/describe'
+import { describeInstance, endingShort, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatRemaining } from '../model/format'
 import { stepInfo, type StepPosition } from '../model/steps'
 import { useController, useSession, useStatus, useUi } from '../state/hooks'
@@ -17,14 +16,9 @@ import { PlayIcon, StandbyIcon, TypeIcon, WarnIcon } from './icons'
 
 const ROW_H = { edit: 56, show: 68 } as const
 const OVERSCAN = 8
+/** In Edit mode, standby does not pull the list back while the operator is scrolling it. */
+const STANDBY_FOLLOW_PAUSE_MS = 4_000
 const EMPTY_PROBLEMS: ShowProblem[] = []
-
-export const STATE_LABEL: Record<InstanceStatus['state'], string> = {
-  prewait: 'Waiting',
-  'fading-in': 'Fading in',
-  running: 'Running',
-  'fading-out': 'Fading out',
-}
 
 export function targetText(cue: Cue, show: Show): string {
   switch (cue.type) {
@@ -50,7 +44,7 @@ function LiveCell({ cueId }: { cueId: string }) {
   return (
     <div className={`cell live-cell on s-${inst.state}`} data-testid="row-live" data-state={inst.state}>
       <div className="live-top">
-        <span className="live-state">{STATE_LABEL[inst.state]}</span>
+        <span className="live-state">{describeInstance(inst).short}</span>
         <span className="live-time">{inst.remainingMs === null ? '' : formatRemaining(inst.remainingMs)}</span>
       </div>
       <div className="meter" role="meter" aria-label="Level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
@@ -114,7 +108,6 @@ const CueRow = memo(function CueRow(p: RowProps) {
       data-selected={p.selected ? 'true' : 'false'}
       draggable={p.editable}
       onClick={(e) => p.onRowClick(e, cue)}
-      onDoubleClick={() => void c.fire(cue.id)}
       onDragStart={(e) => p.onDragStart(e, cue)}
       onDragOver={(e) => p.onDragOverRow(e, p.index)}
     >
@@ -131,6 +124,8 @@ const CueRow = memo(function CueRow(p: RowProps) {
           data-testid="set-standby"
           onClick={(e) => {
             e.stopPropagation()
+            // A double-click is one activation: ignore its second click.
+            if (e.detail > 1) return
             void c.setStandby(cue.id)
           }}
         >
@@ -181,10 +176,12 @@ const CueRow = memo(function CueRow(p: RowProps) {
           tabIndex={-1}
           className="fire-btn"
           aria-label={`Fire ${cue.number} ${cue.name} alone`}
-          title="Fire this cue alone (double-click the row)"
+          title="Fire this cue alone (Ctrl+Enter)"
           data-testid="fire"
           onClick={(e) => {
             e.stopPropagation()
+            // Fires once per activation: the second click of a double-click is ignored.
+            if (e.detail > 1) return
             void c.fire(cue.id)
           }}
         >
@@ -246,6 +243,22 @@ export function CueList() {
   const [scrollTop, setScrollTop] = useState(0)
   const [viewH, setViewH] = useState(600)
   const [dropIndex, setDropIndex] = useState<number | null>(null)
+  // The drop marker never outlives the drag: dropped anywhere, cancelled with Escape, or ended
+  // outside the window.
+  useEffect(() => {
+    const clear = () => setDropIndex(null)
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') clear()
+    }
+    window.addEventListener('dragend', clear)
+    window.addEventListener('drop', clear)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('dragend', clear)
+      window.removeEventListener('drop', clear)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [])
 
   useLayoutEffect(() => {
     const el = scroller.current
@@ -270,6 +283,16 @@ export function CueList() {
   const selected = useMemo(() => new Set(selection), [selection])
   const targetShow = useMemo(() => ({ videoOutputs: outputs }) as Show, [outputs])
 
+  // Scrolls the list makes itself are told apart from the operator's own scrolling.
+  const ownScroll = useRef(false)
+  const userScrolledAt = useRef(0)
+  const scrollTo = (top: number) => {
+    const el = scroller.current
+    if (!el || Math.abs(el.scrollTop - top) < 1) return
+    ownScroll.current = true
+    el.scrollTop = top
+  }
+
   // Keep the focused row in view.
   useLayoutEffect(() => {
     const el = scroller.current
@@ -277,9 +300,25 @@ export function CueList() {
     const i = cues.findIndex((x) => x.id === focus)
     if (i < 0) return
     const top = i * rowH
-    if (top < el.scrollTop) el.scrollTop = top
-    else if (top + rowH > el.scrollTop + el.clientHeight) el.scrollTop = top + rowH - el.clientHeight
+    if (top < el.scrollTop) scrollTo(top)
+    else if (top + rowH > el.scrollTop + el.clientHeight) scrollTo(top + rowH - el.clientHeight)
   }, [focus, cues, rowH])
+
+  // Bring the standby cue into view whenever standby moves: always in Show mode; in Edit mode
+  // unless the operator scrolled the list themselves in the last few seconds.
+  const standbyId = useStatus((st) => st.status?.playhead?.cueId ?? null)
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el || standbyId === null) return
+    const i = cues.findIndex((x) => x.id === standbyId)
+    if (i < 0) return
+    if (mode === 'edit' && Date.now() - userScrolledAt.current < STANDBY_FOLLOW_PAUSE_MS) return
+    const top = i * rowH
+    const visible = top >= el.scrollTop && top + rowH <= el.scrollTop + el.clientHeight
+    if (!visible) scrollTo(Math.max(0, top - Math.round(el.clientHeight / 3)))
+    // cues changes on every edit; only a standby move or a scene switch should scroll
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [standbyId, sceneId, mode])
 
   const onRowClick = useCallback(
     (e: MouseEvent, cue: Cue) => {
@@ -338,6 +377,8 @@ export function CueList() {
       c.moveFocus(e.key === 'PageDown' ? page : -page, e.shiftKey)
     } else if (e.key === 'Enter' && focus !== null) {
       e.preventDefault()
+      // A held key must not fire again and again.
+      if (e.repeat) return
       if (modKey) void c.fire(focus)
       else void c.setStandby(focus)
     } else if ((e.key === 'Delete' || e.key === 'Backspace') && !modKey) {
@@ -413,7 +454,11 @@ export function CueList() {
         aria-activedescendant={focus !== null && cues.some((x) => x.id === focus) ? `cue-row-${focus}` : undefined}
         tabIndex={0}
         data-testid="cue-list"
-        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onScroll={(e) => {
+          if (ownScroll.current) ownScroll.current = false
+          else userScrolledAt.current = Date.now()
+          setScrollTop(e.currentTarget.scrollTop)
+        }}
         onKeyDown={onKeyDown}
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes(CUE_DRAG_TYPE)) e.preventDefault()

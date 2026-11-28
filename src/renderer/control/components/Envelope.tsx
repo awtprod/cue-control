@@ -29,7 +29,7 @@ export const MiniEnvelope = memo(function MiniEnvelope({ cue, width = 112, heigh
   const bottom = height - 4
   const pts = envelopePoints(env, layout, top, bottom, 10).map(([x, y]) => [x + 2, y] as [number, number])
   const fill = `${pointsAttr(pts)} ${(layout.xEnd + 2).toFixed(1)},${bottom} 2,${bottom}`
-  const open = env.liveMs === null
+  const open = env.ending === 'open'
   return (
     <svg className={`mini-env t-${cue.type}`} width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true" data-testid="mini-envelope">
       <line x1="2" x2={width - 2} y1={bottom + 0.5} y2={bottom + 0.5} className="baseline" />
@@ -128,7 +128,7 @@ interface EditorProps {
 export function EnvelopeEditor({ cue, onTiming, readOnly }: EditorProps) {
   const wrap = useRef<HTMLDivElement>(null)
   const svg = useRef<SVGSVGElement>(null)
-  const [width, setWidth] = useState(360)
+  const [width, setWidth] = useState(280)
   const patternId = useId().replace(/:/g, '')
   useLayoutEffect(() => {
     const el = wrap.current
@@ -146,7 +146,8 @@ export function EnvelopeEditor({ cue, onTiming, readOnly }: EditorProps) {
   // While dragging, the scale is frozen so the handle stays under the pointer.
   const [drag, setDrag] = useState<{ handle: EnvelopeHandle; layout: EnvelopeLayout } | null>(null)
   const L = drag ? rescaleTo(env, drag.layout, inner) : live
-  const open = env.liveMs === null
+  const open = env.ending === 'open'
+  const fileEnd = env.ending === 'file-end'
 
   const pts = envelopePoints(env, L, TOP, BOTTOM, 28)
   const area = `${pointsAttr(pts)} ${L.xEnd.toFixed(1)},${BOTTOM} 0,${BOTTOM}`
@@ -181,6 +182,8 @@ export function EnvelopeEditor({ cue, onTiming, readOnly }: EditorProps) {
     // Open-ended cues have no fixed end, so their fade-out is dragged from its far end.
     open ? { h: 'fadeout', x: L.xEnd, y: BOTTOM } : { h: 'fadeout', x: L.xOutStart, y: TOP },
   ]
+  // A file whose length is unknown ends with a cut: no fade-out corner to drag on the drawing.
+  if (fileEnd) handles.pop()
   if (env.liveMs !== null) handles.push({ h: 'end', x: L.xEnd, y: BOTTOM })
 
   const onKey = (h: EnvelopeHandle) => (e: React.KeyboardEvent) => {
@@ -204,7 +207,7 @@ export function EnvelopeEditor({ cue, onTiming, readOnly }: EditorProps) {
       key: 'hold',
       x0: L.xFull,
       x1: L.xOutStart,
-      label: env.holdMs === null ? 'Until it is ended' : env.holdMs > 0 ? `Full ${formatMs(env.holdMs)}` : '',
+      label: env.holdMs === null ? (fileEnd ? 'Until the file ends, then cut' : 'Until it is ended') : env.holdMs > 0 ? `Full ${formatMs(env.holdMs)}` : '',
     },
     { key: 'out', x0: L.xOutStart, x1: L.xEnd, label: env.fadeOutMs > 0 ? `Out ${formatMs(env.fadeOutMs)}` : '' },
   ]
@@ -287,7 +290,8 @@ function rescaleTo(env: ReturnType<typeof computeEnvelope>, frozen: EnvelopeLayo
   const xFull = xStart + env.fadeInMs * k
   if (env.liveMs === null) {
     const xOutStart = xFull + frozen.openPx
-    return { width, pxPerMs: k, xStart, xFull, xOutStart, xEnd: xOutStart + env.fadeOutMs * k, openPx: frozen.openPx }
+    const xEnd = env.ending === 'file-end' ? xOutStart : xOutStart + env.fadeOutMs * k
+    return { width, pxPerMs: k, xStart, xFull, xOutStart, xEnd, openPx: frozen.openPx }
   }
   const xEnd = xStart + env.liveMs * k
   return { width, pxPerMs: k, xStart, xFull, xOutStart: xEnd - env.fadeOutMs * k, xEnd, openPx: 0 }

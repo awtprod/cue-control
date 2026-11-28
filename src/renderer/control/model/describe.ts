@@ -1,9 +1,10 @@
 // Plain-language wording for how a cue starts and what ends it. The operator never sees the
 // model's words ("release: replaced", "after-previous").
 
+import type { InstanceStatus } from '../../../shared/engine'
 import type { Cue, CueRelease, CueTrigger, CueType, Show } from '../../../shared/schema'
-import { mediaLiveMs } from './envelope'
-import { formatMs } from './format'
+import { endsWithFile, mediaLiveMs } from './envelope'
+import { formatMs, formatRemaining } from './format'
 
 export const TYPE_LABEL: Record<CueType, string> = { audio: 'Audio', video: 'Video', light: 'Light' }
 
@@ -42,22 +43,28 @@ export function describeStart(cue: Cue, previous: Cue | null, isFirstInScene: bo
 
 export type ReleaseKind = CueRelease['on']
 
-/** What "the next cue of its kind" means for each cue type. */
-export function replacedWording(type: CueType): string {
+/**
+ * What "the next cue of its kind" means (DESIGN.md 4.5). Audio gives way to another audio cue
+ * with the same ending; video to the next picture on its output and layer; a light cue to later
+ * looks, light by light. Media started by the same GO never replace each other.
+ */
+export function replacedWording(type: CueType, layer = 0): string {
   switch (type) {
     case 'audio':
-      return 'another audio cue that takes over starts'
+      return 'another audio cue set to “until the next of its kind” starts'
     case 'video':
-      return 'the next picture on the same output and layer starts'
+      return layer === 0 ? 'the next background picture on this output starts' : `the next picture on overlay ${layer} of this output starts`
     case 'light':
-      return 'a later look takes over its lights'
+      return 'later looks take over its lights'
   }
 }
 
 export function releaseOptions(type: CueType): ReadonlyArray<{ value: ReleaseKind; label: string }> {
+  const replaced =
+    type === 'audio' ? 'Until the next audio cue of its kind starts' : type === 'video' ? 'Until the next picture on its output and layer starts' : 'Until later looks take over its lights'
   return [
     { value: 'none', label: 'Nothing else (only its own end, or by hand)' },
-    { value: 'replaced', label: `Until ${replacedWording(type)}` },
+    { value: 'replaced', label: replaced },
     { value: 'next-go', label: 'Until the next GO' },
     { value: 'scene-change', label: 'Until the scene changes' },
     { value: 'cue-start', label: 'Until a chosen cue starts' },
@@ -73,8 +80,9 @@ export function describeNaturalEnd(cue: Cue): string {
   if (cue.media.kind === 'image') return 'stays on screen'
   if (cue.type === 'video' && cue.holdLastFrame) return 'plays, then holds its last frame'
   if (cue.loop) return 'loops'
+  if (endsWithFile(cue)) return 'plays to the end of the file (its length is not known yet, so it ends there with a cut)'
   const live = mediaLiveMs(cue)
-  return live === null ? 'plays to the end of the file' : `plays to the end (${formatMs(live)})`
+  return `plays to the end (${formatMs(live ?? 0)})`
 }
 
 function cueNameById(show: Show | null, id: string): string {
@@ -83,12 +91,12 @@ function cueNameById(show: Show | null, id: string): string {
 }
 
 /** "until the next GO", "until “13 Blackout” starts", or null for none. */
-export function describeRelease(release: CueRelease, type: CueType, show: Show | null): string | null {
+export function describeRelease(release: CueRelease, type: CueType, show: Show | null, layer = 0): string | null {
   switch (release.on) {
     case 'none':
       return null
     case 'replaced':
-      return `until ${replacedWording(type)}`
+      return `until ${replacedWording(type, layer)}`
     case 'next-go':
       return 'until the next GO'
     case 'scene-change':
@@ -102,36 +110,55 @@ export function describeRelease(release: CueRelease, type: CueType, show: Show |
 export function isOpenEnded(cue: Cue): boolean {
   if (cue.timing.durationMs !== null) return false
   if (cue.type === 'light') return true
-  if (cue.media === null) return false
+  if (cue.media === null || endsWithFile(cue)) return false
   return cue.media.kind === 'image' || (cue.type === 'video' && cue.holdLastFrame) || cue.loop || mediaLiveMs(cue) === null
 }
 
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
+
 /**
- * The whole ending as one sentence, e.g.
- * "Plays to the end (3 s), or until the next GO. Fades out over 1 s."
- * "Holds its look until a later look takes over its lights. Fades out over 2 s."
+ * The whole ending in plain sentences, true to the engine (DESIGN.md 4.3 to 4.5), e.g.
+ * "Plays to the end (3 s), or ends earlier at the next GO. Fades out over 1 s."
  */
 export function describeEnding(cue: Cue, show: Show | null): string {
   const natural = describeNaturalEnd(cue)
-  const release = describeRelease(cue.release, cue.type, show)
+  const layer = cue.type === 'video' ? cue.layer : 0
+  const release = describeRelease(cue.release, cue.type, show, layer)
   const open = isOpenEnded(cue)
+  const fo = cue.timing.fadeOutMs
+  const fade = fo > 0 ? `over ${formatMs(fo)}` : ''
+
+  // A light cue being taken over hands each light to the later look that sets it and keeps the
+  // rest; its own fade-out is not used for that.
+  if (cue.type === 'light' && cue.release.on === 'replaced') {
+    const head =
+      cue.timing.durationMs === null
+        ? 'Holds its look until later looks take over its lights'
+        : `Lives for ${formatMs(cue.timing.durationMs)}, unless later looks take over its lights first`
+    const own = fo > 0 ? `Its own ${formatMs(fo)} fade-out is used only when it ends another way.` : 'When it ends another way, it cuts.'
+    return `${head}: each light passes to the next look that sets it, and the lights that look leaves alone stay. ${own}`
+  }
+
+  // A background picture being taken over stays underneath the new one until it is fully in,
+  // then goes. It does not fade itself.
+  if (cue.type === 'video' && cue.layer === 0 && cue.release.on === 'replaced') {
+    const head = open ? `${cap(natural)} until the next background picture on this output starts` : `${cap(natural)}, or ends earlier when the next background picture on this output starts`
+    const own = fo > 0 ? `Its own ${formatMs(fo)} fade-out is used when it ends any other way.` : 'Any other ending cuts it.'
+    return `${head}: it stays underneath until the new picture is fully in, then goes without fading itself. ${own}`
+  }
+
   let sentence: string
   if (release === null) {
-    sentence = open ? `${natural} until you fade it out` : natural
-    if (cue.type === 'light' && open) sentence = 'Holds its look until you fade it out'
+    sentence = open ? (cue.type === 'light' ? 'holds its look until you fade it out' : `${natural} until you fade it out`) : natural
   } else if (open) {
     sentence = `${natural} ${release}`
   } else {
     const early = cue.release.on === 'next-go' ? 'at the next GO' : release.replace(/^until /, 'when ')
     sentence = `${natural}, or ends earlier ${early}`
   }
-  sentence = sentence.charAt(0).toUpperCase() + sentence.slice(1) + '.'
-  const fo = cue.timing.fadeOutMs
-  if (cue.type === 'light' && cue.release.on === 'replaced') {
-    const other = fo > 0 ? `other endings fade out over ${formatMs(fo)}` : 'other endings cut'
-    return `${sentence} Its lights cross over at the new look’s speed; ${other}.`
-  }
-  return sentence + (fo > 0 ? ` Fades out over ${formatMs(fo)}.` : ' Cuts out with no fade.')
+  sentence = `${cap(sentence)}.`
+  if (endsWithFile(cue)) return fo > 0 && release !== null ? `${sentence} Ending early, it fades out ${fade}.` : sentence
+  return sentence + (fo > 0 ? ` Fades out ${fade}.` : ' Cuts out with no fade.')
 }
 
 /** Short ending for a cue row, e.g. "to end · next GO". */
@@ -147,5 +174,28 @@ export function endingShort(cue: Cue): string {
       return 'until scene ends'
     case 'cue-start':
       return 'until a cue'
+  }
+}
+
+/**
+ * How a live instance is doing, in words that match what the engine reports (DESIGN.md 5):
+ * a background picture being taken over is "held" at its level under the new one (state
+ * fading-out with no end time) until the output window hands over; a light taken over completely
+ * simply leaves the status, so it never shows here.
+ */
+export function describeInstance(inst: Pick<InstanceStatus, 'type' | 'state' | 'remainingMs'>): { state: string; short: string; time: string } {
+  const left = (ms: number) => `${formatRemaining(ms)} left`
+  switch (inst.state) {
+    case 'prewait':
+      return { state: 'Waiting', short: 'Waiting', time: `starts in ${formatRemaining(inst.remainingMs ?? 0)}` }
+    case 'fading-in':
+      return { state: 'Fading in', short: 'Fading in', time: inst.remainingMs === null ? 'no set end' : left(inst.remainingMs) }
+    case 'running':
+      return { state: 'Running', short: 'Running', time: inst.remainingMs === null ? 'no set end' : left(inst.remainingMs) }
+    case 'fading-out':
+      if (inst.remainingMs === null && inst.type === 'video') {
+        return { state: 'Held under the new picture', short: 'Held', time: 'goes once the new picture is fully in' }
+      }
+      return { state: 'Fading out', short: 'Fading out', time: inst.remainingMs === null ? '' : left(inst.remainingMs) }
   }
 }

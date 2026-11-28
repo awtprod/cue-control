@@ -2,25 +2,19 @@
 
 import { memo } from 'react'
 import type { EngineError, InstanceStatus } from '../../../shared/engine'
-import { TYPE_LABEL } from '../model/describe'
-import { formatRemaining } from '../model/format'
+import { describeInstance, TYPE_LABEL } from '../model/describe'
 import { useController, useStatus, useUi } from '../state/hooks'
 import { shallowArrayEqual } from '../state/store'
-import { STATE_LABEL } from './CueList'
 import { CloseIcon, TypeIcon } from './icons'
 
 const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceStatus; cueNumber: string }) {
   const c = useController()
   const pct = Math.round(inst.level * 100)
-  const time =
-    inst.state === 'prewait'
-      ? `starts in ${formatRemaining(inst.remainingMs ?? 0)}`
-      : inst.remainingMs === null
-        ? 'until ended'
-        : `${formatRemaining(inst.remainingMs)} left`
+  const words = describeInstance(inst)
+  const held = words.short === 'Held'
   return (
     <li
-      className={`instance t-${inst.type} s-${inst.state}`}
+      className={`instance t-${inst.type} s-${inst.state} ${held ? 'held' : ''}`}
       data-testid="instance"
       data-cue-id={inst.cueId}
       data-instance-id={inst.instanceId}
@@ -36,18 +30,24 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
       </div>
       <div className="inst-state">
         <span className="state-word" data-testid="instance-state">
-          {STATE_LABEL[inst.state]}
+          {words.state}
         </span>
-        <span className="inst-level">{pct}%</span>
+        <span className="inst-level">{inst.state === 'prewait' ? '' : `level ${pct}%`}</span>
         <span className="inst-time" data-testid="remaining">
-          {time}
+          {words.time}
         </span>
       </div>
       <div className="meter" role="meter" aria-label={`${inst.name} level`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
         <div style={{ width: `${pct}%` }} />
       </div>
       <div className="inst-actions">
-        <button type="button" onClick={() => void c.release(inst.instanceId)} disabled={inst.state === 'fading-out'} data-testid="instance-release">
+        <button
+          type="button"
+          onClick={() => void c.release(inst.instanceId)}
+          disabled={inst.state === 'fading-out'}
+          title={inst.state === 'fading-out' ? 'Already on its way out; Cut removes it now' : 'Fade out over its own fade-out time'}
+          data-testid="instance-release"
+        >
           Fade out
         </button>
         <button type="button" className="cut" onClick={() => void c.stop(inst.instanceId)} data-testid="instance-stop">

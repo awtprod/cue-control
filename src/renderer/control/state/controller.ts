@@ -6,6 +6,7 @@ import type { CueApi, ShowState } from '../../../shared/ipc'
 import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
 import { copyCues, pasteCues } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
+import { goPlan, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
 import { createFrameFeed, type FrameFeed } from './frames'
 import { ShowSession } from './session'
@@ -115,18 +116,35 @@ export class Controller {
 
   // ---------- transport ----------
 
+  /**
+   * Send pending edits and confirm main runs exactly the show on screen. When main rejected the
+   * working copy, refuse: acting would run (or save) a show the operator is not looking at.
+   */
+  async ready(action: string): Promise<boolean> {
+    if (await this.session.flush()) return true
+    this.error(`${action} was not sent: the show on screen has not been applied to the running show. Fix or undo the rejected change shown in the red bar first.`)
+    return false
+  }
+
+  /** What one GO would do right now; the GO button and Space both follow it. */
+  goPlan(): GoPlan {
+    const st = this.status.get()
+    return goPlan(this.session.show, st.status?.playhead ?? null, st.byCue.keys())
+  }
+
   async go(): Promise<void> {
-    await this.session.flush()
+    if (!this.goPlan().enabled) return
+    if (!(await this.ready('GO'))) return
     await this.run(this.api.invoke('transport.go'), 'GO failed')
   }
 
   async fire(cueId: string): Promise<void> {
-    await this.session.flush()
+    if (!(await this.ready('Fire'))) return
     await this.run(this.api.invoke('transport.fire', { cueId }), 'Could not fire the cue')
   }
 
   async setStandby(cueId: string | null): Promise<void> {
-    await this.session.flush()
+    if (!(await this.ready('Set standby'))) return
     await this.run(this.api.invoke('transport.setPlayhead', { cueId }), 'Could not set standby')
   }
 
@@ -169,14 +187,43 @@ export class Controller {
 
   // ---------- file ----------
 
-  async newShow(): Promise<void> {
+  /** New and Open replace the running show: never in Show mode, and confirm dropping rejected edits. */
+  private guardSwap(what: string, then: () => Promise<void>): void {
+    if (!this.editable) {
+      this.toast(`Show mode is on: switch to Edit to ${what}.`)
+      return
+    }
+    if (this.session.store.get().blocked) {
+      this.ask({
+        title: 'Drop the changes that were not applied?',
+        body: 'The running show never accepted your latest changes (see the red bar). They will be lost.',
+        confirmLabel: what === 'start a new show' ? 'Start a new show' : 'Open another show',
+        danger: true,
+        onConfirm: () => void then(),
+      })
+      return
+    }
+    void then()
+  }
+
+  newShow(): Promise<void> {
+    this.guardSwap('start a new show', () => this.doNewShow())
+    return Promise.resolve()
+  }
+
+  openShow(): Promise<void> {
+    this.guardSwap('open a show', () => this.doOpenShow())
+    return Promise.resolve()
+  }
+
+  private async doNewShow(): Promise<void> {
     await this.session.fileAction('new', () => this.api.invoke('show.new')).then(
       () => undefined,
       (err: unknown) => this.error(`Could not start a new show: ${message(err)}`),
     )
   }
 
-  async openShow(): Promise<void> {
+  private async doOpenShow(): Promise<void> {
     try {
       const r = await this.session.fileAction('open', () => this.api.invoke('show.open'))
       if (!r.ok && !r.canceled) this.error(`Could not open the show: ${r.error}`)
@@ -186,6 +233,7 @@ export class Controller {
   }
 
   async save(as = false): Promise<void> {
+    if (!(await this.ready(as ? 'Save As' : 'Save'))) return
     try {
       const r = await this.session.fileAction('save', () => this.api.invoke(as ? 'show.saveAs' : 'show.save'))
       if (r.ok) this.toast('Saved')
@@ -490,11 +538,9 @@ export class Controller {
   copySelection(cut = false): void {
     const text = copyCues(this.session.show, this.selectedIds())
     if (text === null) return
+    // In-app clipboard only: the operator window has no system clipboard access (text fields keep
+    // their native copy and paste).
     this.clipboard = text
-    navigator.clipboard?.writeText(text).catch(() => {
-      // The in-app clipboard still has it; the system clipboard is a bonus.
-      this.clipboard = text
-    })
     if (cut) this.deleteSelection()
     else this.toast(`Copied ${this.selectedIds().length === 1 ? 'a cue' : `${this.selectedIds().length} cues`}`)
   }
@@ -525,6 +571,15 @@ export class Controller {
   toggleEnabledSelection(): void {
     const ids = this.selectedIds()
     if (ids.length > 0) this.edit((s) => E.toggleEnabled(s, ids))
+  }
+
+  /** Cues dropped on a scene in the sidebar; a no-op for the scene they are already in. */
+  dropCuesOnScene(ids: string[], sceneId: string): void {
+    const before = this.session.show
+    if (E.dropOnScene(before, ids, sceneId) === before) return
+    const scene = before.scenes.find((s) => s.id === sceneId)
+    const incoming = ids.filter((id) => !scene?.cues.some((c) => c.id === id))
+    this.moveCues(incoming, sceneId, scene?.cues.length ?? 0)
   }
 
   moveCues(ids: string[], sceneId: string, index: number): void {

@@ -5,7 +5,8 @@ import { useMemo } from 'react'
 import type { Cue } from '../../../shared/schema'
 import { cueLabel, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatPercent } from '../model/format'
-import { standbyStep } from '../model/steps'
+import { goPlan } from '../model/steps'
+import { shallowArrayEqual } from '../state/store'
 import { useController, useSession, useStatus, useUi } from '../state/hooks'
 import { TypeIcon, UndoIcon } from './icons'
 
@@ -35,10 +36,10 @@ export function FileBar() {
         </span>
       </div>
       <nav className="file-actions" aria-label="Show file">
-        <button type="button" onClick={() => void c.newShow()} title={`New show (${mod}N)`}>
+        <button type="button" onClick={() => void c.newShow()} disabled={!edit} title={edit ? `New show (${mod}N)` : 'Switch to Edit to start a new show'} data-testid="new-show">
           New
         </button>
-        <button type="button" onClick={() => void c.openShow()} title={`Open a show (${mod}O)`} data-testid="open">
+        <button type="button" onClick={() => void c.openShow()} disabled={!edit} title={edit ? `Open a show (${mod}O)` : 'Switch to Edit to open a show'} data-testid="open">
           Open…
         </button>
         <button type="button" onClick={() => void c.save()} title={`Save (${mod}S)`} data-testid="save">
@@ -106,13 +107,16 @@ export function TransportBar() {
   const lightMaster = useStatus((s) => s.status?.lightMaster ?? 1)
   const blackout = useStatus((s) => s.status?.blackout ?? false)
   const show = useSession((s) => s.show)
-  const step = useMemo(() => (playhead?.cueId ? standbyStep(show, playhead.cueId) : null), [show, playhead])
+  const liveIds = useStatus((s) => [...s.byCue.keys()], shallowArrayEqual)
+  // Exactly what GO will do (DESIGN.md 4.1): the GO button, Space and this panel all use it.
+  const plan = useMemo(() => goPlan(show, playhead, liveIds), [show, playhead, liveIds])
+  const step = plan.target
   const sceneName = show.scenes.find((s) => s.id === playhead?.sceneId)?.name ?? ''
   const lead = step?.cues[0]
 
   return (
     <section className="transport" aria-label="Transport">
-      <button type="button" className="go" data-testid="go" onClick={() => void c.go()} disabled={!lead} title="Fire the standby step (Space)">
+      <button type="button" className="go" data-testid="go" onClick={() => void c.go()} disabled={!plan.enabled} title="Fire the standby step (Space)">
         <span className="go-word">GO</span>
         <span className="go-key">Space</span>
       </button>
@@ -121,11 +125,16 @@ export function TransportBar() {
           <span className="standby-label">Standby</span>
           {step && <span className="standby-scene">{step.scene.name || 'Untitled scene'}</span>}
         </div>
-        {lead ? (
+        {step && lead ? (
           <>
             <div className="standby-lead" data-testid="playhead">
               {cueLabel(lead)}
             </div>
+            {step.skipped && (
+              <div className="standby-skip" data-testid="standby-skipped">
+                “{cueLabel(step.skipped)}” is off, so GO runs this step instead.
+              </div>
+            )}
             <ul className="standby-step" aria-label={`GO fires ${step.cues.length} cue${step.cues.length === 1 ? '' : 's'}`}>
               {step.cues.map((cue, i) => (
                 <StepCue key={cue.id} cue={cue} lead={i === 0} />
@@ -143,6 +152,11 @@ export function TransportBar() {
               </button>
             )}
             {!playhead && <span className="muted">Add a cue to get started.</span>}
+          </div>
+        )}
+        {plan.ends.length > 0 && (
+          <div className="standby-ends" data-testid="standby-ends">
+            GO also ends: {plan.ends.map((cue) => cueLabel(cue)).join(', ')}
           </div>
         )}
       </div>

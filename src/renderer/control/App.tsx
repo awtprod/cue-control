@@ -6,11 +6,13 @@ import { CueList } from './components/CueList'
 import { Dialog } from './components/Dialog'
 import { Inspector } from './components/Inspector'
 import { LightMonitor } from './components/Monitor'
+import { PanelBoundary } from './components/PanelBoundary'
 import { SceneSidebar } from './components/SceneSidebar'
 import { SetupDialog } from './components/Setup'
 import { FileBar, TransportBar } from './components/Transport'
 import { CloseIcon } from './components/icons'
 import { handleShortcut, SHORTCUTS } from './shortcuts'
+import { describeRejection } from './model/rejection'
 import { useController, useSession, useUi } from './state/hooks'
 
 function Splitter({ axis, onDrag, label, value, min, max }: { axis: 'x' | 'y'; onDrag: (delta: number) => void; label: string; value: number; min: number; max: number }) {
@@ -70,23 +72,34 @@ function Toasts() {
 function SyncBanner() {
   const c = useController()
   const error = useSession((s) => s.syncError)
-  const canUndo = useSession((s) => s.canUndo)
-  if (error === null) return null
+  const blocked = useSession((s) => s.blocked)
+  const show = useSession((s) => s.show)
+  if (error === null || !blocked) return null
+  const r = describeRejection(error, show)
   return (
     <div className="sync-banner" role="alert" data-testid="sync-error">
-      <strong>The last change was not applied to the running show.</strong>
-      <span>{error}</span>
-      {canUndo && (
-        <button type="button" onClick={() => c.undo()}>
-          Undo that change
+      <div className="sync-text">
+        <strong>The running show did not accept a change, so nothing you have changed since then has been applied.</strong>
+        <span data-testid="sync-error-field">
+          {r.where !== null ? `${r.where}: ${r.reason}.` : `${r.reason}.`}
+        </span>
+        <span>GO, firing cues, setting standby and saving are paused until the show on screen is accepted. Fade all out and Panic still work.</span>
+      </div>
+      <div className="sync-actions">
+        <button
+          type="button"
+          className="primary-soft"
+          data-testid="sync-undo"
+          onClick={() => {
+            if (!c.session.undoToAccepted()) void c.session.flush()
+          }}
+        >
+          Undo back to the last applied version
         </button>
-      )}
-      <button type="button" onClick={() => void c.session.flush()}>
-        Try again
-      </button>
-      <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => c.session.dismissSyncError()}>
-        <CloseIcon />
-      </button>
+        <button type="button" onClick={() => void c.session.flush()}>
+          Try again
+        </button>
+      </div>
     </div>
   )
 }
@@ -164,19 +177,49 @@ export function App() {
     const flush = () => {
       if (c.session.hasUnsent()) void c.session.flush()
     }
+    let allowCloseUnapplied = false
     const beforeUnload = (e: BeforeUnloadEvent) => {
       if (!c.session.hasUnsent()) return
+      if (c.session.store.get().blocked) {
+        // Edits the running show rejected cannot be kept; never trap the operator. Ask once.
+        if (allowCloseUnapplied) return
+        e.preventDefault()
+        ;(e as { returnValue: unknown }).returnValue = false
+        c.ask({
+          title: 'Close without the changes that were not applied?',
+          body: 'The running show never accepted your latest changes (see the red bar), so they cannot be saved.',
+          confirmLabel: 'Allow closing',
+          danger: true,
+          onConfirm: () => {
+            allowCloseUnapplied = true
+            c.toast('Close the window again to quit.')
+          },
+        })
+        return
+      }
       // Electron cancels a close when beforeunload sets a return value (it shows no dialog).
       e.preventDefault()
       ;(e as { returnValue: unknown }).returnValue = false
       void c.session.flush().then(() => c.toast('Your last change was still being applied, so the window stayed open. Close again to quit.'))
     }
+    // One drag of a slider or an envelope corner, pointer-down to pointer-up, is one undo step.
+    const startGesture = (e: PointerEvent) => {
+      const el = e.target instanceof Element ? e.target : null
+      if (el && (el.closest('input[type="range"]') || el.closest('.env-editor .handle'))) c.session.beginGesture()
+    }
+    const endGesture = () => c.session.endGesture()
+    window.addEventListener('pointerdown', startGesture, true)
+    window.addEventListener('pointerup', endGesture, true)
+    window.addEventListener('pointercancel', endGesture, true)
     document.documentElement.addEventListener('mouseleave', flush)
     window.addEventListener('pointerup', flush)
     window.addEventListener('keyup', flush)
     window.addEventListener('blur', flush)
     window.addEventListener('beforeunload', beforeUnload)
     return () => {
+      window.removeEventListener('pointerdown', startGesture, true)
+      window.removeEventListener('pointerup', endGesture, true)
+      window.removeEventListener('pointercancel', endGesture, true)
       document.documentElement.removeEventListener('mouseleave', flush)
       window.removeEventListener('pointerup', flush)
       window.removeEventListener('keyup', flush)
@@ -201,17 +244,25 @@ export function App() {
         className="workspace"
         style={{ gridTemplateColumns: edit ? `${sidebar}px 6px minmax(0, 1fr) 6px ${inspectorCol}` : `${sidebar}px 6px minmax(0, 1fr) 6px minmax(360px, 34%)` }}
       >
-        <SceneSidebar />
+        <PanelBoundary name="scenes" id="sidebar" className="scenes">
+          <SceneSidebar />
+        </PanelBoundary>
         <Splitter axis="x" label="Resize scenes" value={sidebar} min={150} max={340} onDrag={(d) => c.setLayout({ sidebar: clampW(sidebar + d, 150, 340) })} />
         {edit ? (
           <div className="center" style={{ gridTemplateRows: `minmax(0, 1fr) 6px ${clampW(layout.dock, 90, 480)}px` }}>
-            <CueList />
+            <PanelBoundary name="cue list" id="list">
+              <CueList />
+            </PanelBoundary>
             <Splitter axis="y" label="Resize running cues" value={layout.dock} min={90} max={480} onDrag={(d) => c.setLayout({ dock: clampW(layout.dock - d, 90, 480) })} />
-            <ActivePanel />
+            <PanelBoundary name="running cues" id="running">
+              <ActivePanel />
+            </PanelBoundary>
           </div>
         ) : (
           <div className="center">
-            <CueList />
+            <PanelBoundary name="cue list" id="list">
+              <CueList />
+            </PanelBoundary>
           </div>
         )}
         {edit ? (
@@ -219,11 +270,27 @@ export function App() {
         ) : (
           <div className="splitter-gap" />
         )}
-        {edit ? <Inspector /> : <ActivePanel />}
+        {edit ? (
+          <PanelBoundary name="inspector" id="inspector" className="inspector">
+            <Inspector />
+          </PanelBoundary>
+        ) : (
+          <PanelBoundary name="running cues" id="running">
+            <ActivePanel />
+          </PanelBoundary>
+        )}
       </div>
       <Toasts />
-      {dialog === 'setup' && <SetupDialog />}
-      {dialog === 'monitor' && <LightMonitor />}
+      {dialog === 'setup' && (
+        <PanelBoundary name="setup" id="setup" className="dialog-crash">
+          <SetupDialog />
+        </PanelBoundary>
+      )}
+      {dialog === 'monitor' && (
+        <PanelBoundary name="light monitor" id="monitor" className="dialog-crash">
+          <LightMonitor />
+        </PanelBoundary>
+      )}
       {dialog === 'shortcuts' && <ShortcutsDialog />}
       <ConfirmDialog />
     </div>

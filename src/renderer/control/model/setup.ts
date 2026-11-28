@@ -12,8 +12,13 @@ export const DMX_KIND_LABEL: Record<DmxKind, string> = {
   'enttec-pro': 'Enttec DMX USB Pro (USB)',
 }
 
-/** An output of a kind, keeping id and name when converting an existing one. */
-export function dmxOutputOfKind(kind: DmxKind, base?: Pick<DmxOutput, 'id' | 'name'>): DmxOutput {
+export type NetworkKind = 'artnet' | 'sacn'
+
+/**
+ * A network output of a kind, keeping id and name when converting an existing one. Every output
+ * these helpers return passes the show schema as it is (nothing for main to reject or clamp).
+ */
+export function dmxOutputOfKind(kind: NetworkKind, base?: Pick<DmxOutput, 'id' | 'name'>): DmxOutput {
   const id = base?.id ?? newId()
   const name = base?.name ?? ''
   switch (kind) {
@@ -21,9 +26,14 @@ export function dmxOutputOfKind(kind: DmxKind, base?: Pick<DmxOutput, 'id' | 'na
       return { id, name: name || 'Art-Net', kind, host: '255.255.255.255', universe: 0 }
     case 'sacn':
       return { id, name: name || 'sACN', kind, universe: 1, host: null, priority: 100 }
-    case 'enttec-pro':
-      return { id, name: name || 'Enttec USB', kind, portPath: '' }
   }
+}
+
+/** An Enttec USB output. It needs a port, so there is none until one has been chosen or typed. */
+export function enttecOutput(portPath: string, base?: Pick<DmxOutput, 'id' | 'name'>): DmxOutput | null {
+  const port = portPath.trim()
+  if (port === '') return null
+  return { id: base?.id ?? newId(), name: base?.name || 'Enttec USB', kind: 'enttec-pro', portPath: port }
 }
 
 /** The first free address on an output that fits `channels` channels, or 1. */

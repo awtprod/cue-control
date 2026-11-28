@@ -265,3 +265,55 @@ export function addVideoOutput(show: Show): Show {
 export function updateList<T extends { id: string }>(list: readonly T[], id: string, fn: (item: T) => T): T[] {
   return list.map((i) => (i.id === id ? fn(i) : i))
 }
+
+// ---------- media paths ----------
+
+/**
+ * How main re-pointed media paths between two versions of the same show (Save As into another
+ * folder). Pairs cues by id. Returns null when the two disagree in a way a path map cannot explain.
+ */
+export function mediaPathMap(before: Show, after: Show): Map<string, string> | null {
+  const afterCues = new Map<string, Cue>()
+  for (const s of after.scenes) for (const c of s.cues) afterCues.set(c.id, c)
+  const map = new Map<string, string>()
+  for (const s of before.scenes)
+    for (const c of s.cues) {
+      const a = afterCues.get(c.id)
+      if (!a || c.type === 'light' || a.type === 'light' || !c.media || !a.media) continue
+      const known = map.get(c.media.path)
+      if (known !== undefined && known !== a.media.path) return null
+      map.set(c.media.path, a.media.path)
+    }
+  for (const [from, to] of [...map]) if (from === to) map.delete(from)
+  return map
+}
+
+/** Re-point media paths through a map; untouched scenes and cues keep their identity. */
+export function remapMediaPaths(show: Show, map: ReadonlyMap<string, string>): Show {
+  if (map.size === 0) return show
+  return mapScenes(show, (scene) => {
+    let changed = false
+    const cues = scene.cues.map((c) => {
+      if (c.type === 'light' || !c.media) return c
+      const to = map.get(c.media.path)
+      if (to === undefined) return c
+      changed = true
+      return { ...c, media: { ...c.media, path: to } }
+    })
+    return changed ? { ...scene, cues } : scene
+  })
+}
+
+/**
+ * Cues dropped on a scene in the sidebar go to the end of that scene. Dropping cues on the scene
+ * they are already in changes nothing (it is not a request to move them to its end); of a mixed
+ * selection only the cues from other scenes move.
+ */
+export function dropOnScene(show: Show, ids: string[], sceneId: string): Show {
+  const scene = show.scenes.find((s) => s.id === sceneId)
+  if (!scene) return show
+  const inScene = new Set(scene.cues.map((c) => c.id))
+  const incoming = ids.filter((id) => !inScene.has(id))
+  if (incoming.length === 0) return show
+  return moveCues(show, incoming, sceneId, scene.cues.length)
+}

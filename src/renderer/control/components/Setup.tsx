@@ -17,7 +17,7 @@ import {
   type VideoOutput,
 } from '../../../shared/schema'
 import * as E from '../model/edits'
-import { DMX_KIND_LABEL, dmxOutputOfKind, footprint, newBleFixture, newDmxFixture, newProfile, overlaps, type DmxKind } from '../model/setup'
+import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, footprint, newBleFixture, newDmxFixture, newProfile, overlaps, type DmxKind } from '../model/setup'
 import { useLightingFrame } from '../state/frames'
 import { useController, useSession, useUi } from '../state/hooks'
 import type { SetupTab } from '../state/ui'
@@ -57,7 +57,7 @@ function NameField({ value, onCommit, label = 'Name', testId }: { value: string;
 
 // ---------- lighting outputs ----------
 
-function SerialPortPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function usePorts() {
   const c = useController()
   const [ports, setPorts] = useState<SerialPortInfo[] | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -69,28 +69,101 @@ function SerialPortPicker({ value, onChange }: { value: string; onChange: (v: st
       },
       (err: unknown) => {
         setPorts([])
-        setError(`Serial ports cannot be listed yet (${errText(err)}). They arrive with the lighting update; you can type the port name meanwhile.`)
+        setError(
+          /No handler registered/i.test(errText(err))
+            ? 'Serial ports cannot be listed yet: that arrives with the lighting update. Type the port name instead (for example COM3 or /dev/ttyUSB0).'
+            : `Serial ports cannot be listed: ${errText(err)}. Type the port name instead.`,
+        )
       },
     )
   }, [c])
-  const refresh = load
   useEffect(load, [load])
+  return { ports, error, refresh: load }
+}
+
+/**
+ * Choose an Enttec USB port from the list or by typing it. Nothing is created or changed until a
+ * port is chosen and confirmed, so the show never holds an Enttec output without a port.
+ */
+function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: string; submitLabel: string; onChoose: (port: string) => void; onCancel?: () => void }) {
+  const { ports, error, refresh } = usePorts()
+  const [draft, setDraft] = useState(initial)
+  const port = draft.trim()
   return (
-    <div className="serial-picker">
+    <div className="serial-picker" data-testid="port-chooser">
       <div className="pair">
         <Select<string>
           label="USB port"
-          value={ports?.some((p) => p.path === value) ? value : ''}
+          value={ports?.some((p) => p.path === port) ? port : ''}
           options={(ports ?? []).map((p) => ({ value: p.path, label: [p.path, p.manufacturer].filter(Boolean).join(' – ') }))}
-          onChange={onChange}
+          onChange={setDraft}
         />
         <button type="button" onClick={refresh}>
           Refresh
         </button>
+        <div className="labelled">
+          <label>
+            Or type the port
+            <input className="field" value={draft} spellCheck={false} placeholder="COM3 or /dev/ttyUSB0" onChange={(e) => setDraft(e.target.value)} data-testid="port-input" />
+          </label>
+        </div>
+        <button type="button" className="primary-soft" disabled={port === '' || port === initial.trim()} onClick={() => onChoose(port)} data-testid="port-confirm">
+          {submitLabel}
+        </button>
+        {onCancel && (
+          <button type="button" onClick={onCancel}>
+            Cancel
+          </button>
+        )}
       </div>
-      <NameField label="Port name" value={value} onCommit={onChange} />
-      {ports?.length === 0 && error === null && <p className="note">No serial ports found. Plug the interface in and press Refresh.</p>}
+      {ports?.length === 0 && error === null && <p className="note">No serial ports found. Plug the interface in and press Refresh, or type the port.</p>}
       {error !== null && <p className="note">{error}</p>}
+    </div>
+  )
+}
+
+interface NetInterface {
+  name: string
+  address: string
+}
+
+/** `system.networkInterfaces` arrives with the lighting slice; until then the picker is fixed on Automatic. */
+function useNetworkInterfaces(): { list: NetInterface[] | null; unavailable: string | null } {
+  const c = useController()
+  const [list, setList] = useState<NetInterface[] | null>(null)
+  const [unavailable, setUnavailable] = useState<string | null>(null)
+  useEffect(() => {
+    // Not in the typed contract yet; the preload refuses it until the lighting slice adds it.
+    const loose = c.api as unknown as { invoke(channel: string): Promise<unknown> }
+    loose.invoke('system.networkInterfaces').then(
+      (r) => setList(Array.isArray(r) ? (r as NetInterface[]).filter((i) => typeof i?.address === 'string') : []),
+      (err: unknown) =>
+        setUnavailable(/Unknown channel|No handler registered/i.test(errText(err)) ? 'Choosing a network adapter arrives with the lighting update.' : errText(err)),
+    )
+  }, [c])
+  return { list, unavailable }
+}
+
+function NetworkAdapterSelect({ output, onChange }: { output: DmxOutput; onChange: (address: string | null) => void }) {
+  const { list, unavailable } = useNetworkInterfaces()
+  // Read defensively: the field joins the schema with the lighting slice.
+  const current = (output as { interfaceAddress?: string | null }).interfaceAddress ?? null
+  const options = [
+    { value: '__auto', label: 'Automatic' },
+    ...(list ?? []).map((i) => ({ value: i.address, label: `${i.name} – ${i.address}` })),
+    ...(current !== null && !(list ?? []).some((i) => i.address === current) ? [{ value: current, label: `${current} (not present)` }] : []),
+  ]
+  return (
+    <div className="adapter">
+      <Select<string>
+        label="Network adapter"
+        value={current ?? '__auto'}
+        options={options}
+        disabled={list === null}
+        testId="network-adapter"
+        onChange={(v) => onChange(v === '__auto' ? null : v)}
+      />
+      {unavailable !== null && <span className="note">{unavailable}</span>}
     </div>
   )
 }
@@ -99,6 +172,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
   const c = useController()
   const change = useChange()
   const [test, setTest] = useState<string | null>(null)
+  const [toEnttec, setToEnttec] = useState(false)
   const set = (fn: (o: DmxOutput) => DmxOutput, key?: string) => change((s) => ({ ...s, lighting: { ...s.lighting, outputs: E.updateList(s.lighting.outputs, output.id, fn) } }), key)
   const used = c.session.show.lighting.fixtures.filter((f) => f.kind === 'dmx' && f.outputId === output.id).length
   return (
@@ -109,14 +183,35 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
           label="Kind"
           value={output.kind}
           options={(Object.keys(DMX_KIND_LABEL) as DmxKind[]).map((k) => ({ value: k, label: DMX_KIND_LABEL[k] }))}
-          onChange={(kind) => set((o) => (o.kind === kind ? o : dmxOutputOfKind(kind, o)))}
+          onChange={(kind) => {
+            if (kind === output.kind) return
+            // An Enttec output needs its port first: ask for it before converting.
+            if (kind === 'enttec-pro') setToEnttec(true)
+            else {
+              setToEnttec(false)
+              set((o) => dmxOutputOfKind(kind, o))
+            }
+          }}
         />
       </div>
+      {toEnttec && output.kind !== 'enttec-pro' && (
+        <PortChooser
+          initial=""
+          submitLabel="Switch to Enttec on this port"
+          onCancel={() => setToEnttec(false)}
+          onChoose={(port) => {
+            const next = enttecOutput(port, output)
+            if (next) set(() => next)
+            setToEnttec(false)
+          }}
+        />
+      )}
       <div className="setup-fields">
         {output.kind === 'artnet' && (
           <>
             <NameField label="Send to (IP or broadcast)" value={output.host} onCommit={(host) => host && set((o) => ({ ...o, host }) as DmxOutput)} />
             <NumberField label="Universe (port-address)" value={output.universe} min={0} max={ARTNET_MAX_UNIVERSE} width={90} onCommit={(universe) => set((o) => ({ ...o, universe: Math.round(universe) }) as DmxOutput)} />
+            <NetworkAdapterSelect output={output} onChange={(interfaceAddress) => set((o) => ({ ...o, interfaceAddress }) as unknown as DmxOutput)} />
           </>
         )}
         {output.kind === 'sacn' && (
@@ -129,9 +224,17 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
               </label>
             </div>
             <NumberField label="Priority" value={output.priority} min={0} max={200} width={70} onCommit={(priority) => set((o) => ({ ...o, priority: Math.round(priority) }) as DmxOutput)} />
+            <NetworkAdapterSelect output={output} onChange={(interfaceAddress) => set((o) => ({ ...o, interfaceAddress }) as unknown as DmxOutput)} />
           </>
         )}
-        {output.kind === 'enttec-pro' && <SerialPortPicker value={output.portPath} onChange={(portPath) => portPath && set((o) => ({ ...o, portPath }) as DmxOutput)} />}
+        {output.kind === 'enttec-pro' && (
+          <div className="enttec-port">
+            <span>
+              Port <strong>{output.portPath}</strong>
+            </span>
+            <PortChooser initial={output.portPath} submitLabel="Use this port" onChoose={(portPath) => set((o) => ({ ...o, portPath }) as DmxOutput)} />
+          </div>
+        )}
       </div>
       <div className="setup-item-foot">
         <span className={`health ${health ? (health.ok ? 'ok' : 'bad') : 'unknown'}`} data-testid="output-health">
@@ -144,12 +247,12 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
           type="button"
           onClick={() => {
             setTest('Testing…')
-            void c.session
-              .flush()
-              .then(() => c.api.invoke('lighting.testOutput', { outputId: output.id }))
+            void c
+              .ready('Test')
+              .then((ok) => (ok ? c.api.invoke('lighting.testOutput', { outputId: output.id }) : { ok: false as const, error: 'the show on screen is not applied yet' }))
               .then(
                 (r) => setTest(r.ok ? 'Test sent' : `Test failed: ${r.error}`),
-                (err: unknown) => setTest(`Cannot test yet: ${errText(err)}`),
+                (err: unknown) => setTest(/No handler registered/i.test(errText(err)) ? 'Testing arrives with the lighting update.' : `Test failed: ${errText(err)}`),
               )
           }}
           data-testid="test-output"
@@ -178,7 +281,8 @@ function OutputsTab() {
   const outputs = useSession((s) => s.show.lighting.outputs)
   const change = useChange()
   const { frame, error } = useLightingFrame(c.frames)
-  const add = (kind: DmxKind) => change((s) => ({ ...s, lighting: { ...s.lighting, outputs: [...s.lighting.outputs, dmxOutputOfKind(kind)] } }))
+  const [addingEnttec, setAddingEnttec] = useState(false)
+  const add = (o: DmxOutput) => change((s) => ({ ...s, lighting: { ...s.lighting, outputs: [...s.lighting.outputs, o] } }))
   return (
     <div>
       <p className="note">One output sends one DMX universe. Fixtures are patched to an output in the Fixtures tab.</p>
@@ -189,14 +293,29 @@ function OutputsTab() {
         ))}
       </ul>
       {outputs.length === 0 && <p className="empty">No lighting outputs yet. Add the interface your lights are connected to.</p>}
+      {addingEnttec && (
+        <div className="setup-item">
+          <strong>New Enttec DMX USB Pro: which port is it on?</strong>
+          <PortChooser
+            initial=""
+            submitLabel="Add Enttec output"
+            onCancel={() => setAddingEnttec(false)}
+            onChoose={(port) => {
+              const o = enttecOutput(port)
+              if (o) add(o)
+              setAddingEnttec(false)
+            }}
+          />
+        </div>
+      )}
       <div className="add-row">
-        <button type="button" onClick={() => add('artnet')} data-testid="add-artnet">
+        <button type="button" onClick={() => add(dmxOutputOfKind('artnet'))} data-testid="add-artnet">
           + Art-Net
         </button>
-        <button type="button" onClick={() => add('sacn')} data-testid="add-sacn">
+        <button type="button" onClick={() => add(dmxOutputOfKind('sacn'))} data-testid="add-sacn">
           + sACN
         </button>
-        <button type="button" onClick={() => add('enttec-pro')} data-testid="add-enttec">
+        <button type="button" onClick={() => setAddingEnttec(true)} disabled={addingEnttec} data-testid="add-enttec">
           + Enttec USB
         </button>
       </div>
@@ -401,15 +520,22 @@ function VideoTab() {
             <div className="setup-fields">
               <Select<string>
                 label="Display"
-                value={o.displayId === null ? 'window' : String(o.displayId)}
+                value={o.displayId === null ? 'primary' : String(o.displayId)}
+                testId="video-display"
                 options={[
-                  { value: 'window', label: 'A window on the main screen (preview)' },
+                  { value: 'primary', label: 'Main display' },
                   ...(displays ?? []).map((d) => ({ value: String(d.id), label: `${d.label} – ${d.bounds.width}×${d.bounds.height}${d.primary ? ' (main)' : ''}` })),
                   ...(o.displayId !== null && !(displays ?? []).some((d) => d.id === o.displayId) ? [{ value: String(o.displayId), label: 'A display that is not connected' }] : []),
                 ]}
-                onChange={(v) => set(o.id, (x) => ({ ...x, displayId: v === 'window' ? null : Number(v) }))}
+                onChange={(v) => set(o.id, (x) => ({ ...x, displayId: v === 'primary' ? null : Number(v) }))}
               />
-              <Toggle label="Fullscreen" checked={o.fullscreen} onChange={(fullscreen) => set(o.id, (x) => ({ ...x, fullscreen }))} />
+              <Toggle
+                label="Fullscreen"
+                checked={o.fullscreen}
+                testId="video-fullscreen"
+                hint={o.fullscreen ? '(fills that display)' : '(off: a normal 16:9 window on that display)'}
+                onChange={(fullscreen) => set(o.id, (x) => ({ ...x, fullscreen }))}
+              />
             </div>
             <div className="setup-item-foot">
               <button type="button" className="danger-text" onClick={() => change((s) => ({ ...s, videoOutputs: s.videoOutputs.filter((x) => x.id !== o.id) }))}>

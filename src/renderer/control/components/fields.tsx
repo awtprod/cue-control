@@ -50,8 +50,9 @@ export function DraftInput({ id, value, placeholder, disabled, className, ariaLa
       onBlur={commit}
       onKeyDown={(e) => {
         if (e.key === 'Enter') {
+          // Enter finishes the field and hands the keyboard back to the show: the next Space is GO.
           commit()
-          e.currentTarget.select()
+          e.currentTarget.blur()
         } else if (e.key === 'Escape' && !e.shiftKey && draft !== null && draft !== value) {
           // The first Escape cancels the edit; with nothing to cancel it reaches the window (fade all, close dialog).
           e.stopPropagation()

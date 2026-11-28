@@ -211,10 +211,11 @@ function NotesField({ value, onCommit, label = 'Notes' }: { value: string; onCom
           if (e.target.value !== value) onCommit(e.target.value)
         }}
         onKeyDown={(e) => {
-          if (e.key === 'Escape' && !e.shiftKey) {
+          // Escape cancels a change; with nothing to cancel it reaches the window (fade all).
+          if (e.key === 'Escape' && !e.shiftKey && e.currentTarget.value !== value) {
             e.stopPropagation()
+            e.preventDefault()
             e.currentTarget.value = value
-            e.currentTarget.blur()
           }
         }}
       />

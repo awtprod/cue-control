@@ -1,7 +1,7 @@
 // Scenes: the show split into manageable parts. Select, add, rename, colour, reorder (drag or
 // Alt+arrows), delete with confirmation. Shows cue counts, where standby is and which scenes are live.
 
-import { memo, useState, type DragEvent } from 'react'
+import { memo, useEffect, useState, type DragEvent } from 'react'
 import type { Scene } from '../../../shared/schema'
 import { useController, useSession, useStatus, useUi } from '../state/hooks'
 import { DraftInput } from './fields'
@@ -18,6 +18,16 @@ const SceneItem = memo(function SceneItem({ scene, index, count }: { scene: Scen
   const standby = useStatus((s) => s.status?.playhead?.sceneId === scene.id)
   const live = useStatus((s) => s.liveScenes.has(scene.id))
   const [dropping, setDropping] = useState<null | 'cues' | 'before' | 'after'>(null)
+  useEffect(() => {
+    if (dropping === null) return
+    const clear = () => setDropping(null)
+    window.addEventListener('dragend', clear)
+    window.addEventListener('drop', clear)
+    return () => {
+      window.removeEventListener('dragend', clear)
+      window.removeEventListener('drop', clear)
+    }
+  }, [dropping])
 
   const onDragOver = (e: DragEvent) => {
     if (!edit) return
@@ -37,7 +47,7 @@ const SceneItem = memo(function SceneItem({ scene, index, count }: { scene: Scen
     setDropping(null)
     const cues = readDraggedCues(e)
     if (cues) {
-      c.moveCues(cues, scene.id, Number.MAX_SAFE_INTEGER)
+      c.dropCuesOnScene(cues, scene.id)
       return
     }
     const sceneId = e.dataTransfer.getData(SCENE_DRAG_TYPE)
@@ -115,36 +125,58 @@ const SceneItem = memo(function SceneItem({ scene, index, count }: { scene: Scen
   )
 })
 
-function SceneTools({ scene, index, total }: { scene: Scene; index: number; total: number }) {
+function SceneTools({ scene, index, total }: { scene: Scene | null; index: number; total: number }) {
   const c = useController()
+  const none = scene === null
+  const name = scene ? scene.name || 'Untitled scene' : 'No scene selected'
   return (
-    <div className="scene-tools" aria-label={`Scene “${scene.name}”`} role="group">
-      <div className="swatches" role="radiogroup" aria-label="Scene colour">
-        <button type="button" role="radio" aria-checked={scene.color === null} aria-label="No colour" className={`swatch none ${scene.color === null ? 'on' : ''}`} onClick={() => c.setSceneColor(scene.id, null)} />
-        {SCENE_COLORS.map((col) => (
+    <div className="scene-tools" role="group" aria-label={`Selected scene: ${name}`} data-testid="scene-tools">
+      <div className="scene-tools-head">
+        <span className="muted small">Selected scene</span>
+        <strong className="scene-tools-name">{name}</strong>
+      </div>
+      <div className="scene-colour-row">
+        <span className="small" id="scene-colour-label">
+          Colour
+        </span>
+        <div className="swatches" role="radiogroup" aria-labelledby="scene-colour-label" aria-disabled={none} data-testid="scene-swatches">
           <button
-            key={col}
             type="button"
             role="radio"
-            aria-checked={scene.color === col}
-            aria-label={`Colour ${col}`}
-            className={`swatch ${scene.color === col ? 'on' : ''}`}
-            style={{ background: col }}
-            onClick={() => c.setSceneColor(scene.id, col)}
+            disabled={none}
+            aria-checked={scene?.color === null}
+            aria-label={`No colour for ${name}`}
+            title="No colour"
+            className={`swatch none ${scene?.color === null ? 'on' : ''}`}
+            onClick={() => scene && c.setSceneColor(scene.id, null)}
           />
-        ))}
+          {SCENE_COLORS.map((col) => (
+            <button
+              key={col}
+              type="button"
+              role="radio"
+              disabled={none}
+              aria-checked={scene?.color === col}
+              aria-label={`Colour ${col} for ${name}`}
+              title={`Colour ${name}`}
+              className={`swatch ${scene?.color === col ? 'on' : ''}`}
+              style={{ background: col }}
+              onClick={() => scene && c.setSceneColor(scene.id, col)}
+            />
+          ))}
+        </div>
       </div>
       <div className="scene-buttons">
-        <button type="button" onClick={() => c.startRename(scene.id)} data-testid="scene-rename-btn">
+        <button type="button" disabled={none} onClick={() => scene && c.startRename(scene.id)} data-testid="scene-rename-btn">
           Rename
         </button>
-        <button type="button" className="icon-btn" aria-label="Move scene up" title="Move up (Alt+↑)" disabled={index === 0} onClick={() => c.moveScene(scene.id, index - 1)}>
+        <button type="button" className="icon-btn" aria-label="Move scene up" title="Move up (Alt+↑)" disabled={none || index === 0} onClick={() => scene && c.moveScene(scene.id, index - 1)}>
           ↑
         </button>
-        <button type="button" className="icon-btn" aria-label="Move scene down" title="Move down (Alt+↓)" disabled={index === total - 1} onClick={() => c.moveScene(scene.id, index + 1)}>
+        <button type="button" className="icon-btn" aria-label="Move scene down" title="Move down (Alt+↓)" disabled={none || index === total - 1} onClick={() => scene && c.moveScene(scene.id, index + 1)}>
           ↓
         </button>
-        <button type="button" className="danger-text" onClick={() => c.deleteScene(scene.id)} data-testid="scene-delete">
+        <button type="button" className="danger-text" disabled={none} onClick={() => scene && c.deleteScene(scene.id)} data-testid="scene-delete">
           Delete
         </button>
       </div>
@@ -171,7 +203,7 @@ export function SceneSidebar() {
         ))}
       </ol>
       {scenes.length === 0 && <p className="empty">A show is split into scenes. Add one to start building cues.</p>}
-      {edit && current && <SceneTools scene={current} index={index} total={scenes.length} />}
+      {edit && <SceneTools scene={current ?? null} index={index} total={scenes.length} />}
       {edit && (
         <button type="button" className="add-scene" onClick={() => c.addScene()} data-testid="add-scene" title="Add a scene after this one (Ctrl+Shift+N)">
           + Add scene

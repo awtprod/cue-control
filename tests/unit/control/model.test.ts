@@ -5,7 +5,7 @@ import { naturalLiveMs as engineNaturalLiveMs } from '../../../src/main/engine'
 import { copyCues, pasteCues, readClipboard } from '../../../src/renderer/control/model/clipboard'
 import { describeEnding, describeNaturalEnd, describeRelease, describeStart, endingShort, isOpenEnded, releaseOptions } from '../../../src/renderer/control/model/describe'
 import * as E from '../../../src/renderer/control/model/edits'
-import { computeEnvelope, dragHandle, envelopePoints, layoutEnvelope, naturalLiveMs, nudgeHandle } from '../../../src/renderer/control/model/envelope'
+import { computeEnvelope, dragHandle, endsWithFile, envelopePoints, layoutEnvelope, naturalLiveMs, nudgeHandle } from '../../../src/renderer/control/model/envelope'
 import { formatDb, formatMs, formatRemaining, parseTime } from '../../../src/renderer/control/model/format'
 import { canRedo, canUndo, commit, createHistory, HISTORY_LIMIT, redo, undo } from '../../../src/renderer/control/model/history'
 import { firstFreeAddress, newDmxFixture, overlaps } from '../../../src/renderer/control/model/setup'
@@ -168,9 +168,10 @@ describe('plain-language start and end', () => {
         expect(o.label).not.toMatch(/replaced|scene-change|cue-start|next-go/)
       }
     }
-    expect(describeRelease({ on: 'replaced' }, 'audio', show)).toBe('until another audio cue that takes over starts')
-    expect(describeRelease({ on: 'replaced' }, 'video', show)).toBe('until the next picture on the same output and layer starts')
-    expect(describeRelease({ on: 'replaced' }, 'light', show)).toBe('until a later look takes over its lights')
+    expect(describeRelease({ on: 'replaced' }, 'audio', show)).toBe('until another audio cue set to “until the next of its kind” starts')
+    expect(describeRelease({ on: 'replaced' }, 'video', show)).toBe('until the next background picture on this output starts')
+    expect(describeRelease({ on: 'replaced' }, 'video', show, 2)).toBe('until the next picture on overlay 2 of this output starts')
+    expect(describeRelease({ on: 'replaced' }, 'light', show)).toBe('until later looks take over its lights')
     expect(describeRelease({ on: 'next-go' }, 'audio', show)).toBe('until the next GO')
     expect(describeRelease({ on: 'scene-change' }, 'audio', show)).toBe('until the scene changes')
     expect(describeRelease({ on: 'cue-start', cueId: 'cue-blackout' }, 'light', show)).toBe('until “13 Blackout” starts')
@@ -178,18 +179,45 @@ describe('plain-language start and end', () => {
     expect(describeRelease({ on: 'none' }, 'light', show)).toBeNull()
   })
 
-  it('states the whole ending as one sentence', () => {
+  it('states the whole ending as sentences that match the engine (item 9)', () => {
     expect(describeEnding(find('cue-house-music'), show)).toBe('Plays to the end (3.01 s), or ends earlier at the next GO. Fades out over 1 s.')
     expect(describeEnding(find('cue-door-chime'), show)).toBe('Plays to the end (1.5 s). Cuts out with no fade.')
     expect(describeEnding(find('cue-warm-special'), show)).toBe('Holds its look until “13 Blackout” starts. Fades out over 1.5 s.')
-    expect(describeEnding(find('cue-bows'), show)).toBe('Holds its look until a later look takes over its lights. Its lights cross over at the new look’s speed; other endings fade out over 2 s.')
+    // A light cue being taken over hands lights over one by one; its own fade-out is not used for that.
+    expect(describeEnding(find('cue-bows'), show)).toBe(
+      'Holds its look until later looks take over its lights: each light passes to the next look that sets it, and the lights that look leaves alone stay. Its own 2 s fade-out is used only when it ends another way.',
+    )
     expect(describeEnding(find('cue-walkout-music'), show)).toBe('Loops until the next GO. Fades out over 3 s.')
-    expect(describeEnding(find('cue-logo'), show)).toBe('Lives for 1.5 s, or ends earlier when the next picture on the same output and layer starts. Fades out over 0.3 s.')
+    // An overlay is a true crossfade: it fades out with its own fade.
+    expect(describeEnding(find('cue-logo'), show)).toBe('Lives for 1.5 s, or ends earlier when the next picture on overlay 1 of this output starts. Fades out over 0.3 s.')
+    // A background picture being taken over is held under the new one and does not fade itself.
+    expect(describeEnding(find('cue-opening-clip'), show)).toBe(
+      'Plays to the end (3 s), or ends earlier when the next background picture on this output starts: it stays underneath until the new picture is fully in, then goes without fading itself. Its own 0.5 s fade-out is used when it ends any other way.',
+    )
     expect(describeEnding(createLightCue({ release: { on: 'none' } }), show)).toBe('Holds its look until you fade it out. Fades out over 2 s.')
     expect(describeNaturalEnd(createVideoCue('x'))).toBe('has no file yet')
     expect(isOpenEnded(createLightCue())).toBe(true)
     expect(isOpenEnded(find('cue-door-chime'))).toBe(false)
     expect(endingShort(find('cue-house-music'))).toBe('until next GO')
+  })
+
+  it('media whose length was never read ends with the file, with a cut, and is not drawn open-ended (item 9)', () => {
+    const unknown = audio({ media: { path: 'a.wav', kind: 'audio', durationMs: null, width: null, height: null }, timing: { preWaitMs: 0, fadeInMs: 500, fadeInCurve: 'linear', fadeOutMs: 2_000, fadeOutCurve: 'linear', durationMs: null } })
+    expect(endsWithFile(unknown)).toBe(true)
+    expect(isOpenEnded(unknown)).toBe(false)
+    expect(describeEnding(unknown, show)).toBe('Plays to the end of the file (its length is not known yet, so it ends there with a cut).')
+    expect(describeEnding({ ...unknown, release: { on: 'next-go' } }, show)).toBe(
+      'Plays to the end of the file (its length is not known yet, so it ends there with a cut), or ends earlier at the next GO. Ending early, it fades out over 2 s.',
+    )
+    expect(describeEnding(unknown, show)).not.toMatch(/fade it out/)
+    const env = computeEnvelope(unknown)
+    expect(env.ending).toBe('file-end')
+    const l = layoutEnvelope(env, 300)
+    expect(l.xEnd).toBe(l.xOutStart) // a cut, no fade-out ramp
+    expect(computeEnvelope(createLightCue()).ending).toBe('open')
+    expect(computeEnvelope(find('cue-door-chime')).ending).toBe('timed')
+    // A trim-out makes the length known again.
+    expect(endsWithFile({ ...unknown, outMs: 1_000 })).toBe(false)
   })
 })
 

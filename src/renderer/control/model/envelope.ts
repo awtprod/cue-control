@@ -28,6 +28,19 @@ export function mediaLiveMs(cue: Cue): number | null {
   return Math.max(0, end - cue.inMs)
 }
 
+/**
+ * Media whose length was never read (and with no trim-out or fixed length): the engine waits for the
+ * player's end-of-file and the cue then ends with a cut (DESIGN.md 4.3). Not open-ended.
+ */
+export function endsWithFile(cue: Cue): boolean {
+  if (cue.timing.durationMs !== null || cue.type === 'light' || cue.media === null) return false
+  if (cue.media.kind === 'image' || cue.loop || (cue.type === 'video' && cue.holdLastFrame)) return false
+  return mediaLiveMs(cue) === null
+}
+
+/** How the drawn envelope ends: to scale, open (lives until released), or a cut at the file's end. */
+export type EnvelopeEnding = 'timed' | 'open' | 'file-end'
+
 export interface Envelope {
   preWaitMs: number
   /** Effective fade-in: scaled down when the fades do not fit the live time. */
@@ -43,6 +56,7 @@ export interface Envelope {
   scaled: boolean
   /** True when `durationMs` is set. */
   fixed: boolean
+  ending: EnvelopeEnding
 }
 
 export function computeEnvelope(cue: Cue): Envelope {
@@ -67,6 +81,7 @@ export function computeEnvelope(cue: Cue): Envelope {
     holdMs: live === null ? null : Math.max(0, live - fi - fo),
     scaled,
     fixed: t.durationMs !== null,
+    ending: live !== null ? 'timed' : endsWithFile(cue) ? 'file-end' : 'open',
   }
 }
 
@@ -102,13 +117,15 @@ export function layoutEnvelope(env: Envelope, width: number, opts: LayoutOptions
   const minSpan = opts.minSpanMs ?? 1000
   const usable = width * (1 - headroom)
   if (env.liveMs === null) {
+    // Open: the fade-out follows the unscaled hold. File-end: the hold ends in a cut.
+    const fileEnd = env.ending === 'file-end'
     const openPx = usable * openShare
-    const span = Math.max(minSpan, env.preWaitMs + env.fadeInMs + env.fadeOutMs)
+    const span = Math.max(minSpan, env.preWaitMs + env.fadeInMs + (fileEnd ? 0 : env.fadeOutMs))
     const k = (usable - openPx) / span
     const xStart = env.preWaitMs * k
     const xFull = xStart + env.fadeInMs * k
     const xOutStart = xFull + openPx
-    return { width, pxPerMs: k, xStart, xFull, xOutStart, xEnd: xOutStart + env.fadeOutMs * k, openPx }
+    return { width, pxPerMs: k, xStart, xFull, xOutStart, xEnd: fileEnd ? xOutStart : xOutStart + env.fadeOutMs * k, openPx }
   }
   const span = Math.max(minSpan, env.preWaitMs + env.liveMs)
   const k = usable / span

@@ -3,7 +3,7 @@
 
 import type { Controller } from './state/controller'
 
-const mod = typeof window !== 'undefined' && window.cue?.platform === 'darwin' ? '⌘' : 'Ctrl+'
+const mod = (globalThis as { cue?: { platform?: string } }).cue?.platform === 'darwin' ? '⌘' : 'Ctrl+'
 
 export const SHORTCUTS: ReadonlyArray<[string, string]> = [
   ['Space', 'GO: fire the standby step'],
@@ -26,14 +26,34 @@ export const SHORTCUTS: ReadonlyArray<[string, string]> = [
   ['?', 'This list'],
 ]
 
-const NON_TEXT_INPUTS = new Set(['checkbox', 'radio', 'range', 'button', 'submit', 'reset', 'color', 'file'])
+// The keyboard rule: Space is GO everywhere except while typing in a text box (names, numbers,
+// times, notes). Enter finishes a text box and hands the keyboard back (the next Space is GO).
+// Checkboxes, radio buttons, switches, buttons, sliders and drop-down lists never take Space:
+// Enter toggles or presses them, arrow keys move sliders and lists, Alt+Down opens a list.
+const TEXT_INPUTS = new Set(['text', 'search', 'number', 'email', 'url', 'tel', 'password', ''])
 
-export function isTyping(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  if (target.isContentEditable) return true
-  if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true
-  if (target instanceof HTMLInputElement) return !NON_TEXT_INPUTS.has(target.type)
+interface TargetLike {
+  tagName?: string
+  type?: string
+  isContentEditable?: boolean
+}
+
+/** True while the keyboard belongs to a text box. */
+export function isTyping(target: EventTarget | TargetLike | null): boolean {
+  if (target === null || typeof target !== 'object') return false
+  const t = target as TargetLike
+  if (t.isContentEditable === true) return true
+  const tag = (t.tagName ?? '').toUpperCase()
+  if (tag === 'TEXTAREA') return true
+  if (tag === 'INPUT') return TEXT_INPUTS.has((t.type ?? '').toLowerCase())
   return false
+}
+
+/** Checkboxes and radios toggle with Enter, since Space is GO. */
+export function togglesWithEnter(target: EventTarget | TargetLike | null): boolean {
+  if (target === null || typeof target !== 'object') return false
+  const t = target as TargetLike
+  return (t.tagName ?? '').toUpperCase() === 'INPUT' && (t.type === 'checkbox' || t.type === 'radio')
 }
 
 function modalOpen(): boolean {
@@ -56,6 +76,11 @@ export function handleShortcut(c: Controller, e: KeyboardEvent): void {
     if (typing && e.target instanceof HTMLElement) e.target.blur()
     e.preventDefault()
     void c.fadeAll()
+    return
+  }
+  if (key === 'Enter' && !modKey && togglesWithEnter(e.target) && e.target instanceof HTMLElement) {
+    e.preventDefault()
+    if (!e.repeat) e.target.click()
     return
   }
   if (key === ' ' && !modKey && !e.altKey) {

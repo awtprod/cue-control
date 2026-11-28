@@ -3,6 +3,12 @@
 // Edits apply locally at once (with undo/redo) and reach main through a debounced `show.replace`.
 // `flush()` sends anything pending and waits for main, so GO and fire act on what the operator sees.
 //
+// Replaces are numbered; only the answer to the newest one sent so far moves the acknowledged
+// state, so replies arriving out of order cannot leave the window stuck on an older show. When main
+// rejects a replace, nothing after it is applied either (every replace carries the whole show), so
+// `flush()` reports false and the controller refuses GO, fire, standby and Save until the working
+// copy is accepted again.
+//
 // Main echoes every accepted replace as `show.changed`. Those echoes must not reset the working
 // copy, while New / Open (a different document) must reset it and its history. The session knows
 // which file action it started, so it can tell them apart without a change to the IPC contract.
@@ -10,7 +16,8 @@
 import type { ReplaceResult, ShowState } from '../../../shared/ipc'
 import { findProblems, type ShowProblem } from '../../../shared/problems'
 import type { Show } from '../../../shared/schema'
-import { canRedo, canUndo, commit, createHistory, redo, undo, type History } from '../model/history'
+import { mediaPathMap, remapMediaPaths } from '../model/edits'
+import { canRedo, canUndo, commit, createHistory, mapHistory, redo, undo, type History } from '../model/history'
 import { createStore, type Store } from './store'
 
 export const REPLACE_DEBOUNCE_MS = 120
@@ -26,6 +33,8 @@ export interface SessionState {
   syncError: string | null
   /** Local edits main has not accepted yet. */
   pending: boolean
+  /** Main rejected the working copy: what is on screen is not what is running. */
+  blocked: boolean
   canUndo: boolean
   canRedo: boolean
 }
@@ -60,6 +69,11 @@ export class ShowSession {
   private problemsFor: Show
   private problems: ShowProblem[]
   private resets = 0
+  private sendSeq = 0
+  private answeredSeq = 0
+  private acceptedSeq = 0
+  private gesture: string | null = null
+  private gestureSeq = 0
 
   constructor(initial: ShowState, deps: SessionDeps) {
     this.deps = {
@@ -99,8 +113,54 @@ export class ShowSession {
     const s = this.store.get()
     const next = fn(s.show)
     if (next === s.show) return false
+    if (this.gesture !== null) {
+      // Inside a pointer gesture every edit is one undo step, however long the drag takes.
+      this.setHistory(commit(s.history, next, { key: this.gesture, merge: true, now: this.deps.now() }), false)
+      return true
+    }
     this.setHistory(commit(s.history, next, { key: key ?? null, now: this.deps.now() }), key === undefined)
     return true
+  }
+
+  /** A pointer gesture (drag) starts: its edits become one undo step until `endGesture`. */
+  beginGesture(): void {
+    this.gesture = `gesture:${++this.gestureSeq}`
+  }
+
+  endGesture(): void {
+    if (this.gesture === null) return
+    this.gesture = null
+    // A later edit must start a new undo step, even with the same key.
+    const s = this.store.get()
+    this.store.set({ ...s, history: { ...s.history, lastKey: null } })
+    if (this.timer !== null) {
+      this.deps.clearTimer(this.timer)
+      this.timer = null
+      this.send()
+    }
+  }
+
+  /** True when main runs exactly the show on screen. */
+  inSync(): boolean {
+    return this.show === this.acked
+  }
+
+  /**
+   * Undo back to the last version main accepted (the rejected change and everything after it).
+   * Returns true when the working copy is in step with main again.
+   */
+  undoToAccepted(): boolean {
+    let h = this.store.get().history
+    const reachable = h.past.includes(this.acked)
+    if (reachable) {
+      while (h.present !== this.acked && canUndo(h)) h = undo(h)
+    } else if (canUndo(h)) {
+      h = undo(h)
+    }
+    if (h === this.store.get().history) return false
+    this.setHistory(h, true)
+    if (this.inSync()) this.patch({ syncError: null })
+    return this.inSync()
   }
 
   undo(): boolean {
@@ -117,17 +177,21 @@ export class ShowSession {
     return true
   }
 
-  /** Send pending edits now and wait until main has answered every replace in flight. */
-  async flush(): Promise<void> {
+  /**
+   * Send pending edits now and wait until main has answered every replace in flight.
+   * Resolves true only when main runs exactly the show on screen.
+   */
+  async flush(): Promise<boolean> {
     if (this.timer !== null) {
       this.deps.clearTimer(this.timer)
       this.timer = null
       this.send()
     } else if (this.hasUnsent() && this.inFlight.size === 0) {
-      // A rejected edit: try once more, so the engine is not left behind silently.
+      // Not accepted yet (a rejected edit): try once more.
       this.send()
     }
     while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight])
+    return this.inSync()
   }
 
   /** Run a New / Open / Save action. `show.changed` events during it are treated accordingly. */
@@ -150,8 +214,17 @@ export class ShowSession {
       return
     }
     if (this.activeFileAction === 'save' && !this.hasUnsent() && stableJson(state.show) !== stableJson(present)) {
-      // Save As into another folder rewrote relative media paths: adopt main's copy.
-      this.reset(state)
+      // Save As into another folder rewrote media paths. Adopt the new paths everywhere (the
+      // present and the undo history) so undo, redo and the selection survive the save.
+      const map = mediaPathMap(present, state.show)
+      const remapped = map === null ? null : remapMediaPaths(present, map)
+      if (map === null || remapped === null || stableJson(remapped) !== stableJson(state.show)) {
+        this.reset(state)
+        return
+      }
+      const history = mapHistory(this.store.get().history, (v) => (v === present ? remapped : remapMediaPaths(v, map)))
+      this.acked = remapped
+      this.store.set(this.derive(history, { filePath: state.filePath, mainDirty: state.dirty, syncError: null }))
       return
     }
     // The echo of our own replace (or a save that changed only the path).
@@ -167,6 +240,9 @@ export class ShowSession {
     if (this.timer !== null) this.deps.clearTimer(this.timer)
     this.timer = null
     this.resets++
+    // Answers still in flight belong to the previous document.
+    this.answeredSeq = this.sendSeq
+    this.acceptedSeq = this.sendSeq
     this.acked = state.show
     this.problemsFor = state.show
     this.problems = state.problems
@@ -203,16 +279,25 @@ export class ShowSession {
       this.patch({})
       return
     }
+    const seq = ++this.sendSeq
+    // Main handles replaces in order and a rejected one leaves its show untouched, so main runs
+    // the show of the highest-numbered accepted replace; the newest answer says whether it failed.
+    // Answers can arrive in any order, so each one only moves state forward.
+    const answer = (ok: boolean, error: string | null) => {
+      if (ok && seq > this.acceptedSeq) {
+        this.acceptedSeq = seq
+        this.acked = show
+      }
+      if (seq >= this.answeredSeq) {
+        this.answeredSeq = seq
+        this.patch({ syncError: ok ? null : error })
+      } else {
+        this.patch({})
+      }
+    }
     const p: Promise<void> = this.deps.replace(show).then(
-      (result) => {
-        if (result.ok) {
-          this.acked = show
-          this.patch({ syncError: null })
-        } else {
-          this.patch({ syncError: result.error })
-        }
-      },
-      (err: unknown) => this.patch({ syncError: err instanceof Error ? err.message : String(err) }),
+      (result) => answer(result.ok, result.ok ? null : result.error),
+      (err: unknown) => answer(false, err instanceof Error ? err.message : String(err)),
     )
     this.inFlight.add(p)
     void p.finally(() => {
@@ -233,6 +318,7 @@ export class ShowSession {
       next.mainDirty !== s.mainDirty ||
       next.syncError !== s.syncError ||
       next.pending !== s.pending ||
+      next.blocked !== s.blocked ||
       next.history !== s.history
     ) {
       this.store.set(next)
@@ -251,6 +337,7 @@ export class ShowSession {
       ...meta,
       problems: this.problems,
       pending: show !== this.acked,
+      blocked: meta.syncError !== null && show !== this.acked,
       canUndo: canUndo(history),
       canRedo: canRedo(history),
     }

@@ -65,3 +65,81 @@ export function standbyStep(show: Show, cueId: string): { scene: Scene; cues: Cu
   }
   return null
 }
+
+// ---------- what GO fires (mirrors the engine's go(), DESIGN.md 4.1) ----------
+
+export interface Playhead {
+  sceneId: string
+  cueId: string | null
+}
+
+function firstStepOf(scene: Scene): number {
+  return scene.cues.findIndex((c, i) => isStepStart(scene.cues, i) && c.enabled)
+}
+
+/** The next enabled step after a cue, moving into later scenes when auto-advance is on. */
+function nextStepAfter(show: Show, sceneIndex: number, cueIndex: number): { sceneIndex: number; index: number } | null {
+  const scene = show.scenes[sceneIndex]
+  if (!scene) return null
+  for (let i = cueIndex + 1; i < scene.cues.length; i++) {
+    const c = scene.cues[i] as Cue
+    if (c.enabled && c.start.trigger === 'go') return { sceneIndex, index: i }
+  }
+  if (show.settings.autoAdvanceScenes) {
+    for (let s = sceneIndex + 1; s < show.scenes.length; s++) {
+      const i = firstStepOf(show.scenes[s] as Scene)
+      if (i >= 0) return { sceneIndex: s, index: i }
+    }
+  }
+  return null
+}
+
+/**
+ * The cues the next GO will start, exactly as the engine decides: the standby cue and its followers,
+ * or, when the standby cue is turned off, the next enabled step. null when GO starts nothing.
+ * `skipped` is the turned-off standby cue GO passes over, if any.
+ */
+export function goTarget(show: Show, playhead: Playhead | null): { scene: Scene; cues: Cue[]; skipped: Cue | null } | null {
+  if (playhead === null || playhead.cueId === null) return null
+  let sceneIndex = -1
+  let index = -1
+  for (let s = 0; s < show.scenes.length && index < 0; s++) {
+    const i = (show.scenes[s] as Scene).cues.findIndex((c) => c.id === playhead.cueId)
+    if (i >= 0) {
+      sceneIndex = s
+      index = i
+    }
+  }
+  if (index < 0) return null
+  let skipped: Cue | null = null
+  const standby = (show.scenes[sceneIndex] as Scene).cues[index] as Cue
+  if (!standby.enabled) {
+    skipped = standby
+    const next = nextStepAfter(show, sceneIndex, index)
+    if (next === null) return null
+    sceneIndex = next.sceneIndex
+    index = next.index
+  }
+  const scene = show.scenes[sceneIndex] as Scene
+  const step = groupSteps(scene.cues).find((s) => index >= s.start && index < s.end)
+  const end = step ? step.end : index + 1
+  return { scene, cues: scene.cues.slice(index, end), skipped }
+}
+
+export interface GoPlan {
+  /** The cues GO starts, or null. */
+  target: ReturnType<typeof goTarget>
+  /** Live cues GO ends (their release is "until the next GO"). */
+  ends: Cue[]
+  /** GO does something. The GO button and the Space key both follow this. */
+  enabled: boolean
+}
+
+/** Everything one GO would do, for the GO button, the Space key and the standby panel alike. */
+export function goPlan(show: Show, playhead: Playhead | null, liveCueIds: Iterable<string>): GoPlan {
+  const target = goTarget(show, playhead)
+  const live = new Set(liveCueIds)
+  const ends: Cue[] = []
+  for (const s of show.scenes) for (const c of s.cues) if (live.has(c.id) && c.release.on === 'next-go') ends.push(c)
+  return { target, ends, enabled: target !== null || ends.length > 0 }
+}
