@@ -186,7 +186,9 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
         await waitFor('the uninstaller to remove the app', () => !existsSync(exe), UNINSTALL_TIMEOUT_MS)
         // electron-builder's uninstaller removes the file type (ProgID) and its open command; like most
         // Windows uninstallers it leaves the bare .cueshow extension key behind.
-        check(spawnSync('reg', ['query', PROG_ID], { windowsHide: true }).status !== 0, 'uninstall removed the "Cue Control show" file type')
+        // The handed-over uninstaller deletes files before it unregisters the file type: wait for both.
+        await waitFor('the uninstaller to remove the file type', () => spawnSync('reg', ['query', PROG_ID], { windowsHide: true }).status !== 0, UNINSTALL_TIMEOUT_MS)
+        check(true, 'uninstall removed the "Cue Control show" file type')
         console.log('  ok: uninstalled')
       })
       check(existsSync(exe), 'installed per-user without elevation')
