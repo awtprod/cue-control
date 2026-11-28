@@ -96,7 +96,7 @@ describe('buildPatch / renderUniverses', () => {
     const patch = buildPatch(show)
     expect(patch.fixtures.map((f) => f.fixtureId)).toEqual(['ok'])
     expect(patch.problems.map((p) => p.fixtureId)).toEqual(['over', 'noout', 'noprof'])
-    expect(patch.problems[0]?.message).toMatch(/past channel 512/)
+    expect(patch.problems.map((p) => p.kind)).toEqual(['overflow', 'missing-output', 'missing-profile'])
     const u = renderUniverses(patch, new Map([['over', st(1)], ['noprof', st(1)], ['ok', st(1)]]))
     expect([...(u.get('a') as Uint8Array).subarray(508)]).toEqual([255, 255, 255, 255])
     expect((u.get('a') as Uint8Array)[0]).toBe(0)
@@ -108,7 +108,10 @@ describe('buildPatch / renderUniverses', () => {
       fixtures: [dmx('first', 'a', 1, 'rgb'), dmx('second', 'a', 2, 'dimmer')],
     })
     const patch = buildPatch(show)
-    expect(patch.problems).toEqual([{ fixtureId: 'second', message: expect.stringMatching(/Overlaps fixture "first"/) as string }])
+    expect(patch.problems.map((p) => [p.kind, p.fixtureId, p.overlapRole])).toEqual([
+      ['overlap', 'second', 'wins'],
+      ['overlap', 'first', 'loses'],
+    ])
     const u = renderUniverses(patch, new Map([['first', st(1, 1, 1, 1)], ['second', st(0.2)]]))
     expect([...(u.get('a') as Uint8Array).subarray(0, 3)]).toEqual([255, 51, 255])
   })
@@ -127,5 +130,82 @@ describe('buildPatch / renderUniverses', () => {
   it('a fixture with no state is dark', () => {
     const patch = buildPatch(showWith({ outputs: [artnet('a')], fixtures: [dmx('f', 'a', 1, 'dimmer-rgb')] }))
     expect([...(renderUniverses(patch, new Map()).get('a') as Uint8Array).subarray(0, 4)]).toEqual([0, 255, 255, 255])
+  })
+})
+
+describe('structured patch problems', () => {
+  const named = (id: string, name: string, outputId: string, address: number, profileId: string) => ({ ...dmx(id, outputId, address, profileId), name })
+
+  it('each problem has a kind, the ids involved and the channels, and a message with names, not ids', () => {
+    const show = showWith({
+      outputs: [{ ...artnet('out-1'), name: 'Stage universe' }],
+      fixtures: [
+        named('f-over', 'Cyc left', 'out-1', 510, 'dimmer-rgbw'),
+        named('f-noout', 'Spot', 'out-gone', 1, 'dimmer'),
+        named('f-noprof', 'Par 3', 'out-1', 1, 'mystery'),
+        named('f-unnamed', '', 'out-1', 600, 'dimmer'),
+      ],
+    })
+    const problems = buildPatch(show).problems
+    expect(problems[0]).toEqual({
+      kind: 'overflow',
+      fixtureId: 'f-over',
+      outputId: 'out-1',
+      profileId: 'dimmer-rgbw',
+      otherFixtureId: null,
+      firstChannel: 510,
+      lastChannel: 514,
+      overlapRole: null,
+      message: 'Cyc left (channels 510-514 on Stage universe) runs past channel 512, so it is not output.',
+    })
+    expect(problems[1]).toEqual({
+      kind: 'missing-output',
+      fixtureId: 'f-noout',
+      outputId: 'out-gone',
+      profileId: 'dimmer',
+      otherFixtureId: null,
+      firstChannel: null,
+      lastChannel: null,
+      overlapRole: null,
+      message: 'Spot is patched to an output that is not in the show, so it is not output.',
+    })
+    expect(problems[2]).toMatchObject({ kind: 'missing-profile', fixtureId: 'f-noprof', outputId: 'out-1', profileId: 'mystery' })
+    expect(problems[2]?.message).toBe('Par 3 uses a fixture profile that is not in the show ("mystery"), so it is not output.')
+    // A fixture without a name is called by its id.
+    expect(problems[3]?.message).toMatch(/^f-unnamed /)
+    for (const p of problems) expect(p.message).not.toMatch(/out-1|f-over|f-noout|f-noprof/)
+  })
+
+  it('an overlap is reported on both fixtures: the later one wins the shared channels, the earlier loses them', () => {
+    const show = showWith({
+      outputs: [{ ...artnet('out-1'), name: 'Stage universe' }],
+      fixtures: [named('a', 'Front wash L', 'out-1', 1, 'dimmer-rgb'), named('b', 'Front wash R', 'out-1', 3, 'rgb')],
+    })
+    const problems = buildPatch(show).problems
+    expect(problems).toHaveLength(2)
+    const wins = problems.find((p) => p.fixtureId === 'b')
+    const loses = problems.find((p) => p.fixtureId === 'a')
+    expect(wins).toEqual({
+      kind: 'overlap',
+      fixtureId: 'b',
+      otherFixtureId: 'a',
+      outputId: 'out-1',
+      profileId: 'rgb',
+      firstChannel: 3,
+      lastChannel: 4,
+      overlapRole: 'wins',
+      message: 'Front wash R shares channels 3-4 on Stage universe with Front wash L and wins them (it comes later in the patch).',
+    })
+    expect(loses).toEqual({
+      kind: 'overlap',
+      fixtureId: 'a',
+      otherFixtureId: 'b',
+      outputId: 'out-1',
+      profileId: 'dimmer-rgb',
+      firstChannel: 3,
+      lastChannel: 4,
+      overlapRole: 'loses',
+      message: 'Front wash L shares channels 3-4 on Stage universe with Front wash R and loses them (Front wash R comes later in the patch).',
+    })
   })
 })

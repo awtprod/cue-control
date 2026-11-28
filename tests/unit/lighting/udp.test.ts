@@ -1,6 +1,7 @@
 import { createSocket, type Socket } from 'node:dgram'
 import type { networkInterfaces } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
+import { sacnMulticastAddress } from '../../../src/main/lighting/packets'
 import { interfaceBroadcasts, listIpv4Interfaces, needsBroadcast, openArtNet, openSacn } from '../../../src/main/lighting/udp'
 import type { DmxDriver } from '../../../src/main/lighting/driver'
 import { testLogger } from './helpers'
@@ -302,13 +303,15 @@ describe('sACN multicast', () => {
     const got: Buffer[] = []
     rx.on('message', (m) => got.push(m))
     await new Promise<void>((resolve) => rx.bind(0, () => resolve()))
+    // A random universe (so group) and an ephemeral port: concurrent runs never see each other's packets.
+    const u = 1 + Math.floor(Math.random() * 63_999)
     try {
-      rx.addMembership('239.255.0.9', '127.0.0.1')
+      rx.addMembership(sacnMulticastAddress(u), '127.0.0.1')
     } catch (err) {
       t.skip(`this host cannot join a multicast group on loopback: ${(err as Error).message}`)
       return
     }
-    const d = await openSacn({ id: 's', name: 's', kind: 'sacn', host: null, universe: 9, priority: 100, interfaceAddress: '127.0.0.1' }, ctx(), {
+    const d = await openSacn({ id: 's', name: 's', kind: 'sacn', host: null, universe: u, priority: 100, interfaceAddress: '127.0.0.1' }, ctx(), {
       cid: new Uint8Array(16),
       sourceName: 'multicast test',
       port: rx.address().port,
@@ -318,7 +321,56 @@ describe('sACN multicast', () => {
     const deadline = Date.now() + 2_000
     while (got.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10))
     expect(got).toHaveLength(1)
-    expect([got[0]?.[113], got[0]?.[114]]).toEqual([0, 9])
+    expect([got[0]?.[113], got[0]?.[114]]).toEqual([u >> 8, u & 0xff])
     expect([...(got[0] as Buffer).subarray(126)]).toEqual([...universe])
+  })
+})
+
+describe('lighting.testOutput proof (UDP)', () => {
+  it('Art-Net and sACN outputs prove only "sending": nothing confirms a receiver', async () => {
+    const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
+    const rx = await receiver()
+    const manager = new OutputManager({
+      factory: (o, c) =>
+        o.kind === 'artnet'
+          ? openArtNet(o, c, { port: rx.port })
+          : o.kind === 'sacn'
+            ? openSacn(o, c, { port: rx.port, cid: new Uint8Array(16), sourceName: 't' })
+            : Promise.reject(new Error('x')),
+      timers: realTimers(() => performance.now()),
+      log: testLogger(),
+    })
+    manager.reconcile([
+      { id: 'a', name: 'a', kind: 'artnet', host: '127.0.0.1', universe: 0, interfaceAddress: null },
+      { id: 's', name: 's', kind: 'sacn', host: '127.0.0.1', universe: 1, priority: 100, interfaceAddress: null },
+    ])
+    await settle()
+    expect(await manager.test('a', universe)).toEqual({
+      ok: true,
+      proof: 'sending',
+      message: `Sending Art-Net to 127.0.0.1:${rx.port}. Nothing confirms that a receiver got it.`,
+    })
+    expect(await manager.test('s', universe)).toEqual({
+      ok: true,
+      proof: 'sending',
+      message: `Sending sACN to 127.0.0.1:${rx.port}. Nothing confirms that a receiver got it.`,
+    })
+    await rx.next(2)
+    await manager.dispose()
+  })
+
+  it('a test whose send fails reports the error, not success', async () => {
+    const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
+    const s = new FakeSocket()
+    s.failWith = netErr('EHOSTUNREACH')
+    const manager = new OutputManager({
+      factory: (o, c) => (o.kind === 'artnet' ? openArtNet(o, c, { interfaces: ifaces, createSocket: () => s }) : Promise.reject(new Error('x'))),
+      timers: realTimers(() => performance.now()),
+      log: testLogger(),
+    })
+    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', host: '10.0.0.9', universe: 0, interfaceAddress: null }])
+    await settle()
+    expect(await manager.test('a', universe)).toEqual({ ok: false, error: 'send EHOSTUNREACH 10.0.0.9:5568' })
+    await manager.dispose()
   })
 })

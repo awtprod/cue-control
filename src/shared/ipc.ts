@@ -55,7 +55,13 @@ export interface NetworkInterfaceInfo {
   internal: boolean
 }
 
-export type TestOutputResult = { ok: true } | { ok: false; error: string }
+/**
+ * What lighting.testOutput proved. 'sending': the OS accepted the network packet (nothing confirms
+ * that a receiver got it). 'port-accepting': the serial port is open and a frame was written to it.
+ */
+export type TestOutputProof = 'sending' | 'port-accepting'
+
+export type TestOutputResult = { ok: true; proof: TestOutputProof; message: string } | { ok: false; error: string }
 
 // ---------- invoke: request schemas ----------
 
@@ -179,8 +185,26 @@ export interface OutputHealth {
 }
 
 /** A DMX fixture the output loop skipped (missing output/profile, past channel 512) or overlapped. */
+export type PatchProblemKind = 'overlap' | 'overflow' | 'missing-output' | 'missing-profile' | 'empty-profile'
+
+/**
+ * A DMX fixture the output loop skipped or overlapped. Structured, so the UI never parses wording;
+ * `message` is for people and uses fixture and output names. An overlap is reported once on each of
+ * the two fixtures (`overlapRole` says which one wins the shared channels).
+ */
 export interface PatchProblem {
+  kind: PatchProblemKind
   fixtureId: string
+  /** overlap: the other fixture. */
+  otherFixtureId: string | null
+  /** The fixture's output (may be an id that is not in the show, for missing-output). */
+  outputId: string | null
+  profileId: string | null
+  /** 1-based DMX channels concerned: the fixture's span (overflow) or the shared span (overlap). */
+  firstChannel: number | null
+  lastChannel: number | null
+  /** overlap: 'wins' for the later fixture in the patch (it gets the shared channels), else 'loses'. */
+  overlapRole: 'wins' | 'loses' | null
   message: string
 }
 

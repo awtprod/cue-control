@@ -10,6 +10,7 @@
 // - on close, drop RTS first (DTR=1 RTS=0), then DTR (DTR=0 RTS=0), then close.
 // We never read from the port.
 
+import { errorMessage } from '../../shared/errorMessage'
 import { SerialPort } from 'serialport'
 import type { DmxOutput } from '../../shared/schema'
 import { toError, type DmxDriver, type DriverContext } from './driver'
@@ -87,7 +88,7 @@ export async function openEnttec(
   // Registered before open so an early 'error' never goes unhandled (that would crash main).
   port.on('error', (err) => {
     if (!closed) ctx.onFault(err)
-    else ctx.log.warn(`serial port ${path} error after close: ${err.message}`)
+    else ctx.log.warn(`serial port ${path} error after close: ${errorMessage(err)}`)
   })
   port.on('close', (err) => {
     if (!closed) ctx.onFault(err ?? new Error(`Serial port ${path} closed`))
@@ -109,6 +110,17 @@ export async function openEnttec(
   let pending: Uint8Array | null = null
   let token = 0
   let watchdog: NodeJS.Timeout | undefined
+  /** lighting.testOutput: resolved by the first write that started after the probe and completed. */
+  let probes: Array<{ after: number; resolve: () => void; reject: (err: Error) => void }> = []
+  const failProbes = (err: Error) => {
+    const waiting = probes
+    probes = []
+    for (const p of waiting) p.reject(err)
+  }
+  const fault = (err: Error) => {
+    failProbes(err)
+    ctx.onFault(err)
+  }
   const write = (universe: Uint8Array) => {
     writing = true
     const mine = ++token
@@ -116,15 +128,20 @@ export async function openEnttec(
       if (closed || mine !== token) return
       token++ // the stuck write's callback is now stale
       pending = null
-      ctx.onFault(new Error(`Serial write to ${path} has not completed in ${stallMs} ms; the port looks stuck`))
+      fault(new Error(`Serial write to ${path} has not completed in ${stallMs} ms; the port looks stuck`))
     }, stallMs)
     port.write(Buffer.from(encodeEnttecSendDmx(universe)), (err) => {
       if (mine !== token || closed) return
       clearTimeout(watchdog)
       writing = false
       if (err) {
-        ctx.onFault(err)
+        fault(err)
         return
+      }
+      const done = probes.filter((p) => p.after < mine)
+      if (done.length > 0) {
+        probes = probes.filter((p) => p.after >= mine)
+        for (const p of done) p.resolve()
       }
       if (pending !== null) {
         const next = pending
@@ -134,27 +151,41 @@ export async function openEnttec(
     })
   }
 
+  const send = (universe: Uint8Array) => {
+    if (closed) return
+    if (writing) {
+      pending = universe
+      return
+    }
+    write(universe)
+  }
+
   return {
-    send(universe) {
-      if (closed) return
-      if (writing) {
-        pending = universe
-        return
-      }
-      write(universe)
+    send,
+    probe(universe) {
+      if (closed) return Promise.reject(new Error('The output is closed'))
+      return new Promise((resolve, reject) => {
+        probes.push({
+          after: token,
+          resolve: () => resolve({ proof: 'port-accepting', message: `Port ${path} is open and accepting data. Nothing confirms that a DMX device is listening.` }),
+          reject,
+        })
+        send(universe)
+      })
     },
     async close() {
       if (closed) return
       closed = true
       pending = null
       clearTimeout(watchdog)
+      failProbes(new Error('The output was closed'))
       if (!port.isOpen) return
       try {
         await dropControlLines(port)
       } catch (err) {
-        ctx.log.warn(`could not drop the control lines of ${path}: ${toError(err).message}`)
+        ctx.log.warn(`could not drop the control lines of ${path}: ${errorMessage(err)}`)
       }
-      await call((cb) => port.close(cb)).catch((err: unknown) => ctx.log.warn(`closing ${path} failed: ${toError(err).message}`))
+      await call((cb) => port.close(cb)).catch((err: unknown) => ctx.log.warn(`closing ${path} failed: ${errorMessage(err)}`))
     },
   }
 }
