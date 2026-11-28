@@ -1,6 +1,6 @@
 // Small form controls that commit on Enter or blur, revert on Escape, and accept lenient input.
 
-import { useId, useState, type ReactNode } from 'react'
+import { useId, useRef, useState, type ReactNode } from 'react'
 import { clamp, formatSecondsField, parseTime } from '../model/format'
 
 interface DraftInputProps {
@@ -20,11 +20,20 @@ interface DraftInputProps {
 
 /** A text input that edits a draft and commits once (Enter, Tab, blur). Escape reverts. */
 export function DraftInput({ id, value, placeholder, disabled, className, ariaLabel, testId, onCommit, inputMode, width, autoFocus }: DraftInputProps) {
-  const [draft, setDraft] = useState<string | null>(null)
+  const [draft, setDraftState] = useState<string | null>(null)
+  // The draft also lives in a ref: Enter commits and then blurs, and the blur handler of the same
+  // event would still see the old state and commit a second time.
+  const draftRef = useRef<string | null>(null)
+  const setDraft = (v: string | null) => {
+    draftRef.current = v
+    setDraftState(v)
+  }
   const [invalid, setInvalid] = useState(false)
   const commit = () => {
-    if (draft === null) return
-    const ok = draft === value || onCommit(draft) !== false
+    const d = draftRef.current
+    if (d === null) return
+    draftRef.current = null
+    const ok = d === value || onCommit(d) !== false
     setInvalid(!ok)
     setDraft(null)
   }

@@ -446,7 +446,10 @@ export class Controller {
     if (!scene || scene.cues.length === 0) return
     const u = this.ui.get()
     const cur = scene.cues.findIndex((c) => c.id === u.focus)
-    const next = cur < 0 ? (delta > 0 ? 0 : scene.cues.length - 1) : Math.max(0, Math.min(scene.cues.length - 1, cur + delta))
+    // With no row focused yet, count from just before the first row (down) or after the last (up),
+    // so End and PageDown work from a fresh start too.
+    const from = cur >= 0 ? cur : delta > 0 ? -1 : scene.cues.length
+    const next = Math.max(0, Math.min(scene.cues.length - 1, from + delta))
     const id = (scene.cues[next] as Cue).id
     this.select(id, { extend })
   }

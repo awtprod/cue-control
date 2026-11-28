@@ -1,6 +1,6 @@
 // The operator UI end to end: build on the demo show, edit envelopes, run it, save, relaunch.
 
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Locator, type Page } from '@playwright/test'
@@ -170,6 +170,12 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   // ---- drag to reorder within the scene, then undo it with the keyboard
   await rows(page).nth(2).dragTo(rows(page).nth(0), { targetPosition: { x: 200, y: 5 } })
   await expect(rows(page).nth(0).getByTestId('cue-name')).toHaveText('Bell light')
+  // The drop marker never outlives the drop (review item 13).
+  await expect(page.locator('.drop-before, .drop-after, .drop-cues')).toHaveCount(0)
+  // Dropping cues on the scene they are already in changes nothing.
+  await rows(page).nth(0).dragTo(scene(page, 'Encore'))
+  await expect(rows(page).getByTestId('cue-name')).toHaveText(['Bell light', 'tone', 'test-pattern'])
+  await expect(page.locator('.drop-before, .drop-after, .drop-cues')).toHaveCount(0)
   await page.getByTestId('cue-list').focus()
   await page.keyboard.press('Control+z')
   await expect(rows(page).nth(2).getByTestId('cue-name')).toHaveText('Bell light')
@@ -274,12 +280,23 @@ test('moves cues between scenes by dragging, copies and pastes, and opens setup 
   await page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address').fill('1')
   await page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address').press('Enter')
   await expect(page.getByTestId('overlap-warning')).toHaveCount(2)
+  // An Enttec output cannot exist without a port (review blocker 1a): nothing is added until one is typed.
   await page.getByTestId('setup-tab-outputs').click()
+  await expect(page.getByTestId('network-adapter')).toBeDisabled()
+  await expect(page.getByText(/Choosing a network adapter arrives with the lighting update/)).toBeVisible()
   await page.getByTestId('add-enttec').click()
-  await expect(page.getByTestId('dmx-output')).toHaveCount(2)
   await expect(page.getByText(/Serial ports cannot be listed yet/)).toBeVisible()
+  await expect(page.getByTestId('port-confirm')).toBeDisabled()
+  await expect(page.getByTestId('dmx-output')).toHaveCount(1)
+  await page.getByTestId('port-input').fill('COM7')
+  await page.getByTestId('port-confirm').click()
+  await expect(page.getByTestId('dmx-output')).toHaveCount(2)
+  await expect(page.getByTestId('dmx-output').nth(1)).toContainText('COM7')
+  await expect(page.getByTestId('sync-error')).toHaveCount(0)
   await page.getByTestId('setup-tab-video').click()
   await expect(page.getByTestId('video-output-item')).toHaveCount(1)
+  await expect(page.getByTestId('video-display').locator('option').first()).toHaveText('Main display')
+  await expect(page.getByTestId('video-output-item')).toContainText('a normal 16:9 window on that display')
   await page.getByTestId('setup-tab-show').click()
   await typeInto(page.getByTestId('show-name-input'), 'Renamed show')
   await expect(page.getByTestId('show-name')).toHaveText('Renamed show')
@@ -368,4 +385,291 @@ test('a 50-scene show with a 500-cue scene stays responsive', async () => {
   await selectScene(page, 'Scene 1')
   await selectScene(page, 'Scene 50')
   expect(Date.now() - t2).toBeLessThan(2_000)
+
+  // Standby is brought into view whenever it moves (review item 8): Show mode always follows it.
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('End')
+  await row(page, 'Look 50.496').getByTestId('set-standby').click()
+  await page.getByTestId('mode-show').click()
+  await page.getByTestId('cue-list').evaluate((el) => (el.scrollTop = 0)) // the operator scrolls away
+  await expect(page.locator('[data-testid="cue-row"][data-standby="true"]')).toHaveCount(0)
+  await page.waitForTimeout(300)
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('playhead')).toHaveText('50.499 Final look')
+  await expect(page.locator('[data-testid="cue-row"][data-standby="true"]')).toBeInViewport()
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review fixes
+
+/** Make main reject every show.replace while `__rejectReplace` is true (test-only, main process). */
+async function installRejectSwitch(a: ElectronApplication): Promise<void> {
+  await a.evaluate(({ ipcMain }) => {
+    type Handler = (event: unknown, payload: unknown) => unknown
+    const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers
+    const original = handlers.get('show.replace') as Handler
+    const g = globalThis as { __rejectReplace?: boolean }
+    g.__rejectReplace = false
+    handlers.set('show.replace', (event, payload) =>
+      g.__rejectReplace
+        ? { ok: false, error: 'Invalid payload for show.replace: lighting.outputs.0.portPath: Too small: expected string to have >=1 characters' }
+        : original(event, payload),
+    )
+  })
+}
+const setReject = (a: ElectronApplication, on: boolean) => a.evaluate((_e, v) => ((globalThis as { __rejectReplace?: boolean }).__rejectReplace = v), on)
+
+test('a change main rejects pauses GO, fire, standby and Save until it is undone; Fade all still works', async () => {
+  const showPath = tempDemo()
+  const page = await launch(showPath)
+  const a = app as ElectronApplication
+  await installRejectSwitch(a)
+  const onDisk = readFileSync(showPath, 'utf8')
+
+  await page.getByTestId('go').click()
+  await expect(instance(page, 'cue-house-music')).toBeVisible()
+  await selectScene(page, 'Pre-show')
+  await row(page, 'Logo').click()
+
+  await setReject(a, true)
+  await typeInto(page.getByTestId('cue-name-input'), 'Never applied')
+  const banner = page.getByTestId('sync-error')
+  await expect(banner).toBeVisible()
+  await expect(banner).toContainText('nothing you have changed since then has been applied')
+  await expect(page.getByTestId('sync-error-field')).toHaveText('Lighting output “Art-Net universe 0”, USB port: must not be empty.')
+
+  // GO (button and Space), fire and Save are refused with a clear message.
+  const playheadBefore = await page.getByTestId('playhead').textContent()
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('toast-error').filter({ hasText: 'GO was not sent' })).toBeVisible()
+  await row(page, 'Never applied').getByTestId('fire').click()
+  await page.getByTestId('save').click()
+  await expect(page.getByTestId('playhead')).toHaveText(playheadBefore ?? '')
+  await expect(page.getByTestId('instance').filter({ hasText: 'Opening' })).toHaveCount(0)
+  expect(readFileSync(showPath, 'utf8')).toBe(onDisk)
+  await expect(banner).toBeVisible() // persistent
+
+  // Fade all still works.
+  await page.keyboard.press('Escape')
+  await expect(instance(page, 'cue-house-music')).toHaveAttribute('data-state', 'fading-out')
+
+  // Undo back to the last applied version recovers; the next change is accepted.
+  await setReject(a, false)
+  await page.getByTestId('sync-undo').click()
+  await expect(banner).toHaveCount(0)
+  await expect(row(page, 'Logo')).toHaveCount(1)
+  await typeInto(page.getByTestId('cue-name-input'), 'Logo two')
+  await expect(row(page, 'Logo two')).toHaveCount(1)
+  await expect(banner).toHaveCount(0)
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'cue-opening-clip')).toBeVisible()
+})
+
+test('cues fire once per activation: no row double-click, no double fire, no key repeat', async () => {
+  const page = await launch(tempDemo())
+  await selectScene(page, 'Act One')
+
+  // Show mode: double-tapping the standby button or double-clicking a row fires nothing.
+  await page.getByTestId('mode-show').click()
+  await row(page, 'Warm special').getByTestId('set-standby').dblclick()
+  await row(page, 'Blackout').dblclick()
+  await page.waitForTimeout(500)
+  await expect(page.getByTestId('instance')).toHaveCount(0)
+  await expect(page.getByTestId('playhead')).toHaveText('12 Warm special')
+  await page.getByTestId('mode-edit').click()
+
+  // A cue with no file fails at once and reports one error per fire, so errors count fires.
+  await page.getByTestId('add-audio').click()
+  const added = rows(page).filter({ has: page.getByTestId('cue-name').getByText('Audio cue', { exact: true }) })
+  await added.getByTestId('fire').dblclick()
+  await expect(page.getByTestId('engine-error')).toHaveCount(1)
+  await page.waitForTimeout(400)
+  await expect(page.getByTestId('engine-error')).toHaveCount(1)
+
+  // Held Ctrl+Enter fires once.
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.down('Control')
+  await page.keyboard.down('Enter')
+  await page.keyboard.down('Enter')
+  await page.keyboard.down('Enter')
+  await page.keyboard.up('Enter')
+  await page.keyboard.up('Control')
+  await expect(page.getByTestId('engine-error')).toHaveCount(2)
+  await page.waitForTimeout(400)
+  await expect(page.getByTestId('engine-error')).toHaveCount(2)
+})
+
+test('keyboard: Enter hands the keyboard back to the show, and Space is GO on every control', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'Logo').click()
+  await typeInto(page.getByTestId('cue-name-input'), 'Logo card')
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true)
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'cue-house-music')).toBeVisible()
+  await page.keyboard.press('Shift+Escape')
+
+  // A focused checkbox: Space is GO and the box keeps its value; Enter toggles it.
+  await selectScene(page, 'Act One')
+  await row(page, 'Door chime').click()
+  const enabled = page.getByTestId('cue-enabled')
+  await enabled.focus()
+  await page.waitForTimeout(300) // the engine ignores a second GO inside its 250 ms debounce
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'cue-opening-clip')).toBeVisible()
+  await expect(enabled).toBeChecked()
+  await page.keyboard.press('Enter')
+  await expect(enabled).not.toBeChecked()
+  await page.keyboard.press('Enter')
+  await expect(enabled).toBeChecked()
+  // Turning the standby cue off moved standby on (the engine's rule); it stays on Warm special.
+  await expect(page.getByTestId('playhead')).toHaveText('12 Warm special')
+
+  // A drop-down list and a button: Space is GO, nothing else changes.
+  const trigger = page.getByTestId('start-trigger')
+  await trigger.focus()
+  await page.waitForTimeout(300)
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'cue-warm-special')).toBeVisible()
+  await expect(trigger).toHaveValue('go')
+  await page.getByTestId('duplicate').focus()
+  await page.waitForTimeout(300)
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'cue-blackout')).toBeVisible()
+  // Nothing was duplicated (the list itself has followed standby into the next scene).
+  await expect(scene(page, 'Act One').getByTestId('scene-count')).toHaveText('5 cues')
+
+  // Esc in an unchanged Notes box reaches Fade all (review item 10); with a change, it cancels it.
+  const notes = page.locator('.notes textarea')
+  await notes.focus()
+  await page.keyboard.press('Escape')
+  await expect(instance(page, 'cue-blackout')).toHaveAttribute('data-state', 'fading-out')
+  await page.keyboard.press('Shift+Escape')
+  await notes.focus()
+  await page.keyboard.type('half a thought')
+  await page.keyboard.press('Escape')
+  await expect(notes).toHaveValue('')
+  await expect(notes).toBeFocused()
+})
+
+test('Show mode blocks New and Open; Save As keeps undo and selection; standby skips a cue that is off', async () => {
+  const showPath = tempDemo()
+  const page = await launch(showPath)
+  const a = app as ElectronApplication
+  await a.evaluate(({ dialog }) => {
+    const g = globalThis as { __opens?: number }
+    g.__opens = 0
+    dialog.showOpenDialog = (() => {
+      g.__opens = (g.__opens ?? 0) + 1
+      return Promise.resolve({ canceled: true, filePaths: [] })
+    })
+  })
+  await page.getByTestId('mode-show').click()
+  await expect(page.getByTestId('new-show')).toBeDisabled()
+  await expect(page.getByTestId('open')).toBeDisabled()
+  await page.keyboard.press('Control+n')
+  await page.keyboard.press('Control+o')
+  await page.waitForTimeout(300)
+  await expect(page.getByTestId('show-name')).toHaveText('The Lighthouse Keeper (demo)')
+  expect(await a.evaluate(() => (globalThis as { __opens?: number }).__opens)).toBe(0)
+  await page.getByTestId('mode-edit').click()
+
+  // Save As into another folder: media paths are rewritten, undo and selection survive.
+  const target = join(dir as string, 'elsewhere', 'copy.cueshow')
+  mkdirSync(join(dir as string, 'elsewhere'))
+  await a.evaluate(({ dialog }, path) => {
+    dialog.showSaveDialog = (() => Promise.resolve({ canceled: false, filePath: path }))
+  }, target)
+  await row(page, 'House music').click()
+  await typeInto(page.getByTestId('cue-name-input'), 'House tune')
+  await page.keyboard.press('Control+Shift+s')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
+  // Outside the new show's folder, main stores the media path absolute (DESIGN.md 3).
+  expect(saved.scenes[0]?.cues[0]?.media?.path).toBe(join(dir as string, 'media', 'tone.ogg'))
+  await expect(page.getByTestId('undo')).toBeEnabled()
+  await expect(page.getByTestId('inspector')).toHaveAttribute('data-cue-id', 'cue-house-music')
+  await page.getByTestId('undo').click()
+  await expect(row(page, 'House music')).toHaveCount(1)
+  await expect(page.getByTestId('media-file')).toContainText('tone.ogg')
+
+  // Standby on a cue that is off: the panel shows what GO really runs, and GO runs it.
+  // (Turning the standby cue off moves standby on; setting standby onto a cue that is off is how
+  // standby comes to sit on one.)
+  await selectScene(page, 'Act One')
+  await row(page, 'Door chime').click()
+  await page.getByTestId('cue-enabled').uncheck()
+  await row(page, 'Door chime').getByTestId('set-standby').click()
+  await expect(page.getByTestId('standby-skipped')).toContainText('“11 Door chime” is off')
+  await expect(page.getByTestId('playhead')).toHaveText('12 Warm special')
+  await page.getByTestId('go').click()
+  await expect(instance(page, 'cue-warm-special')).toBeVisible()
+  await expect(instance(page, 'cue-door-chime')).toHaveCount(0)
+})
+
+test('a crashing panel is contained: GO, Fade all and Panic keep working, and the panel reloads', async () => {
+  const page = await launch(tempDemo())
+  for (const id of ['list', 'inspector', 'sidebar', 'running']) {
+    await page.evaluate((panel) => window.dispatchEvent(new CustomEvent('cue-control:test-crash', { detail: panel })), id)
+    await expect(page.getByTestId(`panel-crash-${id}`)).toBeVisible()
+  }
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('playhead')).toHaveText('10 Opening clip')
+  await page.keyboard.press('Shift+Escape')
+  for (const id of ['list', 'inspector', 'sidebar', 'running']) await page.getByTestId(`panel-reload-${id}`).click()
+  await expect(rows(page).first()).toBeVisible()
+  await expect(page.getByTestId('scene')).toHaveCount(3)
+  await expect(page.getByTestId('running-count')).toBeVisible()
+  // Setup and the monitor too.
+  await page.getByTestId('open-monitor').click()
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('cue-control:test-crash', { detail: 'monitor' })))
+  await expect(page.getByTestId('panel-crash-monitor')).toBeVisible()
+  await page.waitForTimeout(300) // past the engine's GO debounce
+  await page.getByTestId('go').click()
+  await expect(page.getByTestId('playhead')).toHaveText('11 Door chime')
+})
+
+test('layout and wording at 1100x700: no sideways inspector, labelled scene colours, held pictures, one-step drag undo', async () => {
+  const page = await launch(tempDemo())
+  await (app as ElectronApplication).evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setContentSize(1100, 700))
+  await selectScene(page, 'Act One')
+  await expect(page.getByTestId('scene-tools')).toContainText('Selected scene')
+  await expect(page.getByTestId('scene-tools')).toContainText('Act One')
+  await expect(page.getByTestId('scene-swatches').locator('button').first()).toHaveAttribute('aria-label', 'No colour for Act One')
+
+  for (const name of ['Opening clip', 'Opening look', 'Door chime']) {
+    await row(page, name).click()
+    await expect(page.getByTestId('inspector')).toBeVisible()
+    const sideways = await page.evaluate(() => {
+      const box = document.querySelector('.inspector') as HTMLElement
+      return box.scrollWidth - box.clientWidth
+    })
+    expect(sideways, name).toBeLessThanOrEqual(0)
+  }
+
+  // A drag of an envelope corner is one undo step, however slowly it is dragged.
+  await row(page, 'Door chime').click()
+  const handle = page.getByTestId('env-handle-fadein')
+  const start = await handle.getAttribute('aria-valuenow')
+  const box = (await handle.boundingBox()) as { x: number; y: number; width: number; height: number }
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await page.mouse.down()
+  for (let i = 1; i <= 4; i++) {
+    await page.mouse.move(box.x + box.width / 2 + i * 12, box.y + box.height / 2, { steps: 3 })
+    await page.waitForTimeout(400)
+  }
+  await page.mouse.up()
+  expect(Number(await handle.getAttribute('aria-valuenow'))).toBeGreaterThan(Number(start))
+  await page.getByTestId('undo').click()
+  await expect(handle).toHaveAttribute('aria-valuenow', start ?? '0')
+
+  // A background picture being taken over reads "Held under the new picture".
+  await row(page, 'Opening clip').click()
+  await page.keyboard.press('Control+d')
+  await typeInto(page.getByTestId('timing-fadein'), '3')
+  const copyId = (await page.getByTestId('inspector').getAttribute('data-cue-id')) as string
+  await row(page, 'Opening clip').first().getByTestId('fire').click()
+  await page.waitForTimeout(300)
+  await page.locator(`[data-testid="cue-row"][data-cue-id="${copyId}"]`).getByTestId('fire').click()
+  await expect(instance(page, 'cue-opening-clip').getByTestId('instance-state')).toHaveText('Held under the new picture')
+  await expect(instance(page, 'cue-opening-clip').getByTestId('remaining')).toHaveText('goes once the new picture is fully in')
 })

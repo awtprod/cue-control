@@ -217,3 +217,21 @@ describe('Save As keeps undo history and the selection (item 5)', () => {
     expect(older?.type === 'audio' && older.media?.path).toBe('../a/media/tone.ogg')
   })
 })
+
+describe('list keyboard from a fresh start', () => {
+  it('End and PageDown work before any row has been focused', () => {
+    const api = { platform: 'linux', send: () => undefined, on: () => () => undefined, invoke: () => Promise.resolve(undefined) } as unknown as CueApi
+    const c = new Controller(api, stateOf(demo()))
+    c.selectScene('scene-act1')
+    c.moveFocus(1e6, false)
+    expect(c.ui.get().focus).toBe('cue-blackout')
+    c.selectScene('scene-preshow')
+    c.selectScene('scene-act1')
+    c.moveFocus(1, false)
+    expect(c.ui.get().focus).toBe('cue-opening-clip')
+    c.selectScene('scene-preshow')
+    c.selectScene('scene-act1')
+    c.moveFocus(-1, false)
+    expect(c.ui.get().focus).toBe('cue-blackout')
+  })
+})

@@ -135,8 +135,8 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
         <span className={`type-chip t-${cue.type}`}>
           <TypeIcon type={cue.type} size={18} /> {TYPE_LABEL[cue.type]}
         </span>
-        <DraftInput className="insp-number" ariaLabel="Cue number" testId="cue-number-input" value={cue.number} placeholder="#" onCommit={(number) => change((q) => ({ ...q, number: number.trim() }))} />
-        <DraftInput className="insp-name" ariaLabel="Cue name" testId="cue-name-input" value={cue.name} placeholder="Name" onCommit={(name) => change((q) => ({ ...q, name }))} />
+        <DraftInput className="insp-number" ariaLabel="Cue number" testId="cue-number-input" value={cue.number} placeholder="#" onCommit={(number) => change((q) => (q.number === number.trim() ? q : { ...q, number: number.trim() }))} />
+        <DraftInput className="insp-name" ariaLabel="Cue name" testId="cue-name-input" value={cue.name} placeholder="Name" onCommit={(name) => change((q) => (q.name === name ? q : { ...q, name }))} />
       </div>
       <div className="insp-actions">
         <button type="button" className="primary-soft" onClick={() => void c.fire(cue.id)} data-testid="inspector-fire">
@@ -190,7 +190,7 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
 
       <Section title="Notes and colour">
         <ColorSwatches label="Cue colour" value={cue.color} onChange={(color) => change((q) => ({ ...q, color }))} />
-        <NotesField value={cue.notes} onCommit={(notes) => change((q) => ({ ...q, notes }))} />
+        <NotesField value={cue.notes} onCommit={(notes) => change((q) => (q.notes === notes ? q : { ...q, notes }))} />
       </Section>
     </div>
   )
