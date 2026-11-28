@@ -8,14 +8,18 @@ const cmd = (kind: CommandKind, b: number): NeewerCommand => ({ kind, bytes: Uin
 /** A transport whose writes complete at once unless told to hang or fail. */
 function transport(clock: FakeTimers) {
   const writes: Array<{ at: number; b: number }> = []
-  let mode: 'ok' | 'hang' | 'fail' = 'ok'
+  let mode: 'ok' | 'hang' | 'fail' | 'defer' = 'ok'
+  const deferred: Array<() => void> = []
   return {
     writes,
     set: (m: typeof mode) => (mode = m),
+    /** Complete the oldest 'defer' write. */
+    release: () => deferred.shift()?.(),
     write: (bytes: Uint8Array): Promise<void> => {
       writes.push({ at: clock.now(), b: bytes[1] as number })
       if (mode === 'fail') return Promise.reject(new Error('GATT write failed'))
       if (mode === 'hang') return new Promise(() => undefined)
+      if (mode === 'defer') return new Promise<void>((resolve) => deferred.push(resolve))
       return Promise.resolve()
     },
   }
@@ -66,7 +70,7 @@ describe('LightWriteQueue', () => {
     expect(t.writes.map((w) => w.b)).toEqual([0, 9, 2])
   })
 
-  it('a write that never completes times out, is reported, and the queue moves on', async () => {
+  it('after a write times out it writes nothing more until the link is re-established (cancelAll)', async () => {
     const clock = new FakeTimers()
     const t = transport(clock)
     const results: WriteResult[] = []
@@ -80,9 +84,18 @@ describe('LightWriteQueue', () => {
     t.set('ok')
     await clock.advance(1)
     expect(results[0]?.error).toBeInstanceOf(WriteTimeoutError)
-    await flush()
-    expect(t.writes.map((w) => w.b)).toEqual([1, 2])
-    expect(results[1]?.error).toBeNull()
+    expect(q.blocked).toBe(true)
+    // The timed-out write may still be pending in the GATT stack: no next write, however long we wait.
+    q.submit([cmd('hsi', 3)])
+    await clock.advance(60_000)
+    expect(t.writes.map((w) => w.b)).toEqual([1])
+    expect(clock.pending).toBe(0)
+    // The bridge reconnects and starts over: the queue writes again.
+    q.cancelAll()
+    expect(q.blocked).toBe(false)
+    q.submit([cmd('cct', 4)])
+    await clock.advance(100)
+    expect(t.writes.map((w) => w.b)).toEqual([1, 4])
   })
 
   it('a failed write is reported with its bytes', async () => {
@@ -116,13 +129,14 @@ describe('LightWriteQueue', () => {
   it('is bounded: never more than maxPending frames wait', async () => {
     const clock = new FakeTimers()
     const t = transport(clock)
-    t.set('hang')
+    t.set('defer')
     const q = new LightWriteQueue(t.write, { clock, maxPending: 2, writeTimeoutMs: 10_000 })
     q.submit([cmd('power', 1)])
     q.submit([cmd('cct', 2), cmd('hsi', 3), cmd('brightness', 4), cmd('status', 5)])
     expect(q.pendingCount).toBe(2)
     t.set('ok')
-    await clock.advance(10_000)
+    await clock.advance(100)
+    t.release()
     await clock.advance(200)
     expect(t.writes.map((w) => w.b)).toEqual([1, 4, 5])
   })

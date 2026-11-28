@@ -48,6 +48,8 @@ export class LightWriteQueue {
   private pending: NeewerCommand[] = []
   private lastWriteAt: number | null = null
   private writing = false
+  /** Set when a write timed out: it may still be pending in the GATT stack, so nothing more is written until cancelAll(). */
+  private stalled = false
   private timer: unknown = null
   private generation = 0
   private readonly minIntervalMs: number
@@ -67,6 +69,11 @@ export class LightWriteQueue {
     return this.pending.length
   }
 
+  /** True after a write timed out, until cancelAll() (the bridge reconnects and starts over). */
+  get blocked(): boolean {
+    return this.stalled
+  }
+
   /** Queue frames; a pending frame of the same kind is replaced in place (keeping its turn). */
   submit(commands: readonly NeewerCommand[]): void {
     for (const c of commands) {
@@ -80,11 +87,12 @@ export class LightWriteQueue {
     this.pump()
   }
 
-  /** Drop everything pending (the light disconnected). A write in flight is abandoned. */
+  /** Drop everything pending (the light disconnected or the link was re-established). A write in flight is abandoned. */
   cancelAll(): void {
     this.pending = []
     this.generation++
     this.writing = false
+    this.stalled = false
     if (this.timer !== null) {
       this.opts.clock.clearTimeout(this.timer)
       this.timer = null
@@ -92,7 +100,7 @@ export class LightWriteQueue {
   }
 
   private pump(): void {
-    if (this.writing || this.timer !== null || this.pending.length === 0) return
+    if (this.writing || this.stalled || this.timer !== null || this.pending.length === 0) return
     const { clock } = this.opts
     if (this.lastWriteAt !== null) {
       const wait = this.lastWriteAt + this.minIntervalMs - clock.now()
@@ -121,7 +129,11 @@ export class LightWriteQueue {
         this.pump()
       }
     }
-    const timeout = clock.setTimeout(() => done(new WriteTimeoutError(this.writeTimeoutMs)), this.writeTimeoutMs)
+    const timeout = clock.setTimeout(() => {
+      // Do not start another GATT write while this one may still be pending.
+      if (generation === this.generation) this.stalled = true
+      done(new WriteTimeoutError(this.writeTimeoutMs))
+    }, this.writeTimeoutMs)
     let p: Promise<void>
     try {
       p = this.write(item.bytes)
