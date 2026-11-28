@@ -1,5 +1,5 @@
 import { SerialPortMock } from 'serialport'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DriverContext } from '../../../src/main/lighting/driver'
 import { ENTTEC_BAUD_RATE, openEnttec, type SerialLike } from '../../../src/main/lighting/enttec'
 import { encodeEnttecSendDmx } from '../../../src/main/lighting/packets'
@@ -75,7 +75,7 @@ async function settle(): Promise<void> {
 describe('Enttec DMX USB Pro driver', () => {
   it('writes label-6 frames to the port', async () => {
     const calls: Call[] = []
-    const driver = await openEnttec(output, ctx([]), recordingOpener(calls, ports))
+    const driver = await openEnttec(output, ctx([]), { opener: recordingOpener(calls, ports) })
     driver.send(frame(0x11))
     await settle()
     expect([...recording()]).toEqual([...encodeEnttecSendDmx(frame(0x11))])
@@ -84,7 +84,7 @@ describe('Enttec DMX USB Pro driver', () => {
 
   it('drops frames while the previous one has not drained; the newest pending frame wins', async () => {
     const calls: Call[] = []
-    const driver = await openEnttec(output, ctx([]), recordingOpener(calls, ports))
+    const driver = await openEnttec(output, ctx([]), { opener: recordingOpener(calls, ports) })
     driver.send(frame(1))
     driver.send(frame(2)) // dropped: replaced by 3 before the port drains
     driver.send(frame(3))
@@ -101,7 +101,7 @@ describe('Enttec DMX USB Pro driver', () => {
 
   it('opens without flow control, rests at DTR=1 RTS=0, and on close drops RTS before DTR', async () => {
     const calls: Call[] = []
-    const driver = await openEnttec(output, ctx([]), recordingOpener(calls, ports))
+    const driver = await openEnttec(output, ctx([]), { opener: recordingOpener(calls, ports) })
     const opened = openPort(ports[0])?.openOptions ?? {}
     expect(opened.rtscts ?? false).toBe(false)
     expect(opened.xon ?? false).toBe(false)
@@ -121,7 +121,7 @@ describe('Enttec DMX USB Pro driver', () => {
 
   it('reports an unplugged port as a fault, once, and ignores sends afterwards', async () => {
     const faults: Error[] = []
-    const driver = await openEnttec(output, ctx(faults), recordingOpener([], ports))
+    const driver = await openEnttec(output, ctx(faults), { opener: recordingOpener([], ports) })
     const port = ports[0] as SerialPortMock
     await new Promise<void>((resolve) => port.close(() => resolve(), new Error('device unplugged')))
     await settle()
@@ -130,7 +130,95 @@ describe('Enttec DMX USB Pro driver', () => {
   })
 
   it('fails to open a port that does not exist, and an empty path', async () => {
-    await expect(openEnttec({ ...output, portPath: '/dev/missing' }, ctx([]), recordingOpener([], ports))).rejects.toThrow()
-    await expect(openEnttec({ ...output, portPath: ' ' }, ctx([]), recordingOpener([], ports))).rejects.toThrow(/No serial port/)
+    await expect(openEnttec({ ...output, portPath: '/dev/missing' }, ctx([]), { opener: recordingOpener([], ports) })).rejects.toThrow()
+    await expect(openEnttec({ ...output, portPath: ' ' }, ctx([]), { opener: recordingOpener([], ports) })).rejects.toThrow(/No serial port/)
+  })
+})
+
+describe('Enttec write watchdog', () => {
+  /** A port whose writes can be told to stall (the callback is kept, not called). */
+  class StallPort implements SerialLike {
+    isOpen = false
+    stall = false
+    written: number[] = []
+    stuck: Array<(err: Error | null) => void> = []
+    open(cb: (err: Error | null) => void) {
+      this.isOpen = true
+      setImmediate(() => cb(null))
+    }
+    write(data: Buffer, cb: (err: Error | null) => void) {
+      this.written.push(data[5] as number)
+      if (this.stall) this.stuck.push(cb)
+      else setImmediate(() => cb(null))
+      return true
+    }
+    set(_o: { dtr: boolean; rts: boolean }, cb: (err: Error | null) => void) {
+      setImmediate(() => cb(null))
+    }
+    close(cb: (err: Error | null) => void) {
+      this.isOpen = false
+      setImmediate(() => cb(null))
+    }
+    on() {
+      return this
+    }
+  }
+
+  it('a write that never completes is a fault: the manager reopens the port, and the stuck callback cannot disturb the new driver', async () => {
+    const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
+    const opened: StallPort[] = []
+    const manager = new OutputManager({
+      factory: (o, c) =>
+        o.kind === 'enttec-pro'
+          ? openEnttec(o, c, {
+              writeStallMs: 60,
+              opener: () => {
+                const p = new StallPort()
+                p.stall = opened.length === 0 // the first port hangs on its first write
+                opened.push(p)
+                return p
+              },
+            })
+          : Promise.reject(new Error('x')),
+      timers: realTimers(() => performance.now()),
+      log: testLogger(),
+      initialBackoffMs: 20,
+    })
+    const states: string[] = []
+    const errors: Array<string | null> = []
+    const watch = setInterval(() => {
+      const h = manager.health()['usb']
+      if (h && states.at(-1) !== h.state) {
+        states.push(h.state)
+        errors.push(h.error)
+      }
+    }, 2)
+    manager.reconcile([output])
+    await settle()
+    for (let i = 1; i <= 8; i++) {
+      manager.send('usb', frame(i))
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    expect(opened[0]?.written).toEqual([1]) // one write, stuck; later frames wait behind it
+    await vi.waitFor(() => expect(opened).toHaveLength(2), { timeout: 2_000, interval: 5 })
+    await vi.waitFor(() => expect(manager.health()['usb']?.state).toBe('ok'), { timeout: 2_000, interval: 5 })
+    clearInterval(watch)
+    const r = states.indexOf('retrying')
+    expect(r).toBeGreaterThan(0) // it stopped claiming 'ok' while nothing went out
+    expect(states.slice(0, r)).not.toContain('retrying')
+    expect(errors[r]).toMatch(/has not completed in 60 ms/)
+    expect(opened[0]?.isOpen).toBe(false) // closed for the retry
+
+    // The old port's write finally "completes" (and once more with an error): nothing changes.
+    opened[0]?.stuck[0]?.(null)
+    opened[0]?.stuck[0]?.(new Error('late error'))
+    for (let i = 20; i < 25; i++) {
+      manager.send('usb', frame(i))
+      await settle()
+    }
+    expect(opened[1]?.written).toEqual([20, 21, 22, 23, 24])
+    expect(opened[0]?.written).toEqual([1])
+    expect(manager.health()['usb']).toMatchObject({ ok: true, state: 'ok' })
+    await manager.dispose()
   })
 })

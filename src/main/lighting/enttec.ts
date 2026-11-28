@@ -18,6 +18,13 @@ import { encodeEnttecSendDmx } from './packets'
 /** The Pro ignores the baud rate (it is a virtual COM port); CDC dongles do too. */
 export const ENTTEC_BAUD_RATE = 57_600
 
+/**
+ * A 518-byte frame takes ~23 ms on the DMX line and far less over USB. A write still pending after
+ * this long means the port is stuck (a dongle that stopped reading, a driver hang): report a fault
+ * so the manager closes and reopens the port, instead of showing 'ok' while nothing goes out.
+ */
+export const WRITE_STALL_MS = 400
+
 type Callback = (err: Error | null | undefined) => void
 
 /** The slice of a serialport stream the driver uses (SerialPort, or SerialPortMock in tests). */
@@ -61,11 +68,18 @@ export async function dropControlLines(port: SerialLike): Promise<void> {
   await call((cb) => port.set({ dtr: false, rts: false }, cb))
 }
 
+export interface EnttecOptions {
+  opener?: SerialOpener
+  /** A write still pending after this long is a fault (the port is stuck). */
+  writeStallMs?: number
+}
+
 export async function openEnttec(
   output: Extract<DmxOutput, { kind: 'enttec-pro' }>,
   ctx: DriverContext,
-  opener: SerialOpener = openRealSerial,
+  options: EnttecOptions = {},
 ): Promise<DmxDriver> {
+  const opener = options.opener ?? openRealSerial
   const path = output.portPath.trim()
   if (path === '') throw new Error('No serial port chosen')
   const port = opener(path)
@@ -88,13 +102,26 @@ export async function openEnttec(
   }
 
   // One frame in flight; while it is, the newest frame waits in `pending` and replaces any older one.
+  // Every write gets a token: a callback for anything but the current write (a write abandoned by
+  // the watchdog that completes late) is ignored, so it can never restart or fault this driver.
+  const stallMs = options.writeStallMs ?? WRITE_STALL_MS
   let writing = false
   let pending: Uint8Array | null = null
+  let token = 0
+  let watchdog: NodeJS.Timeout | undefined
   const write = (universe: Uint8Array) => {
     writing = true
+    const mine = ++token
+    watchdog = setTimeout(() => {
+      if (closed || mine !== token) return
+      token++ // the stuck write's callback is now stale
+      pending = null
+      ctx.onFault(new Error(`Serial write to ${path} has not completed in ${stallMs} ms; the port looks stuck`))
+    }, stallMs)
     port.write(Buffer.from(encodeEnttecSendDmx(universe)), (err) => {
+      if (mine !== token || closed) return
+      clearTimeout(watchdog)
       writing = false
-      if (closed) return
       if (err) {
         ctx.onFault(err)
         return
@@ -120,6 +147,7 @@ export async function openEnttec(
       if (closed) return
       closed = true
       pending = null
+      clearTimeout(watchdog)
       if (!port.isOpen) return
       try {
         await dropControlLines(port)
