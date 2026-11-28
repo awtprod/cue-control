@@ -10,9 +10,12 @@
 //   e2e-blue-h264.mp4  color=0x3080E0 160x90 25 fps 1 s, H.264 + AAC 440 Hz
 //   e2e-audio-only.webm  sine=440 Hz 4 s, mono Opus 12k, no video track (a "video" that never shows a frame)
 //   e2e-long.ogg       sine=500 Hz 100 s, mono Opus 6k voip (decodes to ~38 MB of stereo PCM: over budget)
+//   e2e-no-length.webm color=0x50B050 160x90 + sine=330 Hz, 2.5 s, VP8 + Opus, written to a pipe
+//                      (`-f webm pipe:1`), so its header carries no duration
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { spawn, type ChildProcess } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpus, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import type { EngineStatus } from '../../src/shared/engine'
@@ -60,6 +63,8 @@ function videoCue(id: string, media: unknown, extra: Record<string, unknown> = {
 }
 
 const cues = [
+  // Stored without a length: media.reprobe reads it.
+  videoCue('v-no-length', { path: join(mediaDir, 'e2e-no-length.webm'), kind: 'video', durationMs: null, width: null, height: null }),
   audioCue('a-tone', audioRef('e2e-tone.ogg', 6_000), { timing: timing({ fadeInMs: 600, fadeOutMs: 600 }) }),
   // Never probed -> streamed. A video container's soundtrack, which audio cues may also play.
   audioCue('a-stream', audioRef('e2e-blue-h264.mp4', null)),
@@ -792,4 +797,79 @@ test("video: soundtracks play on the show's audio output device and follow chang
   const second = await instanceOf(control, 'v-blue')
   await expect.poll(async () => (await hooks(output, (h) => h.videoSinks()))[second], { timeout: 5_000 }).toBe('')
   expect((await status(control)).errors).toEqual([])
+})
+
+// ---------------------------------------------------------------- media.pick / media.reprobe reliability
+
+/** Width and height from a PNG's IHDR chunk. */
+function pngSize(file: string): { width: number; height: number } {
+  const b = readFileSync(file)
+  return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) }
+}
+
+test('media.pick reads the right length of every test file, 20 times in a row: at launch, after the audio window is recreated, under CPU load', async () => {
+  test.setTimeout(240_000)
+  const logo = pngSize(join(mediaDir, 'logo.png'))
+  // Ground truth from ffprobe (ms), with what the browser may round to.
+  const files: Array<{ file: string; kind: 'audio' | 'video' | 'image'; ms: [number, number] | null; size: { width: number; height: number } | null }> = [
+    { file: 'tone.ogg', kind: 'audio', ms: [3_000, 3_015], size: null },
+    { file: 'e2e-tone.ogg', kind: 'audio', ms: [6_000, 6_015], size: null },
+    { file: 'e2e-gray.webm', kind: 'video', ms: [1_990, 2_010], size: { width: 160, height: 90 } },
+    { file: 'e2e-blue-h264.mp4', kind: 'video', ms: [990, 1_030], size: { width: 160, height: 90 } },
+    // No length in the header: read from the end of the file (the seek technique).
+    { file: 'e2e-no-length.webm', kind: 'video', ms: [2_400, 2_560], size: { width: 160, height: 90 } },
+    { file: 'logo.png', kind: 'image', ms: null, size: logo },
+  ]
+  const { control } = await launch()
+  const pick = async (file: string, kind: 'audio' | 'video' | 'image') => {
+    await (app as ElectronApplication).evaluate(({ dialog }, path) => {
+      dialog.showOpenDialog = () => Promise.resolve({ canceled: false, filePaths: [path] })
+    }, join(mediaDir, file))
+    return control.evaluate((k) => window.cue.invoke('media.pick', { kind: k }), kind)
+  }
+  const failures: string[] = []
+  const round = async (label: string) => {
+    for (const f of files) {
+      const t0 = Date.now()
+      const ref = await pick(f.file, f.kind)
+      const took = Date.now() - t0
+      const okLen = f.ms === null ? ref?.durationMs === null : ref?.durationMs !== null && ref?.durationMs !== undefined && ref.durationMs >= f.ms[0] && ref.durationMs <= f.ms[1]
+      const okSize = f.size === null ? ref?.width === null && ref?.height === null : ref?.width === f.size.width && ref?.height === f.size.height
+      if (!okLen || !okSize || ref?.kind !== f.kind) failures.push(`${label} ${f.file}: ${JSON.stringify(ref)} after ${took} ms`)
+    }
+  }
+  // 1. The first round starts the instant the control window can invoke (the audio window is not up yet).
+  await round('at launch')
+  for (let i = 2; i <= 10; i++) await round(`round ${i}`)
+  // 2. The audio window is closed (recreated by main): the next round starts at once.
+  await (app as ElectronApplication).evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()
+      .find((w) => w.webContents.getURL().includes('/renderer/audio/'))
+      ?.close()
+  })
+  await round('right after the audio window was recreated')
+  // 3. Under artificial CPU load: a busy loop per core (each also bounded by its own timeout).
+  const burners: ChildProcess[] = []
+  for (let i = 0; i < cpus().length; i++) burners.push(spawn(process.execPath, ['-e', 'for(;;){}'], { stdio: 'ignore', timeout: 120_000 }))
+  try {
+    for (let i = 12; i <= 20; i++) await round(`round ${i} under load`)
+  } finally {
+    for (const b of burners) b.kill('SIGKILL')
+  }
+  expect(failures, failures.join('\n')).toEqual([])
+})
+
+test('media.reprobe reads a cue\'s length again from the loaded show', async () => {
+  const { control } = await launch()
+  const res = await control.evaluate(() => window.cue.invoke('media.reprobe', { cueId: 'v-no-length' }))
+  expect(res.ok).toBe(true)
+  if (!res.ok) return
+  expect(res.ref.path).toBe(join(mediaDir, 'e2e-no-length.webm')) // the stored path, unchanged
+  expect(res.ref.durationMs).toBeGreaterThanOrEqual(2_400)
+  expect(res.ref.durationMs).toBeLessThanOrEqual(2_560)
+  expect(res.ref).toMatchObject({ kind: 'video', width: 160, height: 90 })
+  expect(res.error).toBeNull()
+  // Only cues of the loaded show; never a path from the renderer.
+  expect(await control.evaluate(() => window.cue.invoke('media.reprobe', { cueId: 'no-such-cue' }))).toMatchObject({ ok: false })
+  await expect(control.evaluate(() => window.cue.invoke('media.reprobe', { path: '/etc/passwd' } as never))).rejects.toThrow(/Invalid payload/)
 })

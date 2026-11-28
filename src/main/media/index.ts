@@ -5,9 +5,10 @@
 
 import { app, dialog, screen, session, type BrowserWindow, type Session } from 'electron'
 import type { RendererMediaCommand } from '../../shared/ipc'
+import type { MediaKind } from '../../shared/schema'
 import type { MainContext, SliceRegister } from '../context'
 import { allowDevice, allowPermission } from './permissions'
-import { pickMedia } from './pick'
+import { pickMedia, reprobeMedia } from './pick'
 import type { DisplayGeometry, Placement } from './placement'
 import { AUDIO_KEY, MediaRouter, outputTitle, type PlayerWindow, type PlayerWindowEvents, type WindowSpec } from './router'
 import { startSimulatedPlayer } from './simulatedPlayer'
@@ -191,7 +192,16 @@ export const register: SliceRegister = (ctx: MainContext) => {
   app.on('before-quit', onQuit)
   disposers.push(() => app.removeListener('before-quit', onQuit))
 
-  // ---- media.pick
+  // ---- media.pick / media.reprobe: probe through the audio window via a temporary cue-media URL
+  const probeFile = async (absPath: string, k: MediaKind) => {
+    const temp = ctx.media.temporaryUrl(absPath, k)
+    if (temp === null) return { durationMs: null, width: null, height: null, error: 'Not a supported file type' }
+    try {
+      return await router.probe(temp.url, k)
+    } finally {
+      temp.release() // only after the (bounded) probe, retries included, has finished
+    }
+  }
   const offPick = ctx.ipc.handle('media.pick', async ({ kind }, sender) => {
     const parent = ctx.windows.get('control')
     return pickMedia(kind, {
@@ -201,19 +211,26 @@ export const register: SliceRegister = (ctx: MainContext) => {
         const picked = owner ? await dialog.showOpenDialog(owner, opts) : await dialog.showOpenDialog(opts)
         return picked.canceled ? null : (picked.filePaths[0] ?? null)
       },
-      async probe(absPath, k, timeoutMs) {
-        const temp = ctx.media.temporaryUrl(absPath, k)
-        if (temp === null) return { durationMs: null, width: null, height: null, error: 'Not a supported file type' }
-        try {
-          return await router.probe(temp.url, k, timeoutMs)
-        } finally {
-          temp.release()
-        }
-      },
+      probe: probeFile,
       toStored: (abs) => ctx.mediaPaths.toStored(abs),
       log,
     })
   })
+  disposers.push(
+    ctx.ipc.handle('media.reprobe', ({ cueId }) =>
+      reprobeMedia(cueId, {
+        findRef: (id) => {
+          for (const scene of ctx.show.current().scenes) {
+            for (const cue of scene.cues) if (cue.id === id) return cue.type === 'light' ? null : cue.media
+          }
+          return null
+        },
+        resolve: (stored) => ctx.mediaPaths.resolve(stored),
+        probe: probeFile,
+        log,
+      }),
+    ),
+  )
   disposers.push(offPick)
 
   // ---- start once the control window has loaded, painted and gone idle. It stays the app's
