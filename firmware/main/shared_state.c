@@ -19,10 +19,11 @@ esp_err_t shared_init(void)
     return s_mutex != NULL ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
-uint32_t shared_now_ms(void)
+uint64_t shared_now_ms(void)
 {
-    /* Truncation to 32 bits is intended: the arbiter is wrap-around safe. */
-    return (uint32_t)(esp_timer_get_time() / 1000);
+    /* esp_timer counts microseconds since boot in 64 bits and never goes
+     * negative; a 32-bit millisecond count would wrap after 49.7 days. */
+    return (uint64_t)esp_timer_get_time() / 1000u;
 }
 
 /* Every holder only copies at most a few hundred bytes. Taking with

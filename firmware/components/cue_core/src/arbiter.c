@@ -4,9 +4,11 @@
 
 #include "cue/sacn.h"
 
-static bool fresh(uint32_t last_ms, uint32_t now_ms)
+/* 64-bit milliseconds do not wrap (5.8e8 years). A timestamp in the future
+ * (clock misuse) counts as stale rather than fresh. */
+static bool fresh(uint64_t last_ms, uint64_t now_ms)
 {
-    return (uint32_t)(now_ms - last_ms) < CUE_SOURCE_TIMEOUT_MS;
+    return now_ms >= last_ms && now_ms - last_ms < CUE_SOURCE_TIMEOUT_MS;
 }
 
 static void store(uint8_t dst[CUE_DMX_SLOTS], const uint8_t *slots, size_t n)
@@ -32,7 +34,7 @@ void cue_arb_init(cue_arbiter_t *a)
     memset(a, 0, sizeof(*a));
 }
 
-void cue_arb_usb_frame(cue_arbiter_t *a, const uint8_t *slots, size_t n, uint32_t now_ms)
+void cue_arb_usb_frame(cue_arbiter_t *a, const uint8_t *slots, size_t n, uint64_t now_ms)
 {
     store(a->usb, slots, n);
     a->usb_seen = true;
@@ -42,13 +44,13 @@ void cue_arb_usb_frame(cue_arbiter_t *a, const uint8_t *slots, size_t n, uint32_
     memcpy(a->out, a->usb, CUE_DMX_SLOTS);
 }
 
-static bool net_holder_fresh(const cue_arbiter_t *a, uint32_t now_ms)
+static bool net_holder_fresh(const cue_arbiter_t *a, uint64_t now_ms)
 {
     return a->net_held && fresh(a->net_last_ms, now_ms);
 }
 
 bool cue_arb_net_frame(cue_arbiter_t *a, const cue_src_id_t *src, const uint8_t *slots, size_t n, int seq,
-                       uint32_t now_ms)
+                       uint64_t now_ms)
 {
     if (src == NULL || src->kind == CUE_SRC_NONE || src->kind == CUE_SRC_USB) {
         return false;
@@ -83,7 +85,7 @@ bool cue_arb_net_frame(cue_arbiter_t *a, const cue_src_id_t *src, const uint8_t 
     return true;
 }
 
-bool cue_arb_net_terminate(cue_arbiter_t *a, const cue_src_id_t *src, uint32_t now_ms)
+bool cue_arb_net_terminate(cue_arbiter_t *a, const cue_src_id_t *src, uint64_t now_ms)
 {
     (void)now_ms;
     if (src == NULL || !a->net_held || !cue_src_equal(&a->net_id, src)) {
@@ -94,7 +96,7 @@ bool cue_arb_net_terminate(cue_arbiter_t *a, const cue_src_id_t *src, uint32_t n
     return true;
 }
 
-cue_owner_t cue_arb_owner(const cue_arbiter_t *a, uint32_t now_ms)
+cue_owner_t cue_arb_owner(const cue_arbiter_t *a, uint64_t now_ms)
 {
     if (a->usb_seen && fresh(a->usb_last_ms, now_ms)) {
         return CUE_OWNER_USB;
@@ -105,12 +107,12 @@ cue_owner_t cue_arb_owner(const cue_arbiter_t *a, uint32_t now_ms)
     return a->any_data ? CUE_OWNER_HOLD : CUE_OWNER_NONE;
 }
 
-cue_src_kind_t cue_arb_net_kind(const cue_arbiter_t *a, uint32_t now_ms)
+cue_src_kind_t cue_arb_net_kind(const cue_arbiter_t *a, uint64_t now_ms)
 {
     return net_holder_fresh(a, now_ms) ? a->net_id.kind : CUE_SRC_NONE;
 }
 
-cue_owner_t cue_arb_resolve(cue_arbiter_t *a, uint32_t now_ms, uint8_t out[CUE_DMX_SLOTS])
+cue_owner_t cue_arb_resolve(cue_arbiter_t *a, uint64_t now_ms, uint8_t out[CUE_DMX_SLOTS])
 {
     cue_owner_t owner = cue_arb_owner(a, now_ms);
     if (owner == CUE_OWNER_USB) {

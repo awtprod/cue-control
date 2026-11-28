@@ -241,21 +241,44 @@ static void test_sequence_checks(void)
     CHECK(!cue_arb_net_frame(&arb, &s, d, 512, 102, 2540));
 }
 
-static void test_clock_wraparound(void)
+#define MS_2POW32 ((uint64_t)1 << 32) /* 49.7 days of milliseconds */
+
+static void test_times_across_2pow32_ms(void)
 {
     uint8_t d[CUE_DMX_SLOTS] = {0};
     cue_src_id_t a = artnet_src(1);
     cue_src_id_t b = artnet_src(2);
     cue_arb_init(&arb);
-    uint32_t t0 = 0xFFFFFC00u; /* 1024 ms before the 32-bit clock wraps */
+    uint64_t t0 = MS_2POW32 - 1024u; /* 1024 ms before a 32-bit clock would wrap */
     cue_arb_usb_frame(&arb, d, 512, t0);
     CHECK(cue_arb_net_frame(&arb, &a, d, 512, -1, t0));
-    uint32_t t1 = t0 + 2000u; /* wrapped past zero */
-    CHECK(t1 < t0);
+    uint64_t t1 = t0 + 2000u; /* past 2^32 */
+    CHECK(t1 > MS_2POW32);
     CHECK_EQ(cue_arb_owner(&arb, t1), CUE_OWNER_USB);
     CHECK(!cue_arb_net_frame(&arb, &b, d, 512, -1, t1));
+    CHECK_EQ(cue_arb_owner(&arb, t0 + 2499u), CUE_OWNER_USB);
     CHECK_EQ(cue_arb_owner(&arb, t0 + 2500u), CUE_OWNER_HOLD);
     CHECK(cue_arb_net_frame(&arb, &b, d, 512, -1, t0 + 2500u));
+}
+
+static void test_stale_usb_stays_stale_after_2pow32_ms(void)
+{
+    /* USB sent once, long ago. Exactly 2^32 ms (+500) later a network source
+     * is live. A 32-bit millisecond clock would see the USB frame as 500 ms
+     * old and let it override the network for 2 s; it must stay stale. */
+    uint8_t u[CUE_DMX_SLOTS], n[CUE_DMX_SLOTS];
+    fill(u, sizeof(u), 0xAA);
+    fill(n, sizeof(n), 0x55);
+    cue_src_id_t a = artnet_src(7);
+    cue_arb_init(&arb);
+    cue_arb_usb_frame(&arb, u, 512, 1000);
+    uint64_t later = MS_2POW32 + 1000u;
+    CHECK(cue_arb_net_frame(&arb, &a, n, 512, -1, later));
+    CHECK_EQ(cue_arb_resolve(&arb, later + 500u, out), CUE_OWNER_NETWORK);
+    CHECK_EQ(out[0], 0x55);
+    /* and a network holder stale for 2^32 ms cannot block a newcomer either */
+    cue_src_id_t b = artnet_src(8);
+    CHECK(cue_arb_net_frame(&arb, &b, n, 512, -1, later + MS_2POW32 + 100u));
 }
 
 const test_case_t arbiter_tests[] = {
@@ -269,6 +292,7 @@ const test_case_t arbiter_tests[] = {
     {"hold_after_total_loss", test_hold_after_total_loss},
     {"hold_keeps_most_recent_owner_look", test_hold_keeps_most_recent_owner_look},
     {"sequence_checks", test_sequence_checks},
-    {"clock_wraparound", test_clock_wraparound},
+    {"times_across_2pow32_ms", test_times_across_2pow32_ms},
+    {"stale_usb_stays_stale_after_2pow32_ms", test_stale_usb_stays_stale_after_2pow32_ms},
     {NULL, NULL},
 };

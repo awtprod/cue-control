@@ -1,7 +1,8 @@
 /*
  * Source arbitration for the single DMX output.
  *
- * Rules (all times from an injected millisecond clock; wrap-around safe):
+ * Rules (all times from an injected 64-bit millisecond clock, e.g. time since
+ * boot; it must not run backwards and in practice never wraps):
  *  1. USB owns the output while its last frame is less than 2.5 s old.
  *  2. Otherwise the network source that currently holds the network slot owns
  *     the output while its last frame is less than 2.5 s old.
@@ -53,10 +54,10 @@ typedef struct {
     uint8_t net[CUE_DMX_SLOTS];
     uint8_t out[CUE_DMX_SLOTS];
     bool usb_seen;
-    uint32_t usb_last_ms;
+    uint64_t usb_last_ms;
     bool net_held; /* a network source holds the network slot */
     cue_src_id_t net_id;
-    uint32_t net_last_ms;
+    uint64_t net_last_ms;
     bool net_seq_valid;
     uint8_t net_seq;
     bool any_data;
@@ -65,7 +66,7 @@ typedef struct {
 void cue_arb_init(cue_arbiter_t *a);
 
 /* Records a USB frame. n > 512 is truncated to 512. */
-void cue_arb_usb_frame(cue_arbiter_t *a, const uint8_t *slots, size_t n, uint32_t now_ms);
+void cue_arb_usb_frame(cue_arbiter_t *a, const uint8_t *slots, size_t n, uint64_t now_ms);
 
 /*
  * Offers a network frame. `seq` is the sACN sequence number, or -1 when the
@@ -75,21 +76,21 @@ void cue_arb_usb_frame(cue_arbiter_t *a, const uint8_t *slots, size_t n, uint32_
  * rejected but does not refresh the holder.
  */
 bool cue_arb_net_frame(cue_arbiter_t *a, const cue_src_id_t *src, const uint8_t *slots, size_t n, int seq,
-                       uint32_t now_ms);
+                       uint64_t now_ms);
 
 /* The source ended its stream. Releases the network slot if `src` holds it.
  * The look is held. Returns true if the slot was released. */
-bool cue_arb_net_terminate(cue_arbiter_t *a, const cue_src_id_t *src, uint32_t now_ms);
+bool cue_arb_net_terminate(cue_arbiter_t *a, const cue_src_id_t *src, uint64_t now_ms);
 
 /* Current owner without changing state. */
-cue_owner_t cue_arb_owner(const cue_arbiter_t *a, uint32_t now_ms);
+cue_owner_t cue_arb_owner(const cue_arbiter_t *a, uint64_t now_ms);
 
 /* Kind of the source holding the network slot (CUE_SRC_NONE if none or stale). */
-cue_src_kind_t cue_arb_net_kind(const cue_arbiter_t *a, uint32_t now_ms);
+cue_src_kind_t cue_arb_net_kind(const cue_arbiter_t *a, uint64_t now_ms);
 
 /* Resolves the look to transmit now, copies it to `out` (512 bytes) and
  * remembers it as the held look. Returns the owner. */
-cue_owner_t cue_arb_resolve(cue_arbiter_t *a, uint32_t now_ms, uint8_t out[CUE_DMX_SLOTS]);
+cue_owner_t cue_arb_resolve(cue_arbiter_t *a, uint64_t now_ms, uint8_t out[CUE_DMX_SLOTS]);
 
 bool cue_src_equal(const cue_src_id_t *x, const cue_src_id_t *y);
 

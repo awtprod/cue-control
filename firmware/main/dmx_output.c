@@ -2,8 +2,13 @@
  * DMX512 transmitter on a hardware UART.
  *
  * Each iteration hands one packet (start code 0 + 512 slots) to
- * uart_write_bytes_with_break(). With no TX ring buffer the driver feeds the
- * hardware FIFO from its ISR, then sets UART_TXD_BRK with TX_BRK_NUM = 44: the
+ * uart_write_bytes_with_break(). The driver is installed with no TX ring
+ * buffer, so that call runs in this task: it fills the 128-byte hardware FIFO,
+ * enables the TX-FIFO-empty interrupt (threshold 10 bytes) and blocks; the ISR
+ * only gives a semaphore, and this task wakes and writes the next chunk. A
+ * late refill can only leave the line idle (mark) between two slots, which
+ * DMX512 permits; the 10 bytes left (440 us) normally cover the wake-up.
+ * After the last chunk the driver sets UART_TXD_BRK with TX_BRK_NUM = 44: the
  * UART itself drives the line low for exactly 44 bit times (176 us) once the
  * last stop bit has left the shift register, and raises TX_BRK_DONE when the
  * break ends. The call returns after that interrupt. The mark-after-break is

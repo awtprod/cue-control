@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "network.h"
@@ -24,14 +25,45 @@
 
 static const char *TAG = "main";
 
+static const char *reset_reason_name(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON:
+        return "power-on";
+    case ESP_RST_EXT:
+        return "external pin";
+    case ESP_RST_SW:
+        return "software";
+    case ESP_RST_PANIC:
+        return "panic";
+    case ESP_RST_INT_WDT:
+        return "interrupt watchdog";
+    case ESP_RST_TASK_WDT:
+        return "task watchdog";
+    case ESP_RST_WDT:
+        return "other watchdog";
+    case ESP_RST_BROWNOUT:
+        return "brownout";
+    case ESP_RST_USB:
+        return "USB (USB-Serial-JTAG: host RTS/DTR or JTAG)";
+    case ESP_RST_JTAG:
+        return "JTAG";
+    case ESP_RST_DEEPSLEEP:
+        return "deep sleep";
+    default:
+        return "other";
+    }
+}
+
 static void log_status(cue_led_state_t led)
 {
     uint32_t ip = network_ip();
     const uint8_t *b = (const uint8_t *)&ip;
     network_stats_t n = network_stats();
     usb_enttec_stats_t u = usb_enttec_stats();
-    ESP_LOGI(TAG, "state=%s ip=%u.%u.%u.%u dmx_frames=%lu dmx_errors=%lu", cue_led_state_name(led), b[0], b[1], b[2],
-             b[3], (unsigned long)dmx_output_frames(), (unsigned long)dmx_output_errors());
+    ESP_LOGI(TAG, "uptime=%llus state=%s ip=%u.%u.%u.%u dmx_frames=%lu dmx_errors=%lu",
+             (unsigned long long)(shared_now_ms() / 1000u), cue_led_state_name(led), b[0], b[1], b[2], b[3],
+             (unsigned long)dmx_output_frames(), (unsigned long)dmx_output_errors());
     ESP_LOGI(TAG, "usb: msgs=%lu bad=%lu skipped=%lu dmx=%lu replies=%lu reply_fail=%lu", (unsigned long)u.frames_ok,
              (unsigned long)u.frames_bad, (unsigned long)u.bytes_skipped, (unsigned long)u.dmx_frames,
              (unsigned long)u.replies, (unsigned long)u.reply_failures);
@@ -52,7 +84,8 @@ void app_main(void)
         esp_log_level_set(tags[i], ESP_LOG_INFO);
     }
 
-    ESP_LOGI(TAG, "Cue DMX dongle firmware %d.%d on %s", CUE_FW_VERSION_MAJOR, CUE_FW_VERSION_MINOR, BOARD_NAME);
+    ESP_LOGI(TAG, "Cue DMX dongle firmware %d.%d on %s, reset reason %s", CUE_FW_VERSION_MAJOR, CUE_FW_VERSION_MINOR,
+             BOARD_NAME, reset_reason_name(esp_reset_reason()));
 
     /* Without shared state or the DMX output there is nothing useful to do:
      * abort and let the system reboot. */
@@ -98,7 +131,7 @@ void app_main(void)
     cue_rgb_t last_color = {1, 2, 3};
     TickType_t last_log = 0;
     for (;;) {
-        uint32_t now = shared_now_ms();
+        uint32_t now = (uint32_t)shared_now_ms(); /* only drives the LED blink phase */
         cue_led_state_t state = cue_led_select(shared_link(), shared_owner());
         if (state != last_state) {
             ESP_LOGI(TAG, "status: %s", cue_led_state_name(state));
