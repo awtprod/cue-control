@@ -28,10 +28,18 @@ describe('ShowSession', () => {
   beforeEach(() => vi.useFakeTimers())
   afterEach(() => vi.useRealTimers())
 
-  it('applies edits locally at once and sends one debounced replace', async () => {
+  it('sends one-off edits at once', async () => {
     const { session, sent } = setup()
-    session.edit(rename('A'))
-    session.edit(rename('B'))
+    session.edit(rename('Typed'))
+    expect(sent).toHaveLength(1)
+    await session.flush()
+    expect(session.store.get().pending).toBe(false)
+  })
+
+  it('applies dragged edits locally at once and sends one debounced replace', async () => {
+    const { session, sent } = setup()
+    session.edit(rename('A'), 'drag')
+    session.edit(rename('B'), 'drag')
     expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('B')
     expect(session.store.get().pending).toBe(true)
     expect(sent).toHaveLength(0)
@@ -45,7 +53,7 @@ describe('ShowSession', () => {
   it('flush sends pending edits immediately and waits for main', async () => {
     let resolve: (r: ReplaceResult) => void = () => undefined
     const { session, sent } = setup(() => new Promise<ReplaceResult>((r) => (resolve = r)))
-    session.edit(rename('Now'))
+    session.edit(rename('Now'), 'drag')
     let flushed = false
     const p = session.flush().then(() => (flushed = true))
     expect(sent).toHaveLength(1)

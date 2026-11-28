@@ -541,7 +541,7 @@ legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 .setup-show { max-width: 520px; }
 .setup-show .with-unit .field { width: 100px; }
 
-.dialog.monitor { position: fixed; inset: 172px 16px auto auto; margin: 0; width: min(640px, 92vw); max-height: 70vh; z-index: 40; display: none; }
+.dialog.monitor { position: fixed; inset: 172px 16px auto auto; margin: 0; width: min(600px, 56vw); max-height: 70vh; z-index: 40; display: none; }
 .dialog.monitor[open] { display: flex; flex-direction: column; }
 .dialog.monitor .dialog-body { display: flex; flex-direction: column; gap: 10px; }
 .fixture-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; }
@@ -580,10 +580,13 @@ legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 .mode-show .inst-actions button { font-size: 15px; padding: 7px 10px; }
 .mode-show .panel-head h2 { font-size: 17px; }
 .splitter-gap { background: var(--line); width: 1px; justify-self: center; }
-.mode-show .col-head, .mode-show .cue-row { grid-template-columns: 16px 44px 64px 34px minmax(160px, 1fr) 124px 0 180px 46px; }
+@container (min-width: 700px) {
+  .mode-show .col-head, .mode-show .cue-row { grid-template-columns: 16px 44px 64px 34px minmax(160px, 1fr) 124px 0 180px 46px; }
+  .mode-show .live-top { font-size: 14.5px; }
+}
 .mode-show .cell.target, .mode-show .col-head .target { visibility: hidden; padding: 0; overflow: hidden; }
 .mode-show .type-word, .mode-show .col-head .type { font-size: 0; }
-.mode-show .live-top { font-size: 14.5px; }
+
 
 @media (max-width: 1250px) {
   .file-path { display: none; }

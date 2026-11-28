@@ -90,26 +90,30 @@ export class ShowSession {
     return this.show !== this.acked
   }
 
-  /** Apply an edit. Edits with the same `key` in quick succession merge into one undo step. */
+  /**
+   * Apply an edit. Edits with a `key` (fader and handle drags) merge into one undo step and reach
+   * main debounced; one-off edits are sent at once, so closing the window right after typing a
+   * value cannot outrun them.
+   */
   edit(fn: (show: Show) => Show, key?: string): boolean {
     const s = this.store.get()
     const next = fn(s.show)
     if (next === s.show) return false
-    this.setHistory(commit(s.history, next, { key: key ?? null, now: this.deps.now() }))
+    this.setHistory(commit(s.history, next, { key: key ?? null, now: this.deps.now() }), key === undefined)
     return true
   }
 
   undo(): boolean {
     const h = this.store.get().history
     if (!canUndo(h)) return false
-    this.setHistory(undo(h))
+    this.setHistory(undo(h), true)
     return true
   }
 
   redo(): boolean {
     const h = this.store.get().history
     if (!canRedo(h)) return false
-    this.setHistory(redo(h))
+    this.setHistory(redo(h), true)
     return true
   }
 
@@ -173,10 +177,16 @@ export class ShowSession {
     this.patch({ syncError: null })
   }
 
-  private setHistory(history: History<Show>): void {
+  private setHistory(history: History<Show>, immediate = false): void {
     const s = this.store.get()
     this.store.set(this.derive(history, { filePath: s.filePath, mainDirty: s.mainDirty, syncError: s.syncError }))
-    this.schedule()
+    if (immediate) {
+      if (this.timer !== null) this.deps.clearTimer(this.timer)
+      this.timer = null
+      this.send()
+    } else {
+      this.schedule()
+    }
   }
 
   private schedule(): void {

@@ -155,21 +155,31 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [c])
 
-  // Never lose an edit on close: flush when the pointer heads for the title bar or the window loses
-  // focus, and hold the close once if something is still pending.
+  // Never lose an edit on close. Drag and nudge edits are debounced; they are sent as soon as the
+  // pointer or key is released, when the pointer leaves for the title bar, or the window loses focus.
+  // If a close still catches one in flight, hold the close once and send it: closing again then
+  // gets main's Save / Don't Save question. (A renderer-side window.close() would skip that question,
+  // so the operator closes again instead.)
   useEffect(() => {
-    const flush = () => void c.session.flush()
+    const flush = () => {
+      if (c.session.hasUnsent()) void c.session.flush()
+    }
     const beforeUnload = (e: BeforeUnloadEvent) => {
       if (!c.session.hasUnsent()) return
+      // Electron cancels a close when beforeunload sets a return value (it shows no dialog).
       e.preventDefault()
-      e.returnValue = ''
-      void c.session.flush().then(() => window.close())
+      ;(e as { returnValue: unknown }).returnValue = false
+      void c.session.flush().then(() => c.toast('Your last change was still being applied, so the window stayed open. Close again to quit.'))
     }
     document.documentElement.addEventListener('mouseleave', flush)
+    window.addEventListener('pointerup', flush)
+    window.addEventListener('keyup', flush)
     window.addEventListener('blur', flush)
     window.addEventListener('beforeunload', beforeUnload)
     return () => {
       document.documentElement.removeEventListener('mouseleave', flush)
+      window.removeEventListener('pointerup', flush)
+      window.removeEventListener('keyup', flush)
       window.removeEventListener('blur', flush)
       window.removeEventListener('beforeunload', beforeUnload)
     }
