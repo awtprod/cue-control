@@ -158,7 +158,10 @@ export class Controller {
           const r = await this.api.invoke('media.check')
           const missing: Record<string, string> = {}
           for (const m of r.missing) missing[m.cueId] = m.path
-          this.ui.set((u) => ({ ...u, missingMedia: missing }))
+          // Same result: change nothing (no re-render in the middle of, say, a drag).
+          const before = this.ui.get().missingMedia
+          const same = Object.keys(before).length === Object.keys(missing).length && Object.entries(missing).every(([k, v]) => Object.hasOwn(before, k) && before[k] === v)
+          if (!same) this.ui.set((u) => ({ ...u, missingMedia: missing }))
         } catch (err) {
           this.error(`Could not check the media files: ${message(err)}`)
           return
