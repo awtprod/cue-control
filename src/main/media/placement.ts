@@ -1,10 +1,13 @@
 // Where an output window goes (DESIGN.md 3 VideoOutput). Pure, so it is unit tested without Electron.
 //
 // - The display: `displayId` when that display is connected; the primary display when `displayId`
-//   is null, or (with a warning) when the chosen display is not connected.
+//   is null.
 // - `fullscreen: true`: frameless fullscreen on that display.
 // - `fullscreen: false`: a normal resizable 16:9 window, centred on that display's work area
 //   (several such windows cascade).
+// - A `displayId` that is not connected: a normal WINDOW on the primary display, even when
+//   `fullscreen` is true (an output never goes fullscreen over the operator's screen by surprise),
+//   flagged so main logs a warning. When the display appears, the output moves to it as configured.
 
 import type { VideoOutput } from '../../shared/schema'
 
@@ -35,7 +38,7 @@ export function placeOutput(output: Pick<VideoOutput, 'displayId' | 'fullscreen'
   const chosen = output.displayId === null ? undefined : displays.find((d) => d.id === output.displayId)
   const missingDisplayId = output.displayId !== null && chosen === undefined ? output.displayId : null
   const display = chosen ?? displays.find((d) => d.primary) ?? displays[0] ?? NO_DISPLAY
-  if (output.fullscreen) return { mode: 'fullscreen', displayId: display.id, bounds: { ...display.bounds }, missingDisplayId }
+  if (output.fullscreen && missingDisplayId === null) return { mode: 'fullscreen', displayId: display.id, bounds: { ...display.bounds }, missingDisplayId }
   const area = display.workArea
   const width = Math.max(320, Math.min(PREVIEW_MAX_WIDTH, Math.round(area.width / 2)))
   const height = Math.round((width * 9) / 16)

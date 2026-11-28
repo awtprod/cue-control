@@ -73,12 +73,31 @@ describe('media router: windows', () => {
     expect(o2.kind === 'output' && o2.placement).toEqual({ mode: 'fullscreen', displayId: 2, bounds: second.bounds, missingDisplayId: null })
   })
 
-  it('a display that is not connected falls back to the primary display, with a warning', () => {
+  it('a fullscreen output whose display is not connected is a window on the primary (warned), and goes fullscreen there when the display appears', () => {
     displays = [primary]
     router.start()
-    const o2 = win(outputKey('o2')).spec
-    expect(o2.kind === 'output' && o2.placement).toMatchObject({ mode: 'fullscreen', displayId: 1, missingDisplayId: 2 })
+    readyAll()
+    const first = win(outputKey('o2'))
+    expect(first.spec.kind === 'output' && first.spec.placement).toMatchObject({ mode: 'windowed', displayId: 1, missingDisplayId: 2 })
     expect(log.lines.some((l) => l.startsWith('warn display 2'))).toBe(true)
+    // The display is plugged in (display-added -> reconcile). Idle: recreated frameless, fullscreen on it.
+    displays = [primary, second]
+    router.reconcile()
+    expect(first.closed).toBe(true)
+    const again = win(outputKey('o2'))
+    expect(again.spec.kind === 'output' && again.spec.placement).toEqual({ mode: 'fullscreen', displayId: 2, bounds: second.bounds, missingDisplayId: null })
+  })
+
+  it('a busy output moves to its display in place when the display appears', () => {
+    displays = [primary]
+    router.start()
+    readyAll()
+    router.handle(play(videoCue('o2', 'v2'), 'busy'))
+    const w = win(outputKey('o2'))
+    displays = [primary, second]
+    router.reconcile()
+    expect(w.closed).toBe(false)
+    expect(w.placements).toEqual([{ mode: 'fullscreen', displayId: 2, bounds: second.bounds, missingDisplayId: null }])
   })
 
   it('reconcile adds, removes and edits outputs without touching unaffected windows', () => {

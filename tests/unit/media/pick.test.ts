@@ -147,9 +147,19 @@ describe('output placement (item 11)', () => {
     expect(placeOutput({ displayId: null, fullscreen: false }, both, 1).bounds.x).toBeGreaterThan(onPrimary.bounds.x) // cascade
   })
 
-  it('a display that is not connected falls back to the primary, flagged for a warning, keeping the mode', () => {
-    expect(placeOutput({ displayId: 9, fullscreen: true }, [primary])).toEqual({ mode: 'fullscreen', displayId: 1, bounds: primary.bounds, missingDisplayId: 9 })
+  it('a display that is not connected: a normal window on the primary, never fullscreen over it, flagged for a warning', () => {
+    const fs = placeOutput({ displayId: 9, fullscreen: true }, [primary])
+    expect(fs).toMatchObject({ mode: 'windowed', displayId: 1, missingDisplayId: 9 })
+    expect(fs.bounds.width).toBeLessThan(primary.bounds.width)
+    expect(fs.bounds.width / fs.bounds.height).toBeCloseTo(16 / 9, 2)
     expect(placeOutput({ displayId: 9, fullscreen: false }, [primary])).toMatchObject({ mode: 'windowed', displayId: 1, missingDisplayId: 9 })
+  })
+
+  it('when the missing display appears, the output goes to it as configured', () => {
+    const before = placeOutput({ displayId: 7, fullscreen: true }, [primary])
+    const after = placeOutput({ displayId: 7, fullscreen: true }, both)
+    expect(after).toEqual({ mode: 'fullscreen', displayId: 7, bounds: side.bounds, missingDisplayId: null })
+    expect(samePlacement(before, after)).toBe(false)
   })
 
   it('a window that stays windowed on the same display is left alone; a display or mode change is not', () => {

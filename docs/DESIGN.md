@@ -135,9 +135,11 @@ interface LookEntry {
 type Cue = AudioCue | VideoCue | LightCue
 
 interface VideoOutput { id: string; name: string; displayId: number | null; fullscreen: boolean }
-// displayId: null = the primary display; set = that display, or the primary display (with a
-// logged warning) while it is not connected. fullscreen: true = frameless fullscreen on that
-// display; false = a normal resizable 16:9 window on it.
+// displayId: null = the primary display; set = that display. fullscreen: true = frameless
+// fullscreen on that display; false = a normal resizable 16:9 window on it. A set displayId that is
+// not connected = a normal resizable 16:9 window on the primary display, even when fullscreen is
+// true (never fullscreen over the operator's screen by surprise), with a logged warning; when the
+// display appears, the output moves to it as configured.
 
 type DmxOutput =
   | { id: string; name: string; kind: 'artnet'; host: string; universe: number       // port-address 0..32767, host may be broadcast
@@ -471,7 +473,8 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - A player window that crashes, is closed, reloads, or stays unresponsive for 4 s reports `error`
   for what it was playing and is recreated. A video or image that has not shown its first frame
   `FIRST_FRAME_TIMEOUT_MS` (3 s, `src/shared/mediaTiming.ts`) after `play` fails with `error`:
-  shorter than the engine's handoff safety window (`HANDOFF_SAFETY_MS`, 5 s, same file), so a B
+  shorter than the engine's handoff safety window (`HANDOFF_SAFETY_MS`, 5 s, same file, which the
+  engine imports), so a B
   that never appears lets A fade by its own rule instead of being cut under it.
 
 Permissions (one policy, installed on every session): only the **main frame** of one of our own

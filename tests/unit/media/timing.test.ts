@@ -7,7 +7,7 @@ import { HANDOFF_SAFETY_MS as ENGINE_HANDOFF_SAFETY_MS } from '../../../src/main
 import { FIRST_FRAME_TIMEOUT_MS, HANDOFF_SAFETY_MS } from '../../../src/shared/mediaTiming'
 
 describe('media timing', () => {
-  it('the first-frame timeout is shorter than the handoff safety window, which matches the engine', () => {
+  it('the first-frame timeout is shorter than the handoff safety window, which is the engine\'s own (one constant)', () => {
     expect(ENGINE_HANDOFF_SAFETY_MS).toBe(HANDOFF_SAFETY_MS)
     expect(FIRST_FRAME_TIMEOUT_MS).toBeLessThanOrEqual(HANDOFF_SAFETY_MS - 1_000)
   })
@@ -16,5 +16,11 @@ describe('media timing', () => {
     const src = readFileSync(join(__dirname, '../../../src/renderer/output/domLayer.ts'), 'utf8')
     expect(src).toMatch(/import \{ FIRST_FRAME_TIMEOUT_MS \} from '\.\.\/\.\.\/shared\/mediaTiming'/)
     expect(src).not.toMatch(/FIRST_FRAME_TIMEOUT_MS\s*=/)
+  })
+
+  it('the engine has no local copy of the handoff window', () => {
+    const src = readFileSync(join(__dirname, '../../../src/main/engine/engine.ts'), 'utf8')
+    expect(src).toMatch(/import \{ HANDOFF_SAFETY_MS \} from '\.\.\/\.\.\/shared\/mediaTiming'/)
+    expect(src).not.toMatch(/HANDOFF_SAFETY_MS\s*=/)
   })
 })

@@ -537,7 +537,7 @@ export class MediaRouter {
     if (this.warnedMissing.get(output.id) === missing) return
     this.warnedMissing.set(output.id, missing)
     if (missing !== null) {
-      this.deps.log.warn(`display ${missing} for output "${output.name}" is not connected; using the primary display`)
+      this.deps.log.warn(`display ${missing} for output "${output.name}" is not connected; showing it as a window on the primary display until it is`)
     }
   }
 
