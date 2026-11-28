@@ -205,7 +205,11 @@ A **step** is a cue whose trigger is `go` plus every following cue up to the nex
 - `fire(cueId)` fires any cue (and its followers) without moving the playhead. Many cues may run at
   once, of the same or different types; there is no limit and no implicit stopping other than
   release rules.
-- Firing a cue that already has a live instance restarts it (the old instance is cut).
+- Firing a cue that already has a live instance restarts it. Audio and video: the old instance is
+  cut. Light: when the new instance starts it takes over the old one's fixtures like any takeover
+  (4.5, through the floor, so nothing jumps), whatever the old one's release rule; fixtures the
+  old instance still has after that (the look was edited meanwhile) fade with its own fade-out.
+  A pending pre-wait of the old instance is simply cancelled.
 - A second GO inside `goDebounceMs` is ignored.
 - The first cue of a scene always starts a step, whatever its trigger ("previous" never reaches
   into another scene). A step whose GO cue is disabled is skipped by GO; `fire()` still runs it.
@@ -219,7 +223,7 @@ A **step** is a cue whose trigger is `go` plus every following cue up to the nex
 - A **launch** is one GO or one `fire()` together with every follower it chains (with-previous,
   after-previous, and their pre-waits). Audio and video instances of the same launch never replace
   each other (4.5); light takeover is not limited by launches.
-- Restarting a live cue does not count as it finishing: the cut instance does not trigger its
+- Restarting a live cue does not count as it finishing: the old instance never triggers its
   `after-previous` follower (the new instance will, when it finishes).
 - Every command (`go`, `fire`, `release`, ...) is stamped with the injected clock and first brings
   the engine up to that time. Transitions are processed at their exact due time in time order, so
@@ -268,9 +272,9 @@ the natural end or the release.
 - A release or stop while the instance is still in `prewait` cancels it: it never starts and it
   does **not** trigger its `after-previous` follower (the operator moved on). Disabled cues still
   chain as before. A release while already fading out is ignored.
-- `stopAll()` first turns every held fixture or layer (4.5) into the panic fade from its held
-  level, then fades the instances' own envelopes, so processing order can never turn a hold into a
-  cut.
+- `stopAll()` first turns every held layer-0 video (4.5) into the panic fade from its held level,
+  then fades the instances' own envelopes (light floors fade with their cue), so processing order
+  can never turn a hold into a cut.
 - When a release fade would end after the cue's natural end, the natural end still cuts it.
 
 "Starts" in these rules means the moment the cue leaves `prewait`.
@@ -282,37 +286,53 @@ cue B starts and replaces cue A:
 
 - **Slots.** Audio: one slot for all audio cues with `release: replaced`. Video: one slot per
   `outputId + layer`. Light: per fixture.
-- **Light: per-fixture takeover (tracking).** When light cue B starts, every older live light
-  instance A with `release: replaced` hands over exactly the fixtures B sets: on each such fixture
-  A holds its level until B's fade-in completes, then drops it. If B is released or stopped before
-  it reaches full, A's held fixtures start A's own fade-out from the held level at that moment (no
-  jump). Fixtures A sets that B does not set are **unaffected**: A stays live on them. A light
-  instance finishes when it has no fixtures left, so a cue whose every fixture was taken over ends,
-  and an empty look ends at once. A light cue therefore fades with its own `fadeOutMs` only through
-  its other endings: duration, next-go, scene-change, cue-start, manual release, stopAll. Takeover
+- **Light: per-fixture takeover with a floor (tracking).** When light cue C starts, for each
+  fixture f that C sets, C takes f over from every older live light instance it replaces there:
+  those with `release: replaced` whose own envelope is not already fading out, and any earlier
+  instance of the same cue (a restart, 4.1). Everything underneath C on f at that instant (the
+  replaced instances and any other layers below C, including frozen floors) collapses into one
+  frozen **floor** value for f (intensity, colour and CCT as mixed), held directly under C. The
+  floor is computed by the same stacking and mixing as the live frame (4.6: start time, then firing
+  order), so it always equals what was on stage at that instant. The
+  replaced instances lose f immediately; an instance left with no fixtures finishes (an empty look
+  finishes at once). The floor is dropped when C's fade-in completes. If C is released (or faded
+  by stopAll, or reaches its own natural fade-out) before reaching full, the floor fades out
+  together with C, over C's fade-out time and curve; if C is cut, the floor is cut. Whenever C's
+  fade-out is restarted (stopAll shortening a longer fade), the floor continues from its current
+  weight, exactly as C's own level continues from its current level. No floor is
+  made when C replaces nothing on f or when C's fade-in is 0. Fixtures an older instance sets that
+  C does not set are **unaffected**: it stays live on them, and releasing it later fades only the
+  fixtures it still owns. A light cue therefore fades with its own `fadeOutMs` only through its
+  other endings: duration, next-go, scene-change, cue-start, manual release, stopAll. Takeover
   applies between any two light instances, including two from the same GO: the later-started one
-  wins the shared fixtures and the earlier one keeps the rest.
+  wins the shared fixtures and the earlier one keeps the rest. Because a replaced instance gives
+  fixtures up at once and each cue holds at most one floor per fixture, the number of live light
+  instances stays bounded however many cues are fired.
 - **Video, layer 0.** A holds underneath B. B's `play` lists A in `replaces`; the output window
   owns the handoff (section 5): it freezes A at its current opacity, keeps it under B, and removes
   it once B's fade-in has completed and B's first frame has been presented, then reports `stopped`
   for A. The engine does not cut A when B reaches full. It waits for that `stopped`, and only
   sends `stop` for A if none arrives within B's `fadeInMs` + 5000 ms. If B is released or stopped
   before reaching full, the engine sends A a `fade-out` with A's own fade and the player cancels
-  the pending handoff. A 0 ms cut is therefore `play B` (with `replaces`) alone, never `play B`
+  the pending handoff. While A is held or in the handoff, its own natural end, natural fade-out
+  and `ended` events are ignored: it leaves only through the player's `stopped`, the safety
+  `stop`, or that early-exit fade-out. A 0 ms cut is therefore `play B` (with `replaces`) alone, never `play B`
   followed by `stop A` in the same flush.
 - **Video overlays (layer >= 1) and audio.** A fades out over its own `fadeOutMs` from the moment B
   starts. These are true crossfades and may overlap freely.
 - Audio and video instances of the same launch (4.1) never replace each other.
-- Only started instances whose own envelope is not already fading out are replaced. An instance
-  with nothing of its own left (all fixtures held, or a held video) reports state `fading-out`.
-  Holds chain: if B is itself replaced by C while A holds under B, A's holds move to C (and appear
-  in C's `replaces`), and both drop when C reaches full.
+- Only started instances whose own envelope is not already fading out are replaced. The one
+  exception is a restart (4.1): a re-fired light cue takes over its earlier instance's fixtures even
+  while that instance is fading out. A held video
+  reports state `fading-out`. Video holds chain: if B is itself replaced by C while A holds under
+  B, A's hold moves to C (and A appears in C's `replaces`), and both go when C reaches full.
 
 ### 4.6 Light mixing
 
 Each live light cue is a layer, ordered by start time (latest on top). For each fixture, composite
-bottom to top: `value = value + (layerValue - value) * weight`, where weight is the layer's level
-(or its held level under 4.5), applied to intensity and to colour separately. The floor under all
+bottom to top: `value = value + (layerValue - value) * weight`, where weight is the layer's level,
+applied to intensity and to colour separately. A cue's floor (4.5) is a layer directly under it
+with weight 1, or its fading weight once the cue leaves before reaching full. The floor under all
 layers is intensity 0 with no colour: the lowest contributing layer's colour is taken as-is (so a
 red look fading in from black stays red), and colour blends by weight from there. A `null` colour
 is white. Two global controls apply after mixing: `lightMaster` (0..1) and `blackout`.
@@ -384,7 +404,7 @@ interface EngineStatus {
 
 `elapsedMs` is time since the trigger while in `prewait`, else time since the cue started;
 `remainingMs` is the pre-wait left, else the time until the instance is done (null if unknown).
-`level` of a light cue part-way through a replacement is its highest fixture level. Failed
+`level` of a light cue is its own envelope over the fixtures it still owns (floors are not counted). Failed
 instances are finished at once, so their failures surface in `errors` (newest last, at most 20).
 
 Status is pushed to the control window on every state change and at 10 Hz while anything is live.
@@ -421,8 +441,13 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - `show.open` reads and validates the new file first. Only if that succeeds does main `stopAll()`
   the old show and then swap; a file that fails leaves the running show untouched. `show.new`
   likewise stops the old show just before swapping.
-- A save still writing when New or Open swaps in another show finishes writing the old show's file,
-  but does not give the new show that path and does not mark it saved.
+- A save captures the show and the document generation when it is **requested**. After writing,
+  in-memory media paths are re-pointed from the store's file path at that moment (which an earlier
+  queued Save As may already have changed), never from the path captured at request time. A save still
+  writing when New or Open swaps in another show finishes writing the old show's file, but does
+  not give the new show that path and does not mark it saved. A save still queued behind another
+  when New or Open happens does not write at all; it fails with "Not saved: another show was
+  opened or created before this save could run".
 - One instance only: a second launch exits and focuses the running control window.
 - `media.command` to renderers is the engine's `MediaCommand` except that `play` also carries
   `url: string | null` (the `cue-media://` URL of the file).

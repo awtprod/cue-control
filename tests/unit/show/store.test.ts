@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAudioCue, createShow } from '../../../src/shared/defaults'
-import { serializeShow } from '../../../src/shared/load'
-import { ShowStore } from '../../../src/main/show'
+import { parseShowJson, serializeShow } from '../../../src/shared/load'
+import { SaveSupersededError, ShowStore } from '../../../src/main/show'
 
 let dir: string
 beforeEach(async () => {
@@ -156,5 +156,88 @@ describe('ShowStore', () => {
     expect(store.get()).toEqual(before)
     store.adopt(loaded)
     expect(store.path()).toBe(path)
+  })
+
+  it('two saves queued back to back, then New: the queued one never writes the new show into the old file', async () => {
+    const path = join(dir, 'old.cueshow')
+    await writeFile(path, serializeShow(createShow('Old')))
+    const writes: string[] = []
+    const gates: Array<() => void> = []
+    const store = new ShowStore(undefined, {
+      writeFile: async (target, data) => {
+        writes.push(`${target === path ? 'old' : target} <- ${(JSON.parse(data) as { name: string }).name}`)
+        await new Promise<void>((r) => gates.push(r))
+      },
+    })
+    await store.open(path)
+    const first = store.save()
+    await vi.waitFor(() => expect(writes).toHaveLength(1))
+    store.replace({ ...store.current(), name: 'Old edited' })
+    const second = store.save()
+    store.newShow('Brand new')
+    gates.shift()?.()
+    await first
+    await expect(second).rejects.toThrow(SaveSupersededError)
+    expect(writes).toEqual(['old <- Old'])
+    expect(store.path()).toBeNull()
+    expect(store.current().name).toBe('Brand new')
+  })
+
+  it('a queued save writes the show as it was when the save was requested', async () => {
+    const path = join(dir, 'old.cueshow')
+    await writeFile(path, serializeShow(createShow('Old')))
+    const writes: string[] = []
+    const gates: Array<() => void> = []
+    const store = new ShowStore(undefined, {
+      writeFile: async (_target, data) => {
+        writes.push((JSON.parse(data) as { name: string }).name)
+        await new Promise<void>((r) => gates.push(r))
+      },
+    })
+    await store.open(path)
+    store.replace({ ...store.current(), name: 'One' })
+    const first = store.save()
+    store.replace({ ...store.current(), name: 'Two' })
+    const second = store.save()
+    store.replace({ ...store.current(), name: 'Three' })
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await first
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await second
+    expect(writes).toEqual(['One', 'Two'])
+    expect(store.isDirty()).toBe(true) // 'Three' was never saved
+  })
+
+  it('two queued Save As into different folders: file and in-memory media paths both stay right, and the show is clean', async () => {
+    const { mkdir } = await import('node:fs/promises')
+    await mkdir(join(dir, 'sub'))
+    await mkdir(join(dir, 'other'))
+    const path = join(dir, 'p.cueshow')
+    await writeFile(path, serializeShow(withMedia('sub/m.wav')))
+    const gates: Array<() => void> = []
+    const store = new ShowStore(undefined, {
+      writeFile: async (target, data) => {
+        await new Promise<void>((r) => gates.push(r))
+        await writeFile(target, data)
+      },
+    })
+    await store.open(path)
+    const first = store.saveAs(join(dir, 'sub', 'q.cueshow'))
+    const second = store.saveAs(join(dir, 'other', 'r.cueshow'))
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await first
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await second
+    const mediaOf = (show: { scenes: Array<{ cues: Array<{ type: string; media?: { path: string } | null }> }> }) =>
+      show.scenes[0]?.cues[0]?.media?.path
+    expect(mediaOf(parseShowJson(await readFile(join(dir, 'sub', 'q.cueshow'), 'utf8')))).toBe('m.wav')
+    expect(mediaOf(parseShowJson(await readFile(join(dir, 'other', 'r.cueshow'), 'utf8')))).toBe(join(dir, 'sub', 'm.wav'))
+    expect(store.path()).toBe(join(dir, 'other', 'r.cueshow'))
+    expect(mediaOf(store.current())).toBe(join(dir, 'sub', 'm.wav'))
+    expect(store.isDirty()).toBe(false)
   })
 })
