@@ -20,7 +20,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Build and run
         run: firmware/test/run.sh
 
@@ -36,7 +38,9 @@ jobs:
       matrix:
         board: [waveshare_s3_eth, devkit_w5500]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
       - name: Build
         shell: bash
         run: |
@@ -52,7 +56,7 @@ jobs:
           cp "$out/cue_dmx.bin" "$out/flash_args" "$out/cue_dmx-${{ matrix.board }}-merged.bin" "$dist/"
           cp "$out/bootloader/bootloader.bin" "$dist/bootloader/"
           cp "$out/partition_table/partition-table.bin" "$dist/partition_table/"
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         with:
           name: cue-dmx-${{ matrix.board }}
           path: dist/cue-dmx-${{ matrix.board }}
