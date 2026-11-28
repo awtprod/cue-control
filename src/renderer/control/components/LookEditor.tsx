@@ -9,6 +9,7 @@ import * as E from '../model/edits'
 import { formatPercent } from '../model/format'
 import { useController, useSession } from '../state/hooks'
 import { NumberField } from './fields'
+import { FireButton } from './FireButton'
 import { colourCaps, colourModeOf, colourModes, withCct, withColourMode, type ColourMode } from '../model/lighting'
 import { Section } from './Section'
 
@@ -162,9 +163,9 @@ export function LookEditor({ cue }: { cue: LightCue }) {
         Lights not in this look keep whatever they had: looks track. Tick a light to set it here, including to zero.
       </p>
       <div className="look-actions">
-        <button type="button" className="primary-soft" onClick={() => void c.fire(cue.id)} data-testid="look-try">
+        <FireButton cueId={cue.id} className="primary-soft" testId="look-try" title="Fire this look alone, once">
           Try it
-        </button>
+        </FireButton>
         <button
           type="button"
           onClick={() => setLook(Object.fromEntries(fixtures.map((f) => [f.id, { intensity: 0, color: null, cctK: null }])))}

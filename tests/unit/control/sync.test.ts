@@ -1,9 +1,10 @@
 // Review blockers 1 and 11 and items 3, 5, 14: the working copy, main's ShowStore and the controller.
 
-import { readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ShowStore } from '../../../src/main/show'
+import { resolveMediaPath, ShowStore, toStoredMediaPath } from '../../../src/main/show'
 import * as E from '../../../src/renderer/control/model/edits'
 import { describeRejection } from '../../../src/renderer/control/model/rejection'
 import { Controller } from '../../../src/renderer/control/state/controller'
@@ -215,31 +216,74 @@ describe('undo groups a drag by pointer-down to pointer-up (item 14)', () => {
   })
 })
 
-describe('Save As keeps undo history and the selection (item 5)', () => {
-  it('adopts main’s rewritten media paths into the present and the history', async () => {
-    const replace = vi.fn(() => Promise.resolve<ReplaceResult>({ ok: true }))
-    const session = new ShowSession(stateOf(demo(), '/shows/a/demo.cueshow'), { replace })
-    session.edit(rename('Edited'))
-    session.edit((s) => E.patchTiming(s, ['cue-bows'], { fadeInMs: 3_000 }))
-    await session.flush()
-    const generation = session.generation
-    const rewrite = (s: Show) => E.remapMediaPaths(s, new Map([['media/tone.ogg', '../a/media/tone.ogg'], ['media/logo.png', '../a/media/logo.png'], ['media/test-pattern.webm', '../a/media/test-pattern.webm']]))
-    const fromMain = rewrite(structuredClone(session.show))
-    await session.fileAction('save', () => {
-      session.onShowChanged({ ...stateOf(fromMain, '/shows/b/demo.cueshow') })
-      return Promise.resolve()
-    })
-    expect(session.generation).toBe(generation) // not a reset
+describe('Save As re-points every undo entry with main’s own rule (blocker 1, item 5)', () => {
+  let tmp: string
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'cue-saveas-'))
+    mkdirSync(join(tmp, 'a', 'media'), { recursive: true })
+    mkdirSync(join(tmp, 'b'))
+    writeFileSync(join(tmp, 'a', 'media', 'logo.png'), 'x')
+  })
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }))
+
+  /** A session wired to a real ShowStore exactly as main wires it: replace, show.changed, show.mapMediaPaths. */
+  async function wired(delayReplace = false) {
+    const store = new ShowStore()
+    await store.saveAs(join(tmp, 'a', 'show.cueshow'))
+    store.replace(demo())
+    await store.save()
+    const queue: Array<() => void> = []
+    const replace = (show: Show) =>
+      delayReplace ? new Promise<ReplaceResult>((resolve) => queue.push(() => resolve(store.replace(show)))) : Promise.resolve(store.replace(show))
+    // main's handler for show.mapMediaPaths (src/main/index.ts), on main's own helpers
+    const mapMediaPaths = (paths: string[], from: string | null, to: string) =>
+      Promise.resolve(Object.fromEntries(paths.map((p) => [p, ((abs) => (abs === null ? p : toStoredMediaPath(abs, to)))(resolveMediaPath(p, from))])))
+    const session = new ShowSession(stateOf(store.current(), store.path()), { replace, mapMediaPaths })
+    store.on('changed', (state, cause, moved) => session.onShowChanged(moved ? { ...state, cause, moved } : { ...state, cause }))
+    const release = () => queue.splice(0).forEach((r) => r())
+    return { store, session, release }
+  }
+
+  const logo = (s: Show) => {
+    const c = E.findCue(s, 'cue-logo')
+    return c && c.type !== 'light' ? (c.media?.path ?? null) : null
+  }
+
+  it('a cue deleted before Save As comes back by undo pointing at the same file, and main saves that', async () => {
+    const { store, session } = await wired()
+    session.edit((s) => E.removeCues(s, ['cue-logo']))
+    expect(await session.flush()).toBe(true)
+    await store.saveAs(join(tmp, 'b', 'show.cueshow'))
+    await session.settled()
     expect(session.store.get().canUndo).toBe(true)
-    expect(session.store.get().filePath).toBe('/shows/b/demo.cueshow')
-    expect(session.inSync()).toBe(true)
-    const audio = E.findCue(session.show, 'cue-house-music')
-    expect(audio?.type === 'audio' && audio.media?.path).toBe('../a/media/tone.ogg')
     session.undo()
+    expect(await session.flush()).toBe(true)
+    const restored = logo(store.current()) as string
+    // Not "media/logo.png" next to the new file: the same file as before.
+    expect(restored).not.toBe('media/logo.png')
+    expect(resolveMediaPath(restored, store.path())).toBe(join(tmp, 'a', 'media', 'logo.png'))
+    expect(existsSync(resolveMediaPath(restored, store.path()) as string)).toBe(true)
+    // Redo entries are re-pointed too.
+    session.redo()
     session.undo()
-    const older = E.findCue(session.show, 'cue-house-music')
-    expect(older?.name).toBe('House music')
-    expect(older?.type === 'audio' && older.media?.path).toBe('../a/media/tone.ogg')
+    expect(logo(session.show)).toBe(restored)
+  })
+
+  it('a Save As echo arriving while one of our replaces is in flight still ends with every path re-pointed', async () => {
+    const { store, session, release } = await wired(true)
+    session.edit((s) => E.updateCue(s, 'cue-logo', (c) => ({ ...c, name: 'Logo (edited)' })))
+    // The edit is in flight (old relative paths) when main saves into another folder.
+    const save = store.saveAs(join(tmp, 'b', 'show.cueshow'))
+    await save
+    release() // main now applies the late replace, with the old relative path
+    await new Promise((r) => setTimeout(r, 0))
+    release() // ... and the session's corrected replace
+    await session.settled()
+    release()
+    expect(await session.flush()).toBe(true)
+    expect(E.findCue(store.current(), 'cue-logo')?.name).toBe('Logo (edited)')
+    expect(resolveMediaPath(logo(store.current()) as string, store.path())).toBe(join(tmp, 'a', 'media', 'logo.png'))
+    expect(resolveMediaPath(logo(session.show) as string, store.path())).toBe(join(tmp, 'a', 'media', 'logo.png'))
   })
 })
 

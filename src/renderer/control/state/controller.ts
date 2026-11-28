@@ -3,7 +3,8 @@
 
 import type { EngineStatus } from '../../../shared/engine'
 import { errorMessage } from '../../../shared/errorMessage'
-import type { CueApi, ShowState } from '../../../shared/ipc'
+import type { CueApi, MenuCommand, ShowState } from '../../../shared/ipc'
+import { isTyping } from '../shortcuts'
 import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
 import { copyCues, pasteCues } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
@@ -37,7 +38,10 @@ export class Controller {
     initial: ShowState,
   ) {
     this.frames = createFrameFeed(api)
-    this.session = new ShowSession(initial, { replace: (show) => api.invoke('show.replace', show) })
+    this.session = new ShowSession(initial, {
+      replace: (show) => api.invoke('show.replace', show),
+      mapMediaPaths: (paths, from, to) => api.invoke('show.mapMediaPaths', { paths, from, to }),
+    })
     this.ui.set((u) => ({ ...u, sceneId: initial.show.scenes[0]?.id ?? null }))
   }
 
@@ -52,13 +56,18 @@ export class Controller {
       this.api.on('show.dirty', ({ dirty }) => this.session.onDirty(dirty)),
       // Main is deciding whether closing needs Save / Don't Save: send pending edits first.
       this.api.on('show.flushRequest', ({ requestId }) => {
+        // A half-typed field counts: commit it first, as Ctrl+S does.
+        this.commitTyping()
         void this.session.flush().then(
           (inSync) => this.api.send('show.flushed', { requestId, unapplied: !inSync && this.session.store.get().blocked }),
           () => this.api.send('show.flushed', { requestId, unapplied: this.session.store.get().blocked }),
         )
       }),
       this.api.on('engine.status', (s) => this.onStatus(s)),
+      this.api.on('menu.command', ({ command }) => this.runMenu(command)),
+      this.reportPending(),
     ]
+    void this.checkMedia()
     this.api.invoke('transport.status').then(
       (s) => this.onStatus(s),
       (err: unknown) => this.error(`Could not read the engine status: ${message(err)}`),
@@ -66,7 +75,105 @@ export class Controller {
     return () => offs.forEach((off) => off())
   }
 
+  /** Tell main whether this window holds unsent or rejected edits, so a clean close needs no round trip. */
+  private reportPending(): () => void {
+    let last = ''
+    const send = () => {
+      const st = this.session.store.get()
+      // A text field being typed in holds an edit too: closing must ask this window first.
+      const state = { pending: st.pending || this.typing, unapplied: st.blocked }
+      const key = `${state.pending}:${state.unapplied}`
+      if (key === last) return
+      last = key
+      this.api.send('show.pending', state)
+    }
+    send()
+    this.resendPending = send
+    return this.session.store.subscribe(send)
+  }
+
+  private typing = false
+  private resendPending: () => void = () => undefined
+
+  /** A text field gained or lost the keyboard (the window reports it as pending while typing). */
+  setTyping(typing: boolean): void {
+    if (this.typing === typing) return
+    this.typing = typing
+    this.resendPending()
+  }
+
+  /** Blur the text field the operator is typing in, so it commits (DraftInput and Notes commit on blur). */
+  commitTyping(): void {
+    const el = (globalThis as { document?: { activeElement?: unknown } }).document?.activeElement
+    if (isTyping(el as EventTarget | null)) (el as { blur(): void }).blur()
+  }
+
+  /** The application menu, through the same handlers as the buttons. */
+  runMenu(command: MenuCommand): void {
+    const typing = isTyping(((globalThis as { document?: { activeElement?: unknown } }).document?.activeElement ?? null))
+    switch (command) {
+      case 'new':
+        this.commitTyping()
+        void this.newShow()
+        return
+      case 'open':
+        this.commitTyping()
+        void this.openShow()
+        return
+      case 'save':
+      case 'saveAs':
+        this.commitTyping()
+        void this.save(command === 'saveAs')
+        return
+      case 'undo':
+      case 'redo':
+        // In a text field the menu's Undo is the field's own undo.
+        if (typing) (globalThis as { document?: { execCommand(c: string): boolean } }).document?.execCommand(command)
+        else if (command === 'undo') this.undo()
+        else this.redo()
+        return
+      case 'shortcuts':
+        this.openDialog('shortcuts')
+        return
+    }
+  }
+
+  private checking: Promise<void> | null = null
+  private checkAgain = false
+
+  /**
+   * Ask main which media files of the show cannot be read (media.check), so a missing file shows
+   * before the show. Runs once at a time; a request while one runs schedules one more.
+   */
+  checkMedia(): Promise<void> {
+    if (this.checking) {
+      this.checkAgain = true
+      return this.checking
+    }
+    const run = async () => {
+      do {
+        this.checkAgain = false
+        if (!(await this.session.flush())) return
+        try {
+          const r = await this.api.invoke('media.check')
+          const missing: Record<string, string> = {}
+          for (const m of r.missing) missing[m.cueId] = m.path
+          this.ui.set((u) => ({ ...u, missingMedia: missing }))
+        } catch (err) {
+          this.error(`Could not check the media files: ${message(err)}`)
+          return
+        }
+      } while (this.checkAgain)
+    }
+    const p = run().finally(() => {
+      this.checking = null
+    })
+    this.checking = p
+    return p
+  }
+
   private afterReset(): void {
+    void this.checkMedia()
     const show = this.session.show
     const playScene = this.status.get().status?.playhead?.sceneId ?? null
     const sceneId = show.scenes.some((s) => s.id === playScene) ? playScene : (show.scenes[0]?.id ?? null)
@@ -535,7 +642,10 @@ export class Controller {
       return
     }
     void this.pick(mediaKind ?? type).then((r) => {
-      if (r.ok && r.ref !== null) this.insertCue(type, r.ref)
+      if (r.ok && r.ref !== null) {
+        this.insertCue(type, r.ref)
+        void this.checkMedia()
+      }
       else if (!r.ok) this.insertCue(type, null) // the picker failed: still add the cue, the message says why
     })
   }
@@ -560,6 +670,8 @@ export class Controller {
 
   /** The native picker through main (media.pick), with its probe. Never throws. */
   private async pick(kind: MediaKind): Promise<{ ok: true; ref: MediaRef | null } | { ok: false }> {
+    // A picked path is stored relative to the show file as it is now: wait for a Save As re-pointing.
+    await this.session.settled()
     try {
       const ref = await this.api.invoke('media.pick', { kind })
       if (ref !== null && ref.kind !== 'image' && ref.durationMs === null) {
@@ -579,7 +691,7 @@ export class Controller {
   }
 
   setMedia(cueId: string, ref: MediaRef): void {
-    this.edit((s) => E.updateCue(s, cueId, (c) => E.withMedia(c, ref)))
+    if (this.edit((s) => E.updateCue(s, cueId, (c) => E.withMedia(c, ref)))) void this.checkMedia()
   }
 
   deleteSelection(): void {

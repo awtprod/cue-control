@@ -47,6 +47,8 @@ export interface UiState {
    * cue plays, or its file is replaced. (Main has no way to report a missing file before it plays.)
    */
   fileProblems: Readonly<Record<string, { path: string; message: string }>>
+  /** cueId -> stored path, for media files main found unreadable (media.check). */
+  missingMedia: Readonly<Record<string, string>>
 }
 
 export const DEFAULT_LAYOUT: Layout = { sidebar: 200, inspector: 400, dock: 170 }
@@ -87,6 +89,7 @@ export function createUiStore() {
     layout: loadLayout(),
     renamingSceneId: null,
     fileProblems: {},
+    missingMedia: {},
   })
 }
 

@@ -284,26 +284,6 @@ export function updateList<T extends { id: string }>(list: readonly T[], id: str
 
 // ---------- media paths ----------
 
-/**
- * How main re-pointed media paths between two versions of the same show (Save As into another
- * folder). Pairs cues by id. Returns null when the two disagree in a way a path map cannot explain.
- */
-export function mediaPathMap(before: Show, after: Show): Map<string, string> | null {
-  const afterCues = new Map<string, Cue>()
-  for (const s of after.scenes) for (const c of s.cues) afterCues.set(c.id, c)
-  const map = new Map<string, string>()
-  for (const s of before.scenes)
-    for (const c of s.cues) {
-      const a = afterCues.get(c.id)
-      if (!a || c.type === 'light' || a.type === 'light' || !c.media || !a.media) continue
-      const known = map.get(c.media.path)
-      if (known !== undefined && known !== a.media.path) return null
-      map.set(c.media.path, a.media.path)
-    }
-  for (const [from, to] of [...map]) if (from === to) map.delete(from)
-  return map
-}
-
 /** Re-point media paths through a map; untouched scenes and cues keep their identity. */
 export function remapMediaPaths(show: Show, map: ReadonlyMap<string, string>): Show {
   if (map.size === 0) return show

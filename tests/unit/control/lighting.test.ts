@@ -3,7 +3,8 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildPatch } from '../../../src/main/lighting/patch'
+import { buildPatch, CCT_COOL_K, CCT_DEFAULT_K, CCT_WARM_K } from '../../../src/main/lighting/patch'
+import { CCT_CHANNEL_COOL_K, CCT_CHANNEL_DEFAULT_K, CCT_CHANNEL_WARM_K } from '../../../src/shared/cct'
 import { CCT_CHANNEL_MAX_K, CCT_CHANNEL_MIN_K, colourCaps, colourModeOf, colourModes, describeHealth, describeTest, fixturePatchProblems, withCct, withColourMode } from '../../../src/renderer/control/model/lighting'
 import type { OutputHealth } from '../../../src/shared/ipc'
 import { parseShowJson } from '../../../src/shared/load'
@@ -19,6 +20,10 @@ describe('output health in plain words', () => {
     expect(describeHealth(undefined)).toEqual({ tone: 'unknown', text: 'No live status yet' })
     expect(describeHealth(h('opening'))).toEqual({ tone: 'busy', text: 'Starting…' })
     expect(describeHealth(h('ok'))).toEqual({ tone: 'ok', text: 'Working' })
+    // A network output only knows it sent the packet (item 10).
+    expect(describeHealth(h('ok'), 'artnet')).toEqual({ tone: 'ok', text: 'Sending' })
+    expect(describeHealth(h('ok'), 'sacn')).toEqual({ tone: 'ok', text: 'Sending' })
+    expect(describeHealth(h('ok'), 'enttec-pro')).toEqual({ tone: 'ok', text: 'Working' })
     expect(describeHealth(h('failing', 'send ENETUNREACH 10.0.0.9:6454'))).toEqual({ tone: 'bad', text: 'Not reachable, still sending: send ENETUNREACH 10.0.0.9:6454' })
     expect(describeHealth(h('retrying', 'port not found', 4_200))).toEqual({ tone: 'bad', text: 'Retrying in 5 s: port not found' })
     expect(describeHealth(h('retrying', null, 300)).text).toBe('Retrying in 1 s')
@@ -73,7 +78,9 @@ describe('colour and white temperature follow what each fixture can show (DESIGN
 
   it('a CCT channel covers exactly 2700–6500 K; RGB fixtures offer colour or temperature; Bluetooth both; dimmers neither', () => {
     expect(colourCaps(show, dmx('dimmer-cct'))).toMatchObject({ colour: false, cct: { min: 2_700, max: 6_500 } })
-    expect([CCT_CHANNEL_MIN_K, CCT_CHANNEL_MAX_K]).toEqual([2_700, 6_500])
+    // The editor's range is the encoder's own (src/main/lighting/patch.ts), through src/shared/cct.ts.
+    expect([CCT_CHANNEL_MIN_K, CCT_CHANNEL_MAX_K]).toEqual([CCT_WARM_K, CCT_COOL_K])
+    expect([CCT_CHANNEL_WARM_K, CCT_CHANNEL_COOL_K, CCT_CHANNEL_DEFAULT_K]).toEqual([CCT_WARM_K, CCT_COOL_K, CCT_DEFAULT_K])
     expect(colourModes(colourCaps(show, dmx('dimmer-cct'))).map((m) => m.value)).toEqual(['white', 'temperature'])
     expect(colourModes(colourCaps(show, dmx('dimmer-rgb'))).map((m) => m.value)).toEqual(['white', 'colour', 'temperature'])
     expect(colourCaps(custom, dmx('rgb-cct'))).toMatchObject({ colour: true, cct: { min: 2_700, max: 6_500 } })

@@ -729,14 +729,14 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   await expect(adapter).toBeEnabled()
   await expect(adapter.locator('option').first()).toHaveText(/^Automatic/)
   await expect(adapter.locator('option', { hasText: '127.0.0.1' })).toHaveCount(1)
-  await expect(page.getByTestId('output-health')).toHaveText('Working', { timeout: 10_000 })
+  await expect(page.getByTestId('output-health')).toHaveText('Sending', { timeout: 10_000 })
   await expect(page.getByTestId('output-health')).toHaveAttribute('data-state', 'ok')
   await page.getByTestId('test-output').click()
   await expect(page.getByTestId('test-result')).toHaveText('Test passed: a frame left this computer (nothing confirms a receiver got it).')
   // Sending from the loopback adapter keeps it working.
   await adapter.selectOption({ value: '127.0.0.1' })
   await expect(page.getByTestId('sync-error')).toHaveCount(0)
-  await expect(page.getByTestId('output-health')).toHaveText('Working', { timeout: 10_000 })
+  await expect(page.getByTestId('output-health')).toHaveText('Sending', { timeout: 10_000 })
 
   // Fixtures: Identify completes; a deliberate overlap shows once on each fixture, by name.
   await page.getByTestId('setup-tab-fixtures').click()
@@ -766,7 +766,7 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
 
   // Monitor: a fixture's swatch follows a light cue and goes dark after Panic.
   await page.getByTestId('open-monitor').click()
-  await expect(page.getByTestId('monitor-health')).toHaveText('Working')
+  await expect(page.getByTestId('monitor-health')).toHaveText('Sending')
   const cyc = page.locator('[data-testid="monitor-fixture"][data-fixture-id="fx-cyc"]')
   await expect(cyc).toHaveAttribute('data-intensity', '0.000')
   await expect(page.locator('[data-testid="monitor-fixture"][data-fixture-id="fx-key"]').getByTestId('monitor-ble')).toContainText('Bluetooth: not connected')
@@ -800,4 +800,203 @@ test('closing right after an edit: main collects the pending edit before asking 
   await page.keyboard.up('ArrowLeft')
   expect(await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.webContents.getURL().includes('/renderer/control/') && !w.isDestroyed()))).toBe(true)
   await expect(page.getByTestId('toast-info').filter({ hasText: 'Close again' })).toHaveCount(0)
+})
+
+// ---------------------------------------------------------------------------------------------
+// Final review round
+
+const controlWindow = (a: ElectronApplication) =>
+  a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => !w.isDestroyed() && w.webContents.getURL().includes('/renderer/control/')))
+
+async function countMessageBoxes(a: ElectronApplication, response: number): Promise<void> {
+  await a.evaluate(({ dialog }, r) => {
+    const g = globalThis as { __boxes?: string[] }
+    g.__boxes = []
+    dialog.showMessageBox = ((...args: unknown[]) => {
+      const opts = args.find((x): x is { message: string } => typeof x === 'object' && x !== null && 'message' in x)
+      g.__boxes?.push(opts?.message ?? '')
+      return Promise.resolve({ response: r, checkboxChecked: false })
+    })
+  }, response)
+}
+const boxes = (a: ElectronApplication) => a.evaluate(() => (globalThis as { __boxes?: string[] }).__boxes ?? [])
+
+test('every fire button fires once per press and gives the keyboard back (item 2)', async () => {
+  const page = await launch(tempDemo())
+  await selectScene(page, 'Act One')
+  // A cue whose file is missing fails at once with one error per fire: errors count fires.
+  await stubPicker(join(dir as string, 'media', 'absent.ogg'))
+  await page.getByTestId('add-audio').click()
+  await expect(page.getByTestId('inspector-fire')).toHaveText('Fire alone')
+  await page.getByTestId('inspector-fire').dblclick()
+  await expect(page.getByTestId('engine-error')).toHaveCount(1)
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true)
+  await page.keyboard.press('Enter') // focus was given back: Enter fires nothing
+  await page.waitForTimeout(400)
+  await expect(page.getByTestId('engine-error')).toHaveCount(1)
+  // The look editor's "Try it" is the same button.
+  await row(page, 'Warm special').click()
+  await page.getByTestId('look-try').dblclick()
+  await expect(instance(page, 'cue-warm-special')).toHaveCount(1)
+  const first = await instance(page, 'cue-warm-special').getAttribute('data-instance-id')
+  await page.waitForTimeout(400)
+  expect(await instance(page, 'cue-warm-special').getAttribute('data-instance-id')).toBe(first) // not restarted
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true)
+})
+
+test('closing with a half-typed cue name: it is committed and offered for saving (item 4); a clean close asks nothing (item 9)', async () => {
+  const showPath = tempDemo()
+  let page = await launch(showPath)
+  const a = app as ElectronApplication
+  await countMessageBoxes(a, 0) // "Save"
+  await row(page, 'House music').click()
+  await page.getByTestId('cue-name-input').fill('House tune, typed but not entered')
+  const exited = new Promise<void>((done) => a.process().once('exit', () => done()))
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await exited
+  app = undefined
+  expect(readFileSync(showPath, 'utf8')).toContain('House tune, typed but not entered')
+
+  // Reopen: nothing pending and nothing unsaved, so closing asks nothing.
+  page = await launch(showPath)
+  const b = app as unknown as ElectronApplication
+  await countMessageBoxes(b, 2)
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
+  const gone = new Promise<void>((done) => b.process().once('exit', () => done()))
+  await b.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await gone
+  app = undefined
+})
+
+test('a rejected and unsaved show asks one question when closing (item 9)', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  await installRejectSwitch(a)
+  await row(page, 'Logo').click()
+  await typeInto(page.getByTestId('cue-name-input'), 'Applied')
+  await expect(page.getByTestId('unsaved')).toBeVisible()
+  await setReject(a, true)
+  await typeInto(page.getByTestId('cue-name-input'), 'Rejected')
+  await expect(page.getByTestId('sync-error')).toBeVisible()
+  await countMessageBoxes(a, 2) // Cancel
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await expect.poll(() => boxes(a)).toHaveLength(1)
+  await page.waitForTimeout(500)
+  expect(await boxes(a)).toEqual(['Save changes to "The Lighthouse Keeper (demo)"?'])
+  expect(await controlWindow(a)).toBe(true)
+})
+
+test('keyboard inside Setup: Space never presses a button, Enter does (item 5); Esc over the monitor still fades all (item 6)', async () => {
+  const page = await launch(tempDemo())
+  await page.getByTestId('open-setup').click()
+  const addArtnet = page.getByTestId('add-artnet')
+  await addArtnet.focus()
+  await page.keyboard.press('Space')
+  await page.waitForTimeout(200)
+  await expect(page.getByTestId('dmx-output')).toHaveCount(1)
+  await addArtnet.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('dmx-output')).toHaveCount(2)
+  // The port chooser: Enter commits the typed port and hands the keyboard back; the list keeps it (item 11).
+  await page.getByTestId('add-enttec').click()
+  await page.getByTestId('port-input').fill('/dev/ttyTYPED7')
+  await page.getByTestId('port-input').press('Enter')
+  expect(await page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? 'none')).not.toBe('port-input')
+  await expect(page.getByTestId('port-chooser').locator('select')).toHaveValue('/dev/ttyTYPED7')
+  await page.getByTestId('port-confirm').click()
+  await expect(page.getByTestId('dmx-output')).toHaveCount(3)
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('setup')).toHaveCount(0)
+
+  // The floating monitor never takes Esc: with focus inside it, Esc fades everything out.
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'cue-house-music')).toBeVisible()
+  await page.getByTestId('open-monitor').click()
+  await page.getByTestId('monitor').locator('h3').first().click()
+  await page.keyboard.press('Escape')
+  await expect(instance(page, 'cue-house-music')).toHaveAttribute('data-state', 'fading-out')
+  await expect(page.getByTestId('monitor')).toBeVisible()
+})
+
+test('the application menu: no reload in production, File and Edit run the app’s own actions (item 7)', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  const labels = await a.evaluate(({ Menu }) => {
+    const out: string[] = []
+    const walk = (items: Electron.MenuItem[]) => {
+      for (const i of items) {
+        out.push(`${i.label}|${i.role ?? ''}`)
+        if (i.submenu) walk(i.submenu.items)
+      }
+    }
+    walk(Menu.getApplicationMenu()?.items ?? [])
+    return out
+  })
+  expect(labels.some((l) => /reload|devtools/i.test(l))).toBe(false)
+  expect(labels).toEqual(expect.arrayContaining(['New Show|', 'Open…|', 'Save|', 'Save As…|', 'Undo|', 'Redo|']))
+  // Ctrl+R does not reload the operator window.
+  await page.evaluate(() => ((window as unknown as { __marker: number }).__marker = 42))
+  await page.keyboard.press('Control+r')
+  await page.waitForTimeout(500)
+  expect(await page.evaluate(() => (window as unknown as { __marker?: number }).__marker)).toBe(42)
+  // Edit > Undo from the menu undoes the app's last edit (not text in a field).
+  await row(page, 'Logo').click()
+  await typeInto(page.getByTestId('cue-name-input'), 'Logo two')
+  await expect(row(page, 'Logo two')).toHaveCount(1)
+  const click = (label: string) =>
+    a.evaluate(({ Menu }, l) => {
+      const find = (items: Electron.MenuItem[]): Electron.MenuItem | undefined => {
+        for (const i of items) {
+          if (i.label === l) return i
+          const inner = i.submenu ? find(i.submenu.items) : undefined
+          if (inner) return inner
+        }
+        return undefined
+      }
+      find(Menu.getApplicationMenu()?.items ?? [])?.click()
+    }, label)
+  await click('Undo')
+  await expect(row(page, 'Logo')).toHaveCount(1)
+  // File > Save runs the app's Save.
+  await click('Save')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  // In Show mode the menu's New is refused like the button.
+  await page.getByTestId('mode-show').click()
+  await click('New Show')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Show mode is on' })).toBeVisible()
+  await expect(page.getByTestId('show-name')).toHaveText('The Lighthouse Keeper (demo)')
+})
+
+test('a missing media file is flagged before any GO: row, inspector, scene and standby (item 12)', async () => {
+  const showPath = tempDemo()
+  rmSync(join(dir as string, 'media', 'tone.ogg'))
+  const page = await launch(showPath)
+  await expect(row(page, 'House music').getByTestId('cue-missing-file')).toBeVisible()
+  await expect(scene(page, 'Pre-show').getByTestId('scene-missing')).toHaveText('1 missing')
+  await expect(scene(page, 'Act One').getByTestId('scene-missing')).toHaveText('1 missing')
+  await expect(page.getByTestId('standby-missing')).toContainText('1 House music')
+  await row(page, 'House music').click()
+  await expect(page.getByTestId('media-missing')).toContainText('media/tone.ogg')
+  expect((await page.evaluate(() => (window as unknown as { cue: { invoke(c: string): Promise<{ errors: unknown[] }> } }).cue.invoke('transport.status'))).errors).toEqual([])
+  // Putting the file back clears the flags when the window is focused again.
+  cpSync(join(root, 'examples', 'media', 'tone.ogg'), join(dir as string, 'media', 'tone.ogg'))
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await expect(page.getByTestId('cue-missing-file')).toHaveCount(0)
+  await expect(page.getByTestId('standby-missing')).toHaveCount(0)
+})
+
+test('at 1100x700 the Live column never cuts a word (item 14)', async () => {
+  const page = await launch(tempDemo())
+  await sizeControl(1100, 700)
+  await selectScene(page, 'Act One')
+  await page.keyboard.press('Space') // pre-show
+  await page.waitForTimeout(300)
+  await page.keyboard.press('Space') // Opening clip + look
+  await expect(instance(page, 'cue-opening-clip')).toHaveAttribute('data-state', 'running')
+  await page.keyboard.press('Escape')
+  await expect(page.locator('[data-testid="row-live"][data-state="fading-out"]').first()).toBeVisible()
+  const clipped = await page.evaluate(() =>
+    [...document.querySelectorAll('.live-top')].filter((el) => el.scrollWidth > el.clientWidth + 1).map((el) => el.textContent),
+  )
+  expect(clipped).toEqual([])
 })

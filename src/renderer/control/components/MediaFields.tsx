@@ -27,6 +27,7 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
     : null
   useUi((u) => u.fileProblems)
   const problem = c.fileProblem(cue)
+  const missing = useUi((u) => (Object.hasOwn(u.missingMedia, cue.id) ? (u.missingMedia[cue.id] ?? null) : null))
   return (
     <div className="media-picker">
       <div className="media-file" data-testid="media-file">
@@ -44,7 +45,12 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
                 Its length could not be read: the cue plays to the end of the file and then cuts.
               </span>
             )}
-            {problem !== null && (
+            {missing !== null && (
+              <span className="note bad" data-testid="media-missing">
+                File not found at {missing}. Replace the file, or put it back there.
+              </span>
+            )}
+            {problem !== null && missing === null && (
               <span className="note bad" data-testid="media-file-problem">
                 Could not play the last time ({problem.message.replace(/\.$/, '')}). Check the file is at {problem.path}.
               </span>

@@ -3,6 +3,7 @@
 // all of them at once.
 
 import { useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import { FireButton } from './FireButton'
 import { Section } from './Section'
 import type { Cue, CueRelease, CueTiming, CueTrigger, Scene, Show } from '../../../shared/schema'
 import { cueLabel, describeEnding, describeStart, releaseOptions, TRIGGER_OPTIONS, TYPE_LABEL, type ReleaseKind } from '../model/describe'
@@ -139,9 +140,9 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
         <DraftInput className="insp-name" ariaLabel="Cue name" testId="cue-name-input" value={cue.name} placeholder="Name" onCommit={(name) => change((q) => (q.name === name ? q : { ...q, name }))} />
       </div>
       <div className="insp-actions">
-        <button type="button" className="primary-soft" onClick={() => void c.fire(cue.id)} data-testid="inspector-fire">
+        <FireButton cueId={cue.id} className="primary-soft" testId="inspector-fire" title="Fire this cue alone, once">
           {cue.type === 'light' ? 'Try it' : 'Fire alone'}
-        </button>
+        </FireButton>
         <button type="button" onClick={() => void c.setStandby(cue.id)} data-testid="inspector-standby">
           Set standby here
         </button>

@@ -12,6 +12,7 @@ import { shallowArrayEqual } from '../state/store'
 import { instancesOf, sameInstances } from '../state/ui'
 import { CUE_DRAG_TYPE, readDraggedCues } from './drag'
 import { MiniEnvelope } from './Envelope'
+import { FireButton } from './FireButton'
 import { PlayIcon, StandbyIcon, TypeIcon, WarnIcon } from './icons'
 
 const ROW_H = { edit: 56, show: 68 } as const
@@ -72,6 +73,8 @@ interface RowProps {
   problems: ShowProblem[]
   /** The file failed to play (stored path and the player's message). */
   fileProblem: { path: string; message: string } | null
+  /** Stored path of a media file main cannot read (media.check), or null. */
+  missingPath: string | null
   target: string
   top: number
   height: number
@@ -158,7 +161,12 @@ const CueRow = memo(function CueRow(p: RowProps) {
           <span className="cue-name" data-testid="cue-name">
             {cue.name || 'Untitled'}
           </span>
-          {p.fileProblem !== null && (
+          {p.missingPath !== null && (
+            <span className="problem-badge error file" title={`File not found: ${p.missingPath}`} data-testid="cue-missing-file" aria-label={`File not found: ${p.missingPath}`}>
+              <WarnIcon size={14} /> Missing file
+            </span>
+          )}
+          {p.fileProblem !== null && p.missingPath === null && (
             <span className="problem-badge error file" title={`${p.fileProblem.message}\n${p.fileProblem.path}`} data-testid="cue-file-problem" aria-label={`File could not be played: ${p.fileProblem.path}`}>
               <WarnIcon size={14} /> File
             </span>
@@ -184,22 +192,9 @@ const CueRow = memo(function CueRow(p: RowProps) {
       </div>
       <LiveCell cueId={cue.id} />
       <div className="cell fire-cell" role="gridcell">
-        <button
-          type="button"
-          tabIndex={-1}
-          className="fire-btn"
-          aria-label={`Fire ${cue.number} ${cue.name} alone`}
-          title="Fire this cue alone (Ctrl+Enter)"
-          data-testid="fire"
-          onClick={(e) => {
-            e.stopPropagation()
-            // Fires once per activation: the second click of a double-click is ignored.
-            if (e.detail > 1) return
-            void c.fire(cue.id)
-          }}
-        >
+        <FireButton cueId={cue.id} tabIndex={-1} className="fire-btn" ariaLabel={`Fire ${cue.number} ${cue.name} alone`} title="Fire this cue alone (Ctrl+Enter)" testId="fire">
           <PlayIcon />
-        </button>
+        </FireButton>
       </div>
     </div>
   )
@@ -250,6 +245,7 @@ export function CueList() {
   const selection = useUi((u) => u.selection, shallowArrayEqual)
   const focus = useUi((u) => u.focus)
   const fileProblems = useUi((u) => u.fileProblems)
+  const missingMedia = useUi((u) => u.missingMedia)
   const editable = mode === 'edit'
   const rowH = ROW_H[mode]
 
@@ -425,6 +421,7 @@ export function CueList() {
         focused={focus === cue.id}
         problems={problemsByCue.get(cue.id) ?? EMPTY_PROBLEMS}
         fileProblem={fileProblemOf(cue, fileProblems)}
+        missingPath={cue.type !== 'light' && cue.media && Object.hasOwn(missingMedia, cue.id) ? (missingMedia[cue.id] ?? null) : null}
         target={targetText(cue, targetShow)}
         top={i * rowH}
         height={rowH}

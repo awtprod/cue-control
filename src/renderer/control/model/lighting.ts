@@ -4,7 +4,8 @@
 import { findProfile } from '../../../shared/fixtures'
 import type { OutputHealth, PatchProblem, TestOutputResult } from '../../../shared/ipc'
 import { findProblems } from '../../../shared/problems'
-import { CCT_MAX_K, CCT_MIN_K, type Fixture, type LookEntry, type Show } from '../../../shared/schema'
+import { CCT_CHANNEL_COOL_K, CCT_CHANNEL_DEFAULT_K, CCT_CHANNEL_WARM_K } from '../../../shared/cct'
+import { CCT_MAX_K, CCT_MIN_K, type DmxOutput, type Fixture, type LookEntry, type Show } from '../../../shared/schema'
 
 // ---------- output health ----------
 
@@ -13,14 +14,18 @@ export interface HealthWords {
   text: string
 }
 
-/** opening / ok / failing / retrying in words an operator understands. */
-export function describeHealth(h: OutputHealth | undefined): HealthWords {
+/**
+ * opening / ok / failing / retrying in words an operator understands. For a network output "ok"
+ * only means the computer sent the packet ("Sending"); a USB interface that took the frame is
+ * "Working".
+ */
+export function describeHealth(h: OutputHealth | undefined, kind: DmxOutput['kind'] = 'enttec-pro'): HealthWords {
   if (!h) return { tone: 'unknown', text: 'No live status yet' }
   switch (h.state) {
     case 'opening':
       return { tone: 'busy', text: 'Starting…' }
     case 'ok':
-      return { tone: 'ok', text: 'Working' }
+      return { tone: 'ok', text: kind === 'enttec-pro' ? 'Working' : 'Sending' }
     case 'failing':
       return { tone: 'bad', text: `Not reachable, still sending${h.error ? `: ${h.error}` : ''}` }
     case 'retrying': {
@@ -65,8 +70,8 @@ export interface ColourCaps {
 }
 
 /** The CCT channel encoding: 2700..6500 K mapped linearly onto 0..255 (DESIGN.md section 7). */
-export const CCT_CHANNEL_MIN_K = 2_700
-export const CCT_CHANNEL_MAX_K = 6_500
+export const CCT_CHANNEL_MIN_K = CCT_CHANNEL_WARM_K
+export const CCT_CHANNEL_MAX_K = CCT_CHANNEL_COOL_K
 
 export function colourCaps(show: Pick<Show, 'lighting'>, fixture: Fixture): ColourCaps {
   if (fixture.kind === 'ble') {
@@ -91,7 +96,7 @@ export function colourModeOf(e: LookEntry): ColourMode {
 }
 
 export function colourModes(caps: ColourCaps): Array<{ value: ColourMode; label: string }> {
-  const out: Array<{ value: ColourMode; label: string }> = [{ value: 'white', label: caps.cct && !caps.colour ? 'Default white (5600 K)' : 'White' }]
+  const out: Array<{ value: ColourMode; label: string }> = [{ value: 'white', label: caps.cct && !caps.colour ? `Default white (${CCT_CHANNEL_DEFAULT_K} K)` : 'White' }]
   if (caps.colour) out.push({ value: 'colour', label: 'Colour' })
   if (caps.cct) out.push({ value: 'temperature', label: 'White temperature' })
   return out

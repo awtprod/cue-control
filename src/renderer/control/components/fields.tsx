@@ -16,10 +16,12 @@ interface DraftInputProps {
   inputMode?: 'decimal' | 'text' | 'numeric'
   width?: number
   autoFocus?: boolean
+  /** Every keystroke, for callers that react before the value is committed (e.g. enabling a button). */
+  onInput?: (text: string) => void
 }
 
 /** A text input that edits a draft and commits once (Enter, Tab, blur). Escape reverts. */
-export function DraftInput({ id, value, placeholder, disabled, className, ariaLabel, testId, onCommit, inputMode, width, autoFocus }: DraftInputProps) {
+export function DraftInput({ id, value, placeholder, disabled, className, ariaLabel, testId, onCommit, inputMode, width, autoFocus, onInput }: DraftInputProps) {
   const [draft, setDraftState] = useState<string | null>(null)
   // The draft also lives in a ref: Enter commits and then blurs, and the blur handler of the same
   // event would still see the old state and commit a second time.
@@ -55,6 +57,7 @@ export function DraftInput({ id, value, placeholder, disabled, className, ariaLa
       onChange={(e) => {
         setInvalid(false)
         setDraft(e.target.value)
+        onInput?.(e.target.value)
       }}
       onBlur={commit}
       onKeyDown={(e) => {

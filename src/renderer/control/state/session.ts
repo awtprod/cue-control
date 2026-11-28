@@ -15,7 +15,7 @@
 import type { ReplaceResult, ShowChangeCause, ShowState } from '../../../shared/ipc'
 import { findProblems, type ShowProblem } from '../../../shared/problems'
 import type { Show } from '../../../shared/schema'
-import { mediaPathMap, remapMediaPaths } from '../model/edits'
+import { remapMediaPaths } from '../model/edits'
 import { canRedo, canUndo, commit, createHistory, mapHistory, redo, undo, type History } from '../model/history'
 import { createStore, type Store } from './store'
 
@@ -42,6 +42,8 @@ export type FileAction = 'new' | 'open' | 'save'
 
 export interface SessionDeps {
   replace(show: Show): Promise<ReplaceResult>
+  /** Main's media path rule (`show.mapMediaPaths`), used after Save As. */
+  mapMediaPaths?: (paths: string[], from: string | null, to: string) => Promise<Record<string, string>>
   setTimer?: (fn: () => void, ms: number) => unknown
   clearTimer?: (handle: unknown) => void
   now?: () => number
@@ -59,12 +61,13 @@ export function stableJson(value: unknown): string {
 
 export class ShowSession {
   readonly store: Store<SessionState>
-  private readonly deps: Required<SessionDeps>
+  private readonly deps: Required<Omit<SessionDeps, 'mapMediaPaths'>> & Pick<SessionDeps, 'mapMediaPaths'>
   private timer: unknown = null
   /** The last show main accepted. */
   private acked: Show
   private inFlight = new Set<Promise<unknown>>()
-  private activeFileAction: FileAction | null = null
+  /** Re-pointing media paths after Save As (see onShowChanged). */
+  private rebasing: Promise<void> | null = null
   private problemsFor: Show
   private problems: ShowProblem[]
   private resets = 0
@@ -181,6 +184,7 @@ export class ShowSession {
    * Resolves true only when main runs exactly the show on screen.
    */
   async flush(): Promise<boolean> {
+    if (this.rebasing) await this.settled()
     if (this.timer !== null) {
       this.deps.clearTimer(this.timer)
       this.timer = null
@@ -194,53 +198,78 @@ export class ShowSession {
   }
 
   /** Run a New / Open / Save action. `show.changed` events during it are treated accordingly. */
-  async fileAction<T>(kind: FileAction, run: () => Promise<T>): Promise<T> {
+  async fileAction<T>(_kind: FileAction, run: () => Promise<T>): Promise<T> {
     await this.flush()
-    this.activeFileAction = kind
-    try {
-      return await run()
-    } finally {
-      this.activeFileAction = null
-    }
+    return run()
   }
 
   /**
-   * `show.changed` from main. Main says why (`cause`): the echo of our own replace changes only the
-   * file path and dirty flag; New, Open and launch replace the working copy and its history; a save
-   * that re-pointed media paths is adopted into the present and the history. Without a cause (an
-   * older main) the session falls back to the file action it started itself.
+   * `show.changed` from main, which says why (`cause`):
+   * - `replace` (the echo of our own replace) and `save`: keep the working copy and history.
+   * - `saveAs`: the show file moved, so relative media paths changed meaning. Every history entry
+   *   (past, present, future) is re-pointed with main's own rule (`show.mapMediaPaths`).
+   * - anything else (`new`, `open`, `launch`, or a cause this window does not know): an external
+   *   change. The working copy and history are replaced by main's show.
    */
-  onShowChanged(state: ShowState & { cause?: ShowChangeCause }): void {
-    const present = this.show
-    const cause = state.cause ?? this.guessCause(state)
-    if (cause === 'new' || cause === 'open' || cause === 'launch' || state.show.id !== present.id) {
-      this.reset(state)
+  onShowChanged(state: ShowState & { cause?: ShowChangeCause; moved?: { from: string | null; to: string } }): void {
+    const cause = state.cause
+    if (cause === 'replace' || cause === 'save') {
+      this.patch({ filePath: state.filePath, mainDirty: state.dirty })
       return
     }
-    if ((cause === 'save' || cause === 'saveAs') && !this.hasUnsent() && stableJson(state.show) !== stableJson(present)) {
-      // Save As into another folder rewrote media paths. Adopt the new paths everywhere (the
-      // present and the undo history) so undo, redo and the selection survive the save.
-      const map = mediaPathMap(present, state.show)
-      const remapped = map === null ? null : remapMediaPaths(present, map)
-      if (map === null || remapped === null || stableJson(remapped) !== stableJson(state.show)) {
-        this.reset(state)
-        return
-      }
-      const history = mapHistory(this.store.get().history, (v) => (v === present ? remapped : remapMediaPaths(v, map)))
-      this.acked = remapped
-      this.store.set(this.derive(history, { filePath: state.filePath, mainDirty: state.dirty, syncError: null }))
+    if (cause === 'saveAs' && state.moved && this.deps.mapMediaPaths) {
+      this.patch({ filePath: state.filePath, mainDirty: state.dirty })
+      this.rebaseAfterSaveAs(state, state.moved, this.deps.mapMediaPaths)
       return
     }
-    // The echo of our own replace (or a save that changed only the path).
-    this.patch({ filePath: state.filePath, mainDirty: state.dirty })
+    this.reset(state)
   }
 
-  /** Fallback for a main that does not send `cause`. */
-  private guessCause(state: ShowState): ShowChangeCause {
-    if (state.show.id !== this.show.id) return 'open'
-    if (this.activeFileAction === 'new' || this.activeFileAction === 'open') return this.activeFileAction
-    if (this.activeFileAction === 'save') return 'saveAs'
-    return 'replace'
+  /** Resolves once a Save As re-pointing is applied (callers that add new media paths wait for it). */
+  async settled(): Promise<void> {
+    while (this.rebasing) await this.rebasing
+  }
+
+  /**
+   * Everything in this window's history is in the old show file's terms when the Save As event
+   * arrives, including edits sent but not yet answered (main may even accept such a replace after
+   * its own re-pointing). Ask main for its mapping of every path in the history, then apply it to
+   * the history as it is when the answer arrives (edits made meanwhile derive from old-terms
+   * entries too) and send the result, which also corrects main if a late replace landed.
+   */
+  private rebaseAfterSaveAs(
+    state: ShowState,
+    moved: { from: string | null; to: string },
+    map: (paths: string[], from: string | null, to: string) => Promise<Record<string, string>>,
+  ): void {
+    const collect = (h: History<Show>) => {
+      const paths = new Set<string>()
+      for (const v of [...h.past, h.present, ...h.future]) for (const sc of v.scenes) for (const c of sc.cues) if (c.type !== 'light' && c.media) paths.add(c.media.path)
+      return paths
+    }
+    const run = async () => {
+      const mapping = new Map<string, string>()
+      // A second round covers paths that appeared while the first was answered.
+      for (let round = 0; round < 3; round++) {
+        const todo = [...collect(this.store.get().history)].filter((p) => !mapping.has(p))
+        if (todo.length === 0) break
+        const answer = await map(todo, moved.from, moved.to)
+        for (const p of todo) mapping.set(p, Object.hasOwn(answer, p) ? (answer[p] as string) : p)
+      }
+      for (const [from, to] of [...mapping]) if (from === to) mapping.delete(from)
+      const h = this.store.get().history
+      const next = mapping.size === 0 ? h : mapHistory(h, (v) => remapMediaPaths(v, mapping))
+      if (next !== h) this.setHistory(next, true)
+      else if (this.show !== this.acked) this.send()
+    }
+    const p: Promise<void> = run().catch(() => {
+      // Without main's mapping the history cannot be trusted with relative paths: take main's show.
+      this.reset(state)
+    })
+    this.rebasing = p
+    void p.finally(() => {
+      if (this.rebasing === p) this.rebasing = null
+    })
   }
 
   onDirty(dirty: boolean): void {

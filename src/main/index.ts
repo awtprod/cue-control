@@ -2,7 +2,7 @@
 
 import { resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { app, dialog, protocol, screen, type BrowserWindow } from 'electron'
+import { app, dialog, Menu, protocol, screen, type BrowserWindow } from 'electron'
 import type { EngineStatus, MediaCommand } from '../shared/engine'
 import type { ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
@@ -15,7 +15,9 @@ import { createLogger } from './logger'
 import { register as registerMedia } from './media'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
-import { createFlushRequester } from './closeFlush'
+import { appMenuTemplate } from './appMenu'
+import { createFlushRequester, needsFlushBeforeClose } from './closeFlush'
+import { checkMedia } from './mediaCheck'
 import { createShowActions, type ShowDialogs } from './showActions'
 import { createWindowRegistry } from './windows'
 
@@ -106,10 +108,10 @@ async function main(): Promise<void> {
   }
 
   // ---- show store -> engine, protocol allowlist, renderers
-  store.on('changed', (state: ShowState, cause) => {
+  store.on('changed', (state: ShowState, cause, moved) => {
     engine.setShow(state.show)
     refreshMediaAllowlist()
-    ipc.broadcast('show.changed', { ...state, cause })
+    ipc.broadcast('show.changed', moved ? { ...state, cause, moved } : { ...state, cause })
   })
   store.on('dirty', (dirty) => ipc.broadcast('show.dirty', { dirty }))
 
@@ -132,13 +134,13 @@ async function main(): Promise<void> {
       const picked = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
       return picked.canceled ? null : (picked.filePath ?? null)
     },
-    async confirmUnsaved(name) {
+    async confirmUnsaved(name, detail) {
       const win = controlWindow()
       const opts = {
         type: 'warning' as const,
         title: 'Cue Control',
         message: `Save changes to "${name}"?`,
-        detail: "Your changes will be lost if you don't save them.",
+        detail: detail ?? "Your changes will be lost if you don't save them.",
         buttons: ['Save', "Don't Save", 'Cancel'],
         defaultId: 0,
         cancelId: 2,
@@ -153,6 +155,18 @@ async function main(): Promise<void> {
   ipc.handle('show.open', () => actions.open())
   ipc.handle('show.save', () => actions.save())
   ipc.handle('show.saveAs', () => actions.saveAs())
+  // Save As moved the show file: the control window re-points every media path in its undo history
+  // with main's own rule (pure path arithmetic, no file access).
+  ipc.handle('show.mapMediaPaths', ({ paths, from, to }) =>
+    Object.fromEntries(
+      paths.map((p) => {
+        const abs = resolveMediaPath(p, from)
+        return [p, abs === null ? p : toStoredMediaPath(abs, to)]
+      }),
+    ),
+  )
+  // Which media files of the loaded show cannot be read (paths from the show, resolved here).
+  ipc.handle('media.check', () => checkMedia(store.current(), { resolve: (stored) => resolveMediaPath(stored, store.path()) }))
 
   // ---- transport.*
   ipc.handle('transport.go', () => engine.go())
@@ -220,6 +234,18 @@ async function main(): Promise<void> {
   const control = windows.create('control', 'control', {
     window: { width: 1280, height: 800, minWidth: 800, minHeight: 500, title: 'Cue Control', backgroundColor: '#15171a' },
   })
+  // The application menu: no Reload / DevTools outside development; File and Edit run in the window.
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate(
+      appMenuTemplate({
+        platform: process.platform,
+        development: process.env['ELECTRON_RENDERER_URL'] !== undefined,
+        run: (command) => {
+          if (!control.isDestroyed()) ipc.send(control.webContents, 'menu.command', { command })
+        },
+      }),
+    ),
+  )
   control.once('ready-to-show', () => {
     control.show()
     if (startupError !== null) {
@@ -240,25 +266,32 @@ async function main(): Promise<void> {
   ipc.on('show.flushed', ({ requestId, unapplied }, sender) => {
     if (windows.roleOf(sender) === 'control') flusher.answer(requestId, unapplied)
   })
+  // What the control window last reported: nothing pending lets a clean close skip the round trip.
+  let rendererState: { pending: boolean; unapplied: boolean } | null = null
+  ipc.on('show.pending', (state, sender) => {
+    if (windows.roleOf(sender) === 'control') rendererState = state
+  })
   let closeConfirmed = false
   let asking = false
   const confirmClose = async (): Promise<boolean> => {
+    if (!needsFlushBeforeClose({ dirty: store.isDirty(), renderer: rendererState })) return true
     const answer = await flusher.request()
     if (answer.timedOut) log.warn('the control window did not confirm its pending edits before closing')
-    if (answer.unapplied && !control.isDestroyed()) {
-      const { response } = await dialog.showMessageBox(control, {
-        type: 'warning',
-        title: 'Cue Control',
-        message: 'Some changes were never applied to the running show.',
-        detail: 'The show rejected them (the red bar in the window says why), so they cannot be saved. Close without them?',
-        buttons: ['Close Without Them', 'Cancel'],
-        defaultId: 1,
-        cancelId: 1,
-        noLink: true,
-      })
-      if (response !== 0) return false
-    }
-    return !store.isDirty() || (await actions.confirmDiscard())
+    // One decision: Save / Don't Save / Cancel, or Close / Cancel when only rejected edits remain.
+    const unappliedNote = 'Some of your latest changes were never applied to the running show (the red bar in the window says why); they cannot be saved.'
+    if (store.isDirty()) return actions.confirmDiscard(answer.unapplied ? `${unappliedNote} Save the rest before closing?` : undefined)
+    if (!answer.unapplied || control.isDestroyed()) return true
+    const { response } = await dialog.showMessageBox(control, {
+      type: 'warning',
+      title: 'Cue Control',
+      message: 'Close without the changes that were never applied?',
+      detail: unappliedNote,
+      buttons: ['Close Without Them', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    })
+    return response === 0
   }
   control.on('close', (event) => {
     if (closeConfirmed) return

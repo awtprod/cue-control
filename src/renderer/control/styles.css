@@ -376,6 +376,8 @@ input[type='range'] { accent-color: #8fb4dd; cursor: pointer; }
   .col-head, .cue-row { grid-template-columns: 14px 38px 50px 30px minmax(110px, 1fr) 108px 0 128px 38px; }
   .cell.target, .col-head .target { visibility: hidden; padding: 0; overflow: hidden; }
   .type-word, .col-head .type { font-size: 0; }
+  /* The state word must stay whole; the time left is in the running panel and on the bar. */
+  .live-time { display: none; }
 }
 @container (max-width: 600px) {
   .col-head, .cue-row { grid-template-columns: 12px 36px 50px 28px minmax(100px, 1fr) 96px 0 100px 36px; }
@@ -642,3 +644,6 @@ legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 .file-path-full { font-size: 12.5px; color: var(--faint); word-break: break-all; }
 .note.bad { color: #ff9a94; }
 .problem-badge.file { font-size: 12px; }
+
+.badge.missing { background: var(--danger); color: #210403; }
+.standby-missing { font-size: 13px; color: #ffb3ae; font-weight: 600; }

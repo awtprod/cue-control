@@ -193,7 +193,7 @@ test('from a new show to sound, picture and light: build it in the UI, run it, s
   const sendTo = control.getByLabel('Send to (IP or broadcast)')
   await sendTo.fill(listenAddress)
   await sendTo.press('Enter')
-  await expect(control.getByTestId('output-health')).toHaveText('Working', { timeout: 10_000 })
+  await expect(control.getByTestId('output-health')).toHaveText('Sending', { timeout: 10_000 })
   await control.getByTestId('setup-tab-fixtures').click()
   await control.getByTestId('add-dmx-fixture').click()
   await control.getByTestId('add-dmx-fixture').click()

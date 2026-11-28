@@ -59,3 +59,13 @@ export function createFlushRequester(deps: FlushRequesterDeps): FlushRequester {
     },
   }
 }
+
+/**
+ * Whether closing has to ask the control window to flush first. Skipped when main's show is saved
+ * and the window last reported nothing pending and nothing rejected (no round trip for a clean close).
+ */
+export function needsFlushBeforeClose(state: { dirty: boolean; renderer: { pending: boolean; unapplied: boolean } | null }): boolean {
+  if (state.dirty) return true
+  if (state.renderer === null) return true
+  return state.renderer.pending || state.renderer.unapplied
+}

@@ -27,9 +27,11 @@ export const SHORTCUTS: ReadonlyArray<[string, string]> = [
 ]
 
 // The keyboard rule: Space is GO everywhere except while typing in a text box (names, numbers,
-// times, notes). Enter finishes a text box and hands the keyboard back (the next Space is GO).
-// Checkboxes, radio buttons, switches, buttons, sliders and drop-down lists never take Space:
-// Enter toggles or presses them, arrow keys move sliders and lists, Alt+Down opens a list.
+// times, notes) or inside a modal dialog (Setup, confirmations), where it does nothing. Enter
+// finishes a text box and hands the keyboard back (the next Space is GO). Checkboxes, radio
+// buttons, switches, buttons, sliders and drop-down lists never take Space, anywhere: Enter toggles
+// or presses them, arrow keys move sliders and lists, Alt+Down opens a list. Esc fades all out
+// unless it cancels a text edit or closes a modal dialog; non-modal panels never take it.
 const TEXT_INPUTS = new Set(['text', 'search', 'number', 'email', 'url', 'tel', 'password', ''])
 
 interface TargetLike {
@@ -84,8 +86,11 @@ export function handleShortcut(c: Controller, e: KeyboardEvent): void {
     return
   }
   if (key === ' ' && !modKey && !e.altKey) {
-    if (typing || modalOpen()) return
+    if (typing) return
+    // Space never presses a button or ticks a box (Enter does), not even inside a dialog.
     e.preventDefault()
+    // Inside a modal dialog the keyboard belongs to the dialog: Space is not GO there.
+    if (modalOpen()) return
     if (!e.repeat) void c.go()
     return
   }

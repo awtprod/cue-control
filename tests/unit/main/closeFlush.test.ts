@@ -41,3 +41,14 @@ describe('close: ask the control window to flush first (bounded)', () => {
     await expect(b).resolves.toEqual({ unapplied: false, timedOut: false })
   })
 })
+
+describe('a clean close skips the round trip (item 9)', () => {
+  it('flushes only when main is dirty or the window reported pending or rejected edits (or nothing yet)', async () => {
+    const { needsFlushBeforeClose } = await import('../../../src/main/closeFlush')
+    expect(needsFlushBeforeClose({ dirty: false, renderer: { pending: false, unapplied: false } })).toBe(false)
+    expect(needsFlushBeforeClose({ dirty: true, renderer: { pending: false, unapplied: false } })).toBe(true)
+    expect(needsFlushBeforeClose({ dirty: false, renderer: { pending: true, unapplied: false } })).toBe(true)
+    expect(needsFlushBeforeClose({ dirty: false, renderer: { pending: true, unapplied: true } })).toBe(true)
+    expect(needsFlushBeforeClose({ dirty: false, renderer: null })).toBe(true)
+  })
+})

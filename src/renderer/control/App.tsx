@@ -11,7 +11,7 @@ import { SceneSidebar } from './components/SceneSidebar'
 import { SetupDialog } from './components/Setup'
 import { FileBar, TransportBar } from './components/Transport'
 import { CloseIcon } from './components/icons'
-import { handleShortcut, SHORTCUTS } from './shortcuts'
+import { handleShortcut, isTyping, SHORTCUTS } from './shortcuts'
 import { describeRejection } from './model/rejection'
 import { useController, useSession, useUi } from './state/hooks'
 
@@ -188,7 +188,18 @@ export function App() {
     window.addEventListener('pointerup', flush)
     window.addEventListener('keyup', flush)
     window.addEventListener('blur', flush)
+    // While a text field has the keyboard, main must ask this window before closing.
+    const typingIn = (e: FocusEvent) => c.setTyping(isTyping(e.target))
+    const typingOut = () => c.setTyping(false)
+    window.addEventListener('focusin', typingIn)
+    window.addEventListener('focusout', typingOut)
+    // Coming back to the window: a media file may have been moved or restored meanwhile.
+    const recheck = () => void c.checkMedia()
+    window.addEventListener('focus', recheck)
     return () => {
+      window.removeEventListener('focus', recheck)
+      window.removeEventListener('focusin', typingIn)
+      window.removeEventListener('focusout', typingOut)
       window.removeEventListener('pointerdown', startGesture, true)
       window.removeEventListener('pointerup', endGesture, true)
       window.removeEventListener('pointercancel', endGesture, true)

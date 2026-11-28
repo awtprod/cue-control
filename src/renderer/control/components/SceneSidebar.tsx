@@ -17,6 +17,7 @@ const SceneItem = memo(function SceneItem({ scene, index, count }: { scene: Scen
   const edit = useUi((u) => u.mode === 'edit')
   const standby = useStatus((s) => s.status?.playhead?.sceneId === scene.id)
   const live = useStatus((s) => s.liveScenes.has(scene.id))
+  const missing = useUi((u) => scene.cues.filter((q) => Object.hasOwn(u.missingMedia, q.id)).length)
   const [dropping, setDropping] = useState<null | 'cues' | 'before' | 'after'>(null)
   useEffect(() => {
     if (dropping === null) return
@@ -116,6 +117,11 @@ const SceneItem = memo(function SceneItem({ scene, index, count }: { scene: Scen
             {live && (
               <span className="badge live" data-testid="scene-live">
                 Live
+              </span>
+            )}
+            {missing > 0 && (
+              <span className="badge missing" data-testid="scene-missing" title="Cues in this scene whose media file cannot be found">
+                {missing} missing
               </span>
             )}
           </span>

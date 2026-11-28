@@ -14,14 +14,15 @@ export interface ShowDialogs {
   /** Ask where to save; null when cancelled. */
   pickSavePath(defaultPath: string): Promise<string | null>
   /** "Save changes to <name>?" with Save / Don't Save / Cancel. */
-  confirmUnsaved(showName: string): Promise<UnsavedAnswer>
+  /** `detail` replaces the standard explanation (e.g. when some edits were never applied). */
+  confirmUnsaved(showName: string, detail?: string): Promise<UnsavedAnswer>
 }
 
 export interface ShowActions {
   save(): Promise<SaveResult>
   saveAs(): Promise<SaveResult>
   /** True when the current show may be dropped: it is clean, or the operator saved or discarded it. */
-  confirmDiscard(): Promise<boolean>
+  confirmDiscard(detail?: string): Promise<boolean>
   /** Returns the (possibly unchanged, if cancelled) state. */
   newShow(): Promise<ShowState>
   open(): Promise<OpenResult>
@@ -54,9 +55,9 @@ export function createShowActions(deps: { store: ShowStore; engine: Pick<Engine,
     }
   }
 
-  const confirmDiscard = async (): Promise<boolean> => {
+  const confirmDiscard = async (detail?: string): Promise<boolean> => {
     if (!store.isDirty()) return true
-    const answer = await dialogs.confirmUnsaved(store.current().name || 'Untitled show')
+    const answer = await dialogs.confirmUnsaved(store.current().name || 'Untitled show', detail)
     if (answer === 'cancel') return false
     if (answer === 'discard') return true
     const saved = await save()

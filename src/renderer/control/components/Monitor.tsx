@@ -122,7 +122,7 @@ export function LightMonitor() {
       </ul>
       {fixtures.length === 0 && <p className="empty">No fixtures patched.</p>}
       {outputs.map((o) => {
-        const health = describeHealth(frame?.outputs[o.id])
+        const health = describeHealth(frame?.outputs[o.id], o.kind)
         return (
           <section key={o.id} className="universe" data-testid="monitor-output">
             <h3>

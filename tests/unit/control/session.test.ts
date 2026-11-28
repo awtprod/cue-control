@@ -115,57 +115,38 @@ describe('ShowSession', () => {
     expect(session.store.get().canRedo).toBe(true)
   })
 
-  it('ignores the echo of its own replace but resets on New or Open', async () => {
+  it('ignores the echo of its own replace but resets on New', async () => {
     const { session } = setup()
     session.edit(rename('Edited'))
     await session.flush()
     const generation = session.generation
-    // Main echoes the accepted show (an equal copy) and marks it dirty.
-    session.onShowChanged(state(structuredClone(session.show), '/shows/demo.cueshow', true))
+    session.onShowChanged({ ...state(structuredClone(session.show), '/shows/demo.cueshow', true), cause: 'replace' })
     expect(session.generation).toBe(generation)
     expect(session.store.get().canUndo).toBe(true)
     expect(session.store.get().mainDirty).toBe(true)
 
     const fresh = createShow('Fresh')
-    await session.fileAction('new', async () => {
-      session.onShowChanged(state(fresh, null))
-      return Promise.resolve()
-    })
+    session.onShowChanged({ ...state(fresh, null), cause: 'new' })
     expect(session.generation).toBe(generation + 1)
     expect(session.show).toBe(fresh)
     expect(session.store.get().canUndo).toBe(false)
     expect(session.store.get().filePath).toBeNull()
   })
 
-  it('reopening the same file (same show id) during Open resets too', async () => {
+  it('any cause other than replace, save or saveAs is an external change and resets (item 8)', () => {
+    for (const cause of ['open', 'launch', 'weird-new-cause', undefined]) {
+      const { session } = setup()
+      session.edit(rename('Mine'))
+      const generation = session.generation
+      session.onShowChanged({ ...state(structuredClone(session.show)), cause: cause as never })
+      expect(session.generation, String(cause)).toBe(generation + 1)
+      expect(session.store.get().canUndo).toBe(false)
+    }
     const { session } = setup()
-    session.edit(rename('Local'))
-    const onDisk = demo()
-    await session.fileAction('open', async () => {
-      session.onShowChanged(state(onDisk))
-      return Promise.resolve()
-    })
-    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('House music')
-    expect(session.store.get().canUndo).toBe(false)
-  })
-
-  it('a save that rewrote media paths adopts main’s copy; a plain save keeps history', async () => {
-    const { session } = setup()
-    session.edit(rename('Kept'))
-    await session.fileAction('save', async () => {
-      session.onShowChanged(state(structuredClone(session.show), '/elsewhere/demo.cueshow'))
-      return Promise.resolve()
-    })
+    session.edit(rename('Mine'))
+    session.onShowChanged({ ...state(structuredClone(session.show), '/shows/x.cueshow'), cause: 'save' })
     expect(session.store.get().canUndo).toBe(true)
-    expect(session.store.get().filePath).toBe('/elsewhere/demo.cueshow')
-
-    const rebased = E.updateCue(session.show, 'cue-house-music', (c) => (c.type === 'audio' && c.media ? { ...c, media: { ...c.media, path: '../demo/media/tone.ogg' } } : c))
-    await session.fileAction('save', async () => {
-      session.onShowChanged(state(rebased, '/other/demo.cueshow'))
-      return Promise.resolve()
-    })
-    const cue = E.findCue(session.show, 'cue-house-music')
-    expect(cue?.type === 'audio' && cue.media?.path).toBe('../demo/media/tone.ogg')
+    expect(session.store.get().filePath).toBe('/shows/x.cueshow')
   })
 
   it('a show from a different document always resets, even outside a file action', () => {

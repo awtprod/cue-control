@@ -111,6 +111,8 @@ export function TransportBar() {
   // Exactly what GO will do (DESIGN.md 4.1): the GO button, Space and this panel all use it.
   const plan = useMemo(() => goPlan(show, playhead, liveIds), [show, playhead, liveIds])
   const step = plan.target
+  const missingMedia = useUi((u) => u.missingMedia)
+  const missingInStep = (step?.cues ?? []).filter((q) => q.enabled && q.type !== 'light' && Object.hasOwn(missingMedia, q.id))
   const sceneName = show.scenes.find((s) => s.id === playhead?.sceneId)?.name ?? ''
   const lead = step?.cues[0]
 
@@ -152,6 +154,11 @@ export function TransportBar() {
               </button>
             )}
             {!playhead && <span className="muted">Add a cue to get started.</span>}
+          </div>
+        )}
+        {missingInStep.length > 0 && (
+          <div className="standby-missing" data-testid="standby-missing" role="alert">
+            Missing file: {missingInStep.map((cue) => cueLabel(cue)).join(', ')}. GO will run the rest of the step without it.
           </div>
         )}
         {plan.ends.length > 0 && (

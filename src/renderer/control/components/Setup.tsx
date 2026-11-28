@@ -93,8 +93,12 @@ function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: st
       <div className="pair">
         <Select<string>
           label="USB port"
-          value={ports?.some((p) => p.path === port) ? port : ''}
-          options={(ports ?? []).map((p) => ({ value: p.path, label: p.label || p.path }))}
+          value={port}
+          options={[
+            ...(ports ?? []).map((p) => ({ value: p.path, label: p.label || p.path })),
+            // A typed port that the system does not list stays visible and selected.
+            ...(port !== '' && !(ports ?? []).some((p) => p.path === port) ? [{ value: port, label: `${port} (typed, not listed now)` }] : []),
+          ]}
           onChange={setDraft}
         />
         <button type="button" onClick={refresh}>
@@ -103,7 +107,16 @@ function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: st
         <div className="labelled">
           <label>
             Or type the port
-            <input className="field" value={draft} spellCheck={false} placeholder="COM3 or /dev/ttyUSB0" onChange={(e) => setDraft(e.target.value)} data-testid="port-input" />
+            <DraftInput
+              value={draft}
+              placeholder="COM3 or /dev/ttyUSB0"
+              testId="port-input"
+              onInput={setDraft}
+              onCommit={(text) => {
+                // Enter commits the typed port (and hands the keyboard back); Add then uses it.
+                setDraft(text.trim())
+              }}
+            />
           </label>
         </div>
         <button type="button" className="primary-soft" disabled={port === '' || port === initial.trim()} onClick={() => onChoose(port)} data-testid="port-confirm">
@@ -150,8 +163,8 @@ function NetworkAdapterSelect({ output, onChange }: { output: DmxOutput; onChang
   )
 }
 
-function HealthBadge({ health }: { health: OutputHealth | undefined }) {
-  const h = describeHealth(health)
+function HealthBadge({ health, kind }: { health: OutputHealth | undefined; kind: DmxOutput['kind'] }) {
+  const h = describeHealth(health, kind)
   return (
     <span className={`health ${h.tone}`} data-testid="output-health" data-state={health?.state ?? 'none'}>
       {h.text}
@@ -228,7 +241,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: OutputHea
         )}
       </div>
       <div className="setup-item-foot">
-        <HealthBadge health={health} />
+        <HealthBadge health={health} kind={output.kind} />
         <span className="muted">
           {used} fixture{used === 1 ? '' : 's'}
         </span>

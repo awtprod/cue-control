@@ -22,7 +22,8 @@ export type ReplaceOutcome = { ok: true } | { ok: false; error: string }
 
 export interface ShowStoreEvents {
   /** The show object, its file path or its problems changed. */
-  changed: (state: ShowState, cause: ShowChangeCause) => void
+  /** `moved` (saveAs only): the show file path before and after, so a window can re-point relative media paths. */
+  changed: (state: ShowState, cause: ShowChangeCause, moved?: { from: string | null; to: string }) => void
   /** Only the dirty flag changed (e.g. after a save). Also emitted alongside `changed` when it flips. */
   dirty: (dirty: boolean) => void
 }
@@ -168,10 +169,14 @@ export class ShowStore {
         this.show = rebaseMediaPaths(this.show, this.filePath, target)
         this.currentJson = serializeShow(this.show)
       }
+      const previousPath = this.filePath
       this.filePath = target
       this.savedJson = json
       this.problems = findProblems(this.show)
-      if (pathChanged || written !== before) this.emit('changed', this.get(), rebase ? 'saveAs' : 'save')
+      if (pathChanged || written !== before) {
+        if (rebase) this.emit('changed', this.get(), 'saveAs', { from: previousPath, to: target })
+        else this.emit('changed', this.get(), 'save')
+      }
       if (wasDirty !== this.isDirty()) this.emit('dirty', this.isDirty())
       return target
     }

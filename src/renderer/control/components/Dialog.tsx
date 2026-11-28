@@ -34,7 +34,9 @@ export function Dialog({ title, onClose, children, modal = true, className, test
         onClose()
       }}
       onKeyDown={(e) => {
-        if (e.key === 'Escape' && !e.shiftKey) {
+        // Only a modal dialog takes Esc. A floating panel (the light monitor) leaves it to the
+        // show: Esc there still fades everything out.
+        if (modal && e.key === 'Escape' && !e.shiftKey) {
           e.stopPropagation()
           onClose()
         }
