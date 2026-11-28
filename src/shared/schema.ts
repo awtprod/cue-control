@@ -169,6 +169,8 @@ export const DmxOutputSchema = z.discriminatedUnion('kind', [
     id,
     name: z.string().default(''),
     kind: z.literal('artnet'),
+    /** Off = no socket and nothing sent. Files without it load as on; new outputs start off. */
+    enabled: z.boolean().default(true),
     host: z.string().min(1),
     /** 15-bit Art-Net port-address */
     universe: clampedInt(0, ARTNET_MAX_UNIVERSE),
@@ -179,6 +181,7 @@ export const DmxOutputSchema = z.discriminatedUnion('kind', [
     id,
     name: z.string().default(''),
     kind: z.literal('sacn'),
+    enabled: z.boolean().default(true),
     universe: clampedInt(SACN_MIN_UNIVERSE, SACN_MAX_UNIVERSE),
     /** null = multicast */
     host: z.string().min(1).nullable().default(null),
@@ -190,6 +193,7 @@ export const DmxOutputSchema = z.discriminatedUnion('kind', [
     id,
     name: z.string().default(''),
     kind: z.literal('enttec-pro'),
+    enabled: z.boolean().default(true),
     portPath: z.string().min(1),
   }),
 ])
