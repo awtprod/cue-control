@@ -12,6 +12,9 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'cue-media-'))
   await writeFile(join(dir, 'tone.wav'), bytes)
   await writeFile(join(dir, 'secret.txt'), 'not referenced')
+  await writeFile(join(dir, 'notes.txt'), 'referenced, but not media')
+  await writeFile(join(dir, 'id_ed25519'), 'a key')
+  await writeFile(join(dir, 'clip.mp4'), bytes)
 })
 afterAll(async () => {
   await rm(dir, { recursive: true, force: true })
@@ -93,5 +96,30 @@ describe('cue-media:// protocol', () => {
     expect(parseRange('bytes=0-1,4-5', 10)).toBeNull()
     expect(parseRange('bytes=-0', 10)).toBe('unsatisfiable')
     expect(parseRange('bytes=7-3', 10)).toBe('unsatisfiable')
+  })
+
+  it('a show that references non-media files cannot fetch them, and a ref of the wrong kind is refused', async () => {
+    const show = createShow()
+    const ref = (path: string, kind: 'audio' | 'video' | 'image') => ({ path, kind, durationMs: null, width: null, height: null })
+    show.scenes[0]!.cues.push(
+      createAudioCue({ media: ref('notes.txt', 'audio') }),
+      createAudioCue({ media: ref('id_ed25519', 'audio') }),
+      createAudioCue({ media: ref(join(dir, 'secret.txt'), 'audio') }),
+      createAudioCue({ media: ref('clip.mp4', 'audio') }),
+    )
+    const registry = new MediaRegistry()
+    const showFile = join(dir, 'show.cueshow')
+    registry.update(show, showFile)
+    for (const name of ['notes.txt', 'id_ed25519', 'secret.txt']) {
+      const url = `cue-media://media/${registry.tokenForPath(join(dir, name))}`
+      expect((await handleMediaRequest(new Request(url), registry)).status, name).toBe(404)
+    }
+    expect(registry.urlFor(ref('notes.txt', 'audio'), showFile)).toBeNull()
+    // an mp4 soundtrack is fine for audio, but an mp4 is not an image
+    expect(registry.urlFor(ref('clip.mp4', 'audio'), showFile)).not.toBeNull()
+    const asImage = createShow()
+    asImage.scenes[0]!.cues.push(createAudioCue({ media: ref('clip.mp4', 'image') }))
+    registry.update(asImage, showFile)
+    expect(registry.urlFor(ref('clip.mp4', 'image'), showFile)).toBeNull()
   })
 })

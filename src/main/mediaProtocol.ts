@@ -39,6 +39,24 @@ const CONTENT_TYPES: Record<string, string> = {
   '.avif': 'image/avif',
 }
 
+const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.wave', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac', '.aif', '.aiff']
+const VIDEO_EXTENSIONS = ['.mp4', '.m4v', '.mov', '.webm', '.mkv', '.ogv']
+const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif']
+
+/**
+ * File extensions a ref of each kind may serve. An audio cue may also play the soundtrack of a
+ * video container. Anything else (text, keys, documents) is never served, whatever the show says.
+ */
+export const SERVABLE_EXTENSIONS: Readonly<Record<MediaKind, ReadonlySet<string>>> = {
+  audio: new Set([...AUDIO_EXTENSIONS, ...VIDEO_EXTENSIONS]),
+  video: new Set(VIDEO_EXTENSIONS),
+  image: new Set(IMAGE_EXTENSIONS),
+}
+
+export function isServable(path: string, kind: MediaKind): boolean {
+  return SERVABLE_EXTENSIONS[kind].has(extname(path).toLowerCase())
+}
+
 export function contentTypeFor(path: string): string {
   return CONTENT_TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream'
 }
@@ -67,7 +85,7 @@ export class MediaRegistry {
     const add = (ref: MediaRef | null) => {
       if (ref === null) return
       const abs = resolveMediaPath(ref.path, showFilePath)
-      if (abs !== null) next.set(this.tokenForPath(abs), { absPath: abs, kind: ref.kind })
+      if (abs !== null && isServable(abs, ref.kind)) next.set(this.tokenForPath(abs), { absPath: abs, kind: ref.kind })
     }
     for (const scene of show.scenes) for (const cue of scene.cues) if (cue.type !== 'light') add(cue.media)
     for (const cue of extraCues) if (cue.type !== 'light') add(cue.media)
@@ -127,7 +145,7 @@ export async function handleMediaRequest(request: Request, registry: MediaRegist
   }
   const token = url.pathname.replace(/^\/+/, '')
   const entry = url.protocol === `${MEDIA_SCHEME}:` && url.hostname === HOST && /^[A-Za-z0-9_-]{16,}$/.test(token) ? registry.lookup(token) : null
-  if (entry === null) return plain(404, 'Not found')
+  if (entry === null || !isServable(entry.absPath, entry.kind)) return plain(404, 'Not found')
 
   let size: number
   try {

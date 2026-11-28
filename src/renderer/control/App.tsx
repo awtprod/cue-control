@@ -159,7 +159,7 @@ export function App() {
               </div>
               <div className="row small">
                 <span>{seconds(i.elapsedMs)}</span>
-                <span>{i.remainingMs === null ? '∞' : `-${seconds(i.remainingMs)}`}</span>
+                <span data-testid="remaining">{i.remainingMs === null ? 'no end' : `${seconds(i.remainingMs)} left`}</span>
                 <button onClick={() => run(window.cue.invoke('transport.release', { instanceId: i.instanceId }))}>Release</button>
                 <button onClick={() => run(window.cue.invoke('transport.stop', { instanceId: i.instanceId }))}>Stop</button>
               </div>

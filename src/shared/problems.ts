@@ -43,6 +43,7 @@ export function findProblems(show: Show): ShowProblem[] {
           if (cue.outMs !== null && cue.outMs <= cue.inMs) add('warning', 'Trim out is not after trim in: nothing will play.')
           break
         case 'light':
+          if (Object.keys(cue.look).length === 0) add('warning', 'The look is empty: the cue finishes as soon as it starts.')
           for (const fixtureId of Object.keys(cue.look)) {
             if (!fixtureIds.has(fixtureId)) add('error', 'The look sets a fixture that does not exist.', fixtureId)
           }

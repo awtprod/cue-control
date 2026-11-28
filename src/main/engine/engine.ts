@@ -1,21 +1,33 @@
 // The cue engine (DESIGN.md section 4). Pure TypeScript: no Electron, no timers, no I/O.
-// Time comes from the injected clock (for commands) and from tick(nowMs). Every transition is
-// processed at its exact due time, in time order, so results do not depend on the tick rate.
+// Time comes from the injected clock (for commands) and from tick(nowMs) / lightFrame(nowMs).
+// Every transition is processed at its exact due time, in time order, so results do not depend on
+// the tick rate.
 
 import { fadeInLevel, fadeOutLevel } from '../../shared/curves'
 import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent } from '../../shared/engine'
+import { hasOwn, own } from '../../shared/own'
 import type { Cue, Curve, Scene, Show } from '../../shared/schema'
 import { mixLayers, type MixLayer } from './mixer'
 import type { Engine, EngineOptions } from './types'
 
-/** Whole-instance key for video holds; lights use fixture ids as keys. */
+/** Whole-instance key for audio/video; lights use fixture ids as keys. */
 const WHOLE = '*'
 const MAX_ERRORS = 20
 /** Safety valve for the event loop. A real show never gets near this in one call. */
 const MAX_STEPS_PER_CALL = 100_000
+/** How long the engine waits for the output window to finish a layer-0 handoff before cutting. */
+export const HANDOFF_SAFETY_MS = 5_000
 
+/**
+ * A key (fixture, or WHOLE) of an instance that no longer follows the instance's own envelope.
+ * hold:    frozen at `level` while a newer cue (`under`) fades in on top (dipless takeover, 4.5).
+ * handoff: layer-0 video only: `under` reached full; waiting for the output window's `stopped`.
+ * fade:    leaving on its own from `from`.
+ * gone:    no longer contributes.
+ */
 type Part =
   | { mode: 'hold'; level: number; under: string }
+  | { mode: 'handoff'; level: number; under: string; deadline: number }
   | { mode: 'fade'; from: number; startAt: number; ms: number; curve: Curve }
   | { mode: 'gone' }
 
@@ -29,6 +41,8 @@ interface FadeOut {
 interface Instance {
   id: string
   seq: number
+  /** One GO or one fire(), shared by every follower it chains. */
+  launchId: number
   cue: Readonly<Cue>
   sceneId: string
   triggerAt: number
@@ -41,9 +55,11 @@ interface Instance {
   naturalFadeOutAt: number | null
   endAt: number | null
   fullReached: boolean
+  /** The instance's own fade-out (applies to keys without a part). */
   fadeOut: FadeOut | null
-  /** Set once the instance is being replaced (4.5): per-fixture (light) or WHOLE (video layer 0). */
-  parts: Map<string, Part> | null
+  /** Light only: the own envelope has finished; keys without a part no longer contribute. */
+  baseDone: boolean
+  parts: Map<string, Part>
   followerCueId: string | null
   suppressFollowers: boolean
   playSent: boolean
@@ -64,27 +80,37 @@ function deepFreeze<T>(value: T): T {
   return value
 }
 
-function isMedia(cue: Readonly<Cue>): cue is Readonly<Extract<Cue, { type: 'audio' | 'video' }>> {
+type MediaCue = Extract<Cue, { type: 'audio' | 'video' }>
+
+function isMedia(cue: Readonly<Cue>): cue is Readonly<MediaCue> {
   return cue.type === 'audio' || cue.type === 'video'
 }
 
-/** Live time from start to end of the fade-out, or null when the cue has no natural end (4.3). */
-export function naturalLiveMs(cue: Readonly<Cue>): number | null {
+/**
+ * Live time from start to end of the fade-out, or null when the cue has no natural end (4.3).
+ * `reportedDurationMs` is the player's duration, used when the media was never probed.
+ */
+export function naturalLiveMs(cue: Readonly<Cue>, reportedDurationMs: number | null = null): number | null {
   if (cue.timing.durationMs !== null) return cue.timing.durationMs
   if (cue.type === 'light') return null
   const media = cue.media
   if (media === null || media.kind === 'image') return null
   if (cue.type === 'video' && cue.holdLastFrame) return null
   if (cue.loop) return null
-  let end = cue.outMs ?? media.durationMs
+  const mediaMs = media.durationMs ?? reportedDurationMs
+  let end = cue.outMs ?? mediaMs
   if (end === null) return null
-  if (media.durationMs !== null) end = Math.min(end, media.durationMs)
+  if (mediaMs !== null) end = Math.min(end, mediaMs)
   return Math.max(0, end - cue.inMs)
 }
 
 function isStepStart(scene: Scene, index: number): boolean {
   const cue = scene.cues[index]
   return cue !== undefined && (index === 0 || cue.start.trigger === 'go')
+}
+
+function keysOf(i: Instance): string[] {
+  return i.cue.type === 'light' ? Object.keys(i.cue.look) : [WHOLE]
 }
 
 export function createEngine(initialShow: Show, options: EngineOptions): Engine {
@@ -100,7 +126,10 @@ class CueEngine implements Engine {
   private blackout = false
   private errors: EngineError[] = []
   private cursor = Number.NEGATIVE_INFINITY
+  /** The time runUntil is advancing to; used to tell players how late a start is. */
+  private runTarget = Number.NEGATIVE_INFINITY
   private seq = 0
+  private launchSeq = 0
   private lastGoAt: number | null = null
   private changedFlag = false
   private outbox: MediaCommand[] = []
@@ -118,15 +147,15 @@ class CueEngine implements Engine {
 
   setShow(show: Show): void {
     this.command(() => {
-      const sameShow = show.id === this.show.id
+      const prev = this.show
+      const sameShow = show.id === prev.id
       this.show = show
       const before = JSON.stringify(this.playhead)
       const ph = this.playhead
       if (!sameShow || ph === null) {
         this.playhead = this.firstStepOfShow()
       } else if (ph.cueId !== null) {
-        const found = this.findCue(ph.cueId)
-        this.playhead = found ? { sceneId: found.scene.id, cueId: ph.cueId } : this.firstStepOfShow()
+        this.playhead = this.revalidatePlayhead(prev, ph.sceneId, ph.cueId)
       } else if (!this.show.scenes.some((s) => s.id === ph.sceneId)) {
         this.playhead = this.firstStepOfShow()
       }
@@ -149,13 +178,24 @@ class CueEngine implements Engine {
       }
       this.lastGoAt = t
       for (const a of this.snapshot()) {
-        if (a.cue.release.on === 'next-go') this.releaseInstance(a, t)
+        if (a.cue.release.on === 'next-go' && this.instances.has(a.id)) this.releaseInstance(a, t)
       }
       const ph = this.playhead
       if (ph === null || ph.cueId === null) return
-      const found = this.findCue(ph.cueId)
+      let found = this.findCue(ph.cueId)
       if (!found) return
-      this.trigger(found.cue, found.scene.id, t)
+      if (!found.cue.enabled) {
+        // A disabled standby cue (live edit or setPlayhead) is skipped: GO runs the next enabled step.
+        const next = this.nextStepAfter(found.sceneIndex, found.cueIndex)
+        found = next?.cueId ? this.findCue(next.cueId) : null
+        if (!found) {
+          this.playhead = next
+          this.queuePreload()
+          this.changed()
+          return
+        }
+      }
+      this.trigger(found.cue, found.scene.id, t, ++this.launchSeq)
       this.playhead = this.nextStepAfter(found.sceneIndex, found.cueIndex)
       this.queuePreload()
       this.changed()
@@ -169,7 +209,7 @@ class CueEngine implements Engine {
         this.log('warn', `fire: no cue ${cueId}`)
         return
       }
-      this.trigger(found.cue, found.scene.id, t)
+      this.trigger(found.cue, found.scene.id, t, ++this.launchSeq)
     })
   }
 
@@ -200,33 +240,46 @@ class CueEngine implements Engine {
   stop(instanceId: string): void {
     this.command((t) => {
       const a = this.instances.get(instanceId)
-      if (a) this.done(a, t, { sendStop: true })
+      if (!a) return
+      if (a.startAt === null) a.suppressFollowers = true // a cancelled pre-wait does not chain
+      this.done(a, t, { sendStop: true })
     })
   }
 
   stopAll(): void {
     this.command((t) => {
       const ms = this.show.settings.panicFadeMs
-      for (const a of this.snapshot()) a.suppressFollowers = true
-      for (const a of this.snapshot()) {
-        if (!this.instances.has(a.id)) continue
-        if (a.startAt === null) {
-          this.done(a, t, { sendStop: false })
-        } else if (a.parts !== null) {
-          let sentFade = false
-          for (const [k, p] of a.parts) {
-            if (p.mode === 'gone') continue
-            if (p.mode === 'fade' && p.startAt + p.ms <= t + ms) continue
-            a.parts.set(k, { mode: 'fade', from: this.partLevel(a, k, t), startAt: t, ms, curve: a.cue.timing.fadeOutCurve })
-            sentFade = true
-          }
-          if (sentFade && a.cue.type === 'video') this.sendFadeOut(a, ms, a.cue.timing.fadeOutCurve)
-          this.changed()
-        } else if (a.fadeOut !== null && a.fadeOut.startAt + a.fadeOut.ms <= t + ms) {
-          continue
-        } else {
-          this.beginFadeOut(a, t, ms, a.cue.timing.fadeOutCurve)
+      const all = this.snapshot()
+      for (const a of all) a.suppressFollowers = true
+      for (const a of all) if (a.startAt === null) this.done(a, t, { sendStop: false })
+      const live = all.filter((a) => this.instances.has(a.id))
+      // Pass 1: every hold (and pending handoff) becomes the panic fade from where it is, so no
+      // later step in this pass can turn a held fixture into a cut.
+      for (const a of live) {
+        let touched = false
+        for (const [k, p] of a.parts) {
+          if (p.mode === 'gone') continue
+          if (p.mode === 'fade' && p.startAt + p.ms <= t + ms) continue
+          a.parts.set(k, { mode: 'fade', from: this.levelOf(a, k, t), startAt: t, ms, curve: a.cue.timing.fadeOutCurve })
+          touched = true
         }
+        if (touched) {
+          if (a.cue.type === 'video') this.sendFadeOut(a, ms, a.cue.timing.fadeOutCurve, true)
+          this.changed()
+        }
+      }
+      // Pass 2: the instances' own envelopes.
+      for (const a of live) {
+        if (!this.instances.has(a.id)) continue
+        if (this.hasBaseKeys(a) && !a.baseDone) {
+          if (!(a.fadeOut !== null && a.fadeOut.startAt + a.fadeOut.ms <= t + ms)) {
+            a.fadeOut = { startAt: t, from: this.baseLevel(a, t), ms, curve: a.cue.timing.fadeOutCurve }
+            this.sendFadeOut(a, ms, a.cue.timing.fadeOutCurve, true)
+            this.releaseHoldersUnder(a, null, t)
+            this.changed()
+          }
+        }
+        this.settle(a, t)
       }
     })
   }
@@ -260,18 +313,21 @@ class CueEngine implements Engine {
     })
   }
 
+  /** Advances the engine to `nowMs` (like tick), then mixes. A time behind the engine reads at the engine's time. */
   lightFrame(nowMs: number): Map<string, FixtureState> {
+    this.tick(nowMs)
+    const t = Number.isFinite(this.cursor) ? Math.max(this.cursor, nowMs) : nowMs
     const layers = [...this.instances.values()]
-      .filter((i) => i.cue.type === 'light' && i.startAt !== null && i.startAt <= nowMs)
+      .filter((i) => i.cue.type === 'light' && i.startAt !== null && i.startAt <= t)
       .sort((a, b) => (a.startAt as number) - (b.startAt as number) || a.seq - b.seq)
     const out = new Map<string, FixtureState>()
     for (const fixture of this.show.lighting.fixtures) {
       const stack: MixLayer[] = []
       for (const layer of layers) {
         if (layer.cue.type !== 'light') continue
-        const entry = layer.cue.look[fixture.id]
+        const entry = own(layer.cue.look, fixture.id)
         if (entry === undefined) continue
-        stack.push({ entry, weight: this.partLevel(layer, fixture.id, nowMs) })
+        stack.push({ entry, weight: this.levelOf(layer, fixture.id, t) })
       }
       out.set(fixture.id, mixLayers(stack, this.lightMaster, this.blackout))
     }
@@ -298,6 +354,7 @@ class CueEngine implements Engine {
       if (!a) return // stale: the instance already finished
       switch (e.kind) {
         case 'started':
+          this.adoptReportedDuration(a, e.durationMs)
           return
         case 'ended':
           if (a.cue.type === 'video' && a.cue.holdLastFrame) return
@@ -305,6 +362,7 @@ class CueEngine implements Engine {
           this.done(a, t, { sendStop: false })
           return
         case 'stopped':
+          a.exitSent = true
           this.done(a, t, { sendStop: false })
           return
         case 'error':
@@ -329,6 +387,7 @@ class CueEngine implements Engine {
   private command(fn: (t: number) => void): void {
     const t = this.now()
     this.runUntil(t)
+    this.runTarget = t
     fn(t)
     this.runUntil(t)
     this.flush()
@@ -379,8 +438,8 @@ class CueEngine implements Engine {
 
   // ---------------------------------------------------------------- show lookups
 
-  private findCue(cueId: string): { cue: Cue; scene: Scene; sceneIndex: number; cueIndex: number } | null {
-    const scenes = this.show.scenes
+  private findCue(cueId: string, show: Show = this.show): { cue: Cue; scene: Scene; sceneIndex: number; cueIndex: number } | null {
+    const scenes = show.scenes
     for (let s = 0; s < scenes.length; s++) {
       const scene = scenes[s] as Scene
       const c = scene.cues.findIndex((q) => q.id === cueId)
@@ -406,13 +465,20 @@ class CueEngine implements Engine {
     return first ? { sceneId: first.id, cueId: null } : null
   }
 
+  /** The next enabled step in the same scene after `cueIndex`, or null. */
+  private nextStepInScene(scene: Scene, cueIndex: number): string | null {
+    for (let i = cueIndex + 1; i < scene.cues.length; i++) {
+      const cue = scene.cues[i] as Cue
+      if (cue.enabled && cue.start.trigger === 'go') return cue.id
+    }
+    return null
+  }
+
   private nextStepAfter(sceneIndex: number, cueIndex: number): { sceneId: string; cueId: string | null } | null {
     const scene = this.show.scenes[sceneIndex]
     if (!scene) return this.firstStepOfShow()
-    for (let i = cueIndex + 1; i < scene.cues.length; i++) {
-      const cue = scene.cues[i] as Cue
-      if (cue.enabled && cue.start.trigger === 'go') return { sceneId: scene.id, cueId: cue.id }
-    }
+    const inScene = this.nextStepInScene(scene, cueIndex)
+    if (inScene !== null) return { sceneId: scene.id, cueId: inScene }
     if (this.show.settings.autoAdvanceScenes) {
       for (let s = sceneIndex + 1; s < this.show.scenes.length; s++) {
         const next = this.show.scenes[s] as Scene
@@ -421,6 +487,34 @@ class CueEngine implements Engine {
       }
     }
     return { sceneId: scene.id, cueId: null }
+  }
+
+  /**
+   * After a live edit: keep the standby cue if it still exists and is enabled (following it to
+   * another scene if it moved). If it was disabled, stand by on the next enabled step of its scene;
+   * if it was deleted, on the next surviving step after where it was. Otherwise park at the end of
+   * that scene. Only when the scene itself is gone does standby go back to the start of the show.
+   */
+  private revalidatePlayhead(prev: Show, sceneId: string, cueId: string): { sceneId: string; cueId: string | null } | null {
+    const found = this.findCue(cueId)
+    if (found && found.cue.enabled) return { sceneId: found.scene.id, cueId }
+    if (found) {
+      const next = this.nextStepInScene(found.scene, found.cueIndex)
+      return { sceneId: found.scene.id, cueId: next }
+    }
+    const scene = this.show.scenes.find((s) => s.id === sceneId)
+    if (!scene) return this.firstStepOfShow()
+    const oldScene = prev.scenes.find((s) => s.id === sceneId)
+    const oldIndex = oldScene ? oldScene.cues.findIndex((c) => c.id === cueId) : -1
+    if (oldScene && oldIndex >= 0) {
+      for (let i = oldIndex + 1; i < oldScene.cues.length; i++) {
+        const survivor = scene.cues.findIndex((c) => c.id === (oldScene.cues[i] as Cue).id)
+        if (survivor >= 0 && isStepStart(scene, survivor) && (scene.cues[survivor] as Cue).enabled) {
+          return { sceneId, cueId: (scene.cues[survivor] as Cue).id }
+        }
+      }
+    }
+    return { sceneId, cueId: null }
   }
 
   private queuePreload(): void {
@@ -442,11 +536,11 @@ class CueEngine implements Engine {
 
   // ---------------------------------------------------------------- triggering and chaining
 
-  private trigger(cue: Cue, sceneId: string, t: number): void {
+  private trigger(cue: Cue, sceneId: string, t: number, launchId: number): void {
     // Firing a cue that already has a live instance restarts it: the old instance is cut.
     // A restart is not the cue finishing, so it does not chain after-previous followers.
     for (const a of this.snapshot()) {
-      if (a.cue.id === cue.id) {
+      if (a.cue.id === cue.id && this.instances.has(a.id)) {
         a.suppressFollowers = true
         this.done(a, t, { sendStop: true })
       }
@@ -458,12 +552,13 @@ class CueEngine implements Engine {
 
     if (!cue.enabled) {
       // Disabled: treated as started and finished instantly, so both kinds of follower trigger now.
-      if (follower) this.trigger(follower, sceneId, t)
+      if (follower) this.trigger(follower, sceneId, t, launchId)
       return
     }
     const inst: Instance = {
       id: `inst-${++this.seq}`,
       seq: this.seq,
+      launchId,
       cue: deepFreeze(structuredClone(cue)),
       sceneId,
       triggerAt: t,
@@ -474,7 +569,8 @@ class CueEngine implements Engine {
       endAt: null,
       fullReached: false,
       fadeOut: null,
-      parts: null,
+      baseDone: false,
+      parts: new Map(),
       followerCueId: follower?.start.trigger === 'after-previous' ? follower.id : null,
       suppressFollowers: false,
       playSent: false,
@@ -482,18 +578,14 @@ class CueEngine implements Engine {
     }
     this.instances.set(inst.id, inst)
     this.changed()
-    if (follower?.start.trigger === 'with-previous') this.trigger(follower, sceneId, t)
-  }
-
-  private triggerFollower(cueId: string, t: number): void {
-    const found = this.findCue(cueId)
-    if (found) this.trigger(found.cue, found.scene.id, t)
+    if (follower?.start.trigger === 'with-previous') this.trigger(follower, sceneId, t, launchId)
   }
 
   // ---------------------------------------------------------------- the event loop
 
   private runUntil(target: number): void {
     if (!Number.isFinite(target)) return
+    this.runTarget = Number.isFinite(this.cursor) ? Math.max(this.cursor, target) : target
     for (let steps = 0; ; steps++) {
       if (steps >= MAX_STEPS_PER_CALL) {
         this.log('error', `event loop exceeded ${MAX_STEPS_PER_CALL} steps; deferring the rest to the next tick`)
@@ -516,14 +608,19 @@ class CueEngine implements Engine {
     if (!Number.isFinite(this.cursor) || target > this.cursor) this.cursor = target
   }
 
+  private hasBaseKeys(i: Instance): boolean {
+    return keysOf(i).some((k) => !i.parts.has(k))
+  }
+
   private nextDue(i: Instance): number {
     if (i.startAt === null) return i.triggerAt + i.cue.timing.preWaitMs
     let due = Number.POSITIVE_INFINITY
-    if (i.parts !== null) {
-      for (const p of i.parts.values()) if (p.mode === 'fade') due = Math.min(due, p.startAt + p.ms)
-      if (i.cue.type !== 'light' && i.endAt !== null) due = Math.min(due, i.endAt)
-      return due
+    for (const p of i.parts.values()) {
+      if (p.mode === 'fade') due = Math.min(due, p.startAt + p.ms)
+      else if (p.mode === 'handoff') due = Math.min(due, p.deadline)
     }
+    if (i.cue.type !== 'light' && i.endAt !== null) due = Math.min(due, i.endAt)
+    if (!this.hasBaseKeys(i) || i.baseDone) return due
     if (!i.fullReached && i.fadeOut === null) due = Math.min(due, i.startAt + i.fadeInMs)
     if (i.fadeOut !== null) due = Math.min(due, i.fadeOut.startAt + i.fadeOut.ms)
     else if (i.naturalFadeOutAt !== null) due = Math.min(due, i.naturalFadeOutAt)
@@ -536,38 +633,54 @@ class CueEngine implements Engine {
       this.start(i, t)
       return
     }
-    if (i.parts !== null) {
-      let changed = false
-      for (const [k, p] of i.parts) {
-        if (p.mode === 'fade' && p.startAt + p.ms <= t) {
-          i.parts.set(k, { mode: 'gone' })
-          changed = true
+    for (const [k, p] of i.parts) {
+      if (p.mode === 'fade' && p.startAt + p.ms <= t) {
+        i.parts.set(k, { mode: 'gone' })
+        this.changed()
+      } else if (p.mode === 'handoff' && p.deadline <= t) {
+        // The output window never confirmed the handoff: cut.
+        this.log('warn', `no handoff from the player for ${i.id}; cutting it`)
+        if (i.playSent && !i.exitSent) {
+          this.outbox.push({ kind: 'stop', instanceId: i.id })
+          i.exitSent = true
         }
+        i.parts.set(k, { mode: 'gone' })
+        this.changed()
       }
-      if (i.cue.type !== 'light' && i.endAt !== null && t >= i.endAt) {
-        this.done(i, t, { sendStop: true })
-        return
-      }
-      if ([...i.parts.values()].every((p) => p.mode === 'gone')) {
-        this.done(i, t, { sendStop: true })
-        return
-      }
-      if (changed) this.changed()
-      return
     }
-    if (!i.fullReached && i.fadeOut === null && t >= i.startAt + i.fadeInMs) this.reachFull(i, t)
-    if (!this.instances.has(i.id)) return
-    if (i.fadeOut !== null && t >= i.fadeOut.startAt + i.fadeOut.ms) {
+    if (i.cue.type !== 'light' && i.endAt !== null && t >= i.endAt) {
       this.done(i, t, { sendStop: true })
       return
     }
-    if (i.endAt !== null && t >= i.endAt) {
-      this.done(i, t, { sendStop: true })
-      return
+    if (this.hasBaseKeys(i) && !i.baseDone) {
+      if (!i.fullReached && i.fadeOut === null && t >= i.startAt + i.fadeInMs) this.reachFull(i, t)
+      if (!this.instances.has(i.id)) return
+      const fadeEnded = i.fadeOut !== null && t >= i.fadeOut.startAt + i.fadeOut.ms
+      const ended = i.endAt !== null && t >= i.endAt
+      if (fadeEnded || ended) {
+        if (i.cue.type !== 'light') {
+          this.done(i, t, { sendStop: true })
+          return
+        }
+        i.baseDone = true
+        this.releaseHoldersUnder(i, null, t)
+        this.changed()
+      } else if (i.fadeOut === null && i.naturalFadeOutAt !== null && t >= i.naturalFadeOutAt) {
+        this.beginFadeOut(i, t, i.naturalFadeOutMs, i.cue.timing.fadeOutCurve)
+      }
     }
-    if (i.fadeOut === null && i.naturalFadeOutAt !== null && t >= i.naturalFadeOutAt) {
-      this.beginFadeOut(i, t, i.naturalFadeOutMs, i.cue.timing.fadeOutCurve)
-    }
+    this.settle(i, t)
+  }
+
+  /** Finish the instance once nothing of it contributes any more. */
+  private settle(i: Instance, t: number): void {
+    if (!this.instances.has(i.id) || i.startAt === null) return
+    const anyLeft = keysOf(i).some((k) => {
+      const p = i.parts.get(k)
+      if (p === undefined) return !i.baseDone
+      return p.mode !== 'gone'
+    })
+    if (!anyLeft) this.done(i, t, { sendStop: true })
   }
 
   private start(i: Instance, t: number): void {
@@ -577,30 +690,62 @@ class CueEngine implements Engine {
       this.fail(i, 'No media file', t)
       return
     }
-    let fi = cue.timing.fadeInMs
-    let fo = cue.timing.fadeOutMs
-    const live = naturalLiveMs(cue)
-    if (live !== null) {
-      if (fi + fo > live) {
-        const k = fi + fo > 0 ? live / (fi + fo) : 0
-        fi *= k
-        fo *= k
-      }
-      i.endAt = t + live
-      i.naturalFadeOutAt = i.endAt - fo
-    }
-    i.fadeInMs = fi
-    i.naturalFadeOutMs = fo
+    this.plan(i, naturalLiveMs(cue))
     this.changed()
 
     this.applyStartReleases(i, t)
     if (!this.instances.has(i.id)) return
 
     if (isMedia(cue)) {
-      this.outbox.push({ kind: 'play', instanceId: i.id, cue: cue as Extract<Cue, { type: 'audio' | 'video' }>, fadeInMs: fi, fadeInCurve: cue.timing.fadeInCurve })
+      const replaces = [...this.instances.values()]
+        .filter((h) => {
+          const p = h.parts.get(WHOLE)
+          return h !== i && p !== undefined && (p.mode === 'hold' || p.mode === 'handoff') && p.under === i.id
+        })
+        .map((h) => h.id)
+      this.outbox.push({
+        kind: 'play',
+        instanceId: i.id,
+        cue: cue as MediaCue,
+        fadeInMs: i.fadeInMs,
+        fadeInCurve: cue.timing.fadeInCurve,
+        lateByMs: Math.max(0, this.runTarget - t),
+        replaces,
+      })
       i.playSent = true
     }
-    if (fi <= 0) this.reachFull(i, t)
+    if (i.fadeInMs <= 0) this.reachFull(i, t)
+    this.settle(i, t) // an empty look has nothing to show
+  }
+
+  /** Schedule fades and the natural end from a live time (4.3), scaling fades that do not fit. */
+  private plan(i: Instance, live: number | null): void {
+    let fi = i.cue.timing.fadeInMs
+    let fo = i.cue.timing.fadeOutMs
+    if (live !== null && fi + fo > live) {
+      const k = fi + fo > 0 ? live / (fi + fo) : 0
+      fi *= k
+      fo *= k
+    }
+    i.fadeInMs = fi
+    i.naturalFadeOutMs = fo
+    if (live !== null && i.startAt !== null) {
+      i.endAt = i.startAt + live
+      i.naturalFadeOutAt = i.endAt - fo
+    }
+  }
+
+  /** The player reported a duration for media that was never probed: schedule the natural end now. */
+  private adoptReportedDuration(i: Instance, durationMs: number | null): void {
+    if (durationMs === null || i.startAt === null || i.endAt !== null || !isMedia(i.cue)) return
+    if (i.cue.media?.durationMs !== null) return
+    const live = naturalLiveMs(i.cue, durationMs)
+    if (live === null) return
+    // The fade-in is already running with its length; only the fade-out has to fit what is left.
+    i.endAt = i.startAt + live
+    i.naturalFadeOutMs = Math.min(i.cue.timing.fadeOutMs, Math.max(0, live - i.fadeInMs))
+    i.naturalFadeOutAt = i.endAt - i.naturalFadeOutMs
+    this.changed()
   }
 
   // ---------------------------------------------------------------- release rules (4.4, 4.5)
@@ -615,7 +760,7 @@ class CueEngine implements Engine {
       } else if (r.on === 'cue-start') {
         if (r.cueId === b.cue.id) this.releaseInstance(a, t)
       } else if (r.on === 'replaced') {
-        if (a.startAt !== null && a.fadeOut === null && a.parts === null) this.replace(a, b, t)
+        if (a.startAt !== null && a.fadeOut === null && !a.baseDone) this.replace(a, b, t)
       }
     }
   }
@@ -623,118 +768,122 @@ class CueEngine implements Engine {
   private replace(a: Instance, b: Instance, t: number): void {
     const ac = a.cue
     const bc = b.cue
+    if (ac.type === 'light' && bc.type === 'light') {
+      // Tracking: B takes over exactly the fixtures it sets; A keeps the rest.
+      let took = false
+      for (const k of Object.keys(bc.look)) {
+        if (!hasOwn(ac.look, k) || a.parts.has(k)) continue
+        a.parts.set(k, { mode: 'hold', level: this.baseLevel(a, t), under: b.id })
+        this.transferHolders(a, k, b)
+        took = true
+      }
+      if (took) this.changed()
+      return
+    }
+    // Media launched together (one GO or fire() and its followers) never replace each other.
+    if (a.launchId === b.launchId) return
     if (ac.type === 'audio' && bc.type === 'audio') {
       if (bc.release.on === 'replaced') this.beginFadeOut(a, t, ac.timing.fadeOutMs, ac.timing.fadeOutCurve)
       return
     }
     if (ac.type === 'video' && bc.type === 'video') {
-      if (ac.outputId !== bc.outputId || ac.layer !== bc.layer) return
+      if (ac.outputId !== bc.outputId || ac.layer !== bc.layer || a.parts.has(WHOLE)) return
       if (ac.layer >= 1) {
         this.beginFadeOut(a, t, ac.timing.fadeOutMs, ac.timing.fadeOutCurve)
         return
       }
-      // Layer 0: A holds until B is at full, then A is cut.
-      a.parts = new Map([[WHOLE, { mode: 'hold', level: this.baseLevel(a, t), under: b.id }]])
+      // Layer 0: A holds underneath until the output window hands over (see MediaCommand.play.replaces).
+      a.parts.set(WHOLE, { mode: 'hold', level: this.baseLevel(a, t), under: b.id })
       this.transferHolders(a, WHOLE, b)
-      this.changed()
-      return
-    }
-    if (ac.type === 'light' && bc.type === 'light') {
-      const aKeys = Object.keys(ac.look)
-      if (!aKeys.some((k) => k in bc.look)) return
-      const level = this.baseLevel(a, t)
-      a.parts = new Map()
-      for (const k of aKeys) {
-        if (k in bc.look) {
-          a.parts.set(k, { mode: 'hold', level, under: b.id })
-          this.transferHolders(a, k, b)
-        } else {
-          a.parts.set(k, { mode: 'fade', from: level, startAt: t, ms: ac.timing.fadeOutMs, curve: ac.timing.fadeOutCurve })
-          this.releaseHoldersUnder(a, new Set([k]), t)
-        }
-      }
       this.changed()
     }
   }
 
   /** Release = start the fade-out now over the cue's own fade-out (or cancel a pending pre-wait). */
   private releaseInstance(a: Instance, t: number): void {
-    const { fadeOutMs, fadeOutCurve } = a.cue.timing
     if (a.startAt === null) {
+      a.suppressFollowers = true // the operator moved on: a cancelled pre-wait does not chain
       this.done(a, t, { sendStop: false })
       return
     }
-    if (a.parts !== null) {
-      let converted = false
-      for (const [k, p] of a.parts) {
-        if (p.mode !== 'hold') continue
-        a.parts.set(k, { mode: 'fade', from: p.level, startAt: t, ms: fadeOutMs, curve: fadeOutCurve })
-        converted = true
-      }
-      if (converted) {
-        if (a.cue.type === 'video') this.sendFadeOut(a, fadeOutMs, fadeOutCurve)
-        this.changed()
-      }
-      return
-    }
-    if (a.fadeOut !== null) return
-    this.beginFadeOut(a, t, fadeOutMs, fadeOutCurve)
+    this.beginFadeOut(a, t, a.cue.timing.fadeOutMs, a.cue.timing.fadeOutCurve)
   }
 
+  /** The instance leaves: its own envelope fades and its held keys fade from where they are held. */
   private beginFadeOut(a: Instance, t: number, ms: number, curve: Curve): void {
-    if (ms <= 0) {
-      this.done(a, t, { sendStop: true })
-      return
+    let touched = false
+    for (const [k, p] of a.parts) {
+      if (p.mode !== 'hold' && p.mode !== 'handoff') continue
+      a.parts.set(k, { mode: 'fade', from: p.level, startAt: t, ms, curve })
+      touched = true
     }
-    a.fadeOut = { startAt: t, from: this.baseLevel(a, t), ms, curve }
-    this.sendFadeOut(a, ms, curve)
+    const base = this.hasBaseKeys(a) && !a.baseDone && a.fadeOut === null
+    if (base) {
+      a.fadeOut = { startAt: t, from: this.baseLevel(a, t), ms, curve }
+      touched = true
+    }
+    if (!touched) return
+    if (isMedia(a.cue)) {
+      if (ms <= 0) {
+        this.done(a, t, { sendStop: true })
+        return
+      }
+      this.sendFadeOut(a, ms, curve, false)
+    }
     this.releaseHoldersUnder(a, null, t)
     this.changed()
+    if (ms <= 0) {
+      if (base) a.baseDone = true
+      for (const [k, p] of a.parts) if (p.mode === 'fade') a.parts.set(k, { mode: 'gone' })
+    }
+    this.settle(a, t)
   }
 
-  private sendFadeOut(a: Instance, ms: number, curve: Curve): void {
-    if (!a.playSent) return
+  private sendFadeOut(a: Instance, ms: number, curve: Curve, force: boolean): void {
+    if (!a.playSent || (a.exitSent && !force)) return
     this.outbox.push({ kind: 'fade-out', instanceId: a.id, fadeOutMs: ms, curve })
     a.exitSent = true
   }
 
-  /** B reached full: every hold under B on B's keys is dropped (lights: fixture leaves A; video: A is cut). */
+  /**
+   * B reached full on its own envelope. Lights holding under B drop those fixtures. Layer-0 video
+   * holding under B moves to `handoff`: the output window removes it and reports `stopped`; the
+   * engine only cuts it if that does not happen within HANDOFF_SAFETY_MS.
+   */
   private reachFull(b: Instance, t: number): void {
     b.fullReached = true
     this.changed()
-    const keys = b.cue.type === 'light' ? new Set(Object.keys(b.cue.look)) : new Set([WHOLE])
+    const keys = new Set(keysOf(b))
     for (const a of this.snapshot()) {
-      if (a.parts === null) continue
+      if (a === b) continue
       let touched = false
       for (const [k, p] of a.parts) {
-        if (p.mode === 'hold' && p.under === b.id && keys.has(k)) {
-          a.parts.set(k, { mode: 'gone' })
-          touched = true
-        }
+        if (p.mode !== 'hold' || p.under !== b.id || !keys.has(k)) continue
+        a.parts.set(k, a.cue.type === 'video' ? { mode: 'handoff', level: p.level, under: b.id, deadline: t + HANDOFF_SAFETY_MS } : { mode: 'gone' })
+        touched = true
       }
-      if (!touched) continue
-      if (a.cue.type === 'video' && a.playSent && !a.exitSent) {
-        this.outbox.push({ kind: 'stop', instanceId: a.id })
-        a.exitSent = true
-      }
-      if ([...a.parts.values()].every((p) => p.mode === 'gone')) this.done(a, t, { sendStop: true })
+      if (touched) this.settle(a, t)
     }
   }
 
   /** B is leaving (on `keys`, or entirely when null): holders under it start their own fade-out from the held level. */
   private releaseHoldersUnder(b: Instance, keys: ReadonlySet<string> | null, t: number): void {
-    for (const a of this.instances.values()) {
-      if (a.parts === null || a === b) continue
+    for (const a of this.snapshot()) {
+      if (a === b) continue
       let converted = false
       for (const [k, p] of a.parts) {
-        if (p.mode === 'hold' && p.under === b.id && (keys === null || keys.has(k))) {
+        if ((p.mode === 'hold' || p.mode === 'handoff') && p.under === b.id && (keys === null || keys.has(k))) {
           a.parts.set(k, { mode: 'fade', from: p.level, startAt: t, ms: a.cue.timing.fadeOutMs, curve: a.cue.timing.fadeOutCurve })
           converted = true
         }
       }
       if (converted) {
-        if (a.cue.type === 'video') this.sendFadeOut(a, a.cue.timing.fadeOutMs, a.cue.timing.fadeOutCurve)
+        if (a.cue.type === 'video') this.sendFadeOut(a, a.cue.timing.fadeOutMs, a.cue.timing.fadeOutCurve, true)
         this.changed()
+        if (a.cue.timing.fadeOutMs <= 0) {
+          for (const [k, p] of a.parts) if (p.mode === 'fade' && p.ms <= 0) a.parts.set(k, { mode: 'gone' })
+          this.settle(a, t)
+        }
       }
     }
   }
@@ -742,7 +891,7 @@ class CueEngine implements Engine {
   /** A is now itself held under C on `key`: whoever held under A on that key now holds under C. */
   private transferHolders(a: Instance, key: string, c: Instance): void {
     for (const h of this.instances.values()) {
-      if (h.parts === null || h === a) continue
+      if (h === a) continue
       const p = h.parts.get(key)
       if (p?.mode === 'hold' && p.under === a.id) h.parts.set(key, { ...p, under: c.id })
     }
@@ -765,24 +914,27 @@ class CueEngine implements Engine {
     }
     this.releaseHoldersUnder(a, null, t)
     this.changed()
-    if (!a.suppressFollowers && a.followerCueId !== null) this.triggerFollower(a.followerCueId, t)
+    if (!a.suppressFollowers && a.followerCueId !== null) {
+      const found = this.findCue(a.followerCueId)
+      if (found) this.trigger(found.cue, found.scene.id, t, a.launchId)
+    }
   }
 
   // ---------------------------------------------------------------- levels and status
 
   private baseLevel(i: Instance, t: number): number {
-    if (i.startAt === null || t < i.startAt) return 0
+    if (i.startAt === null || t < i.startAt || i.baseDone) return 0
     if (i.fadeOut !== null && t >= i.fadeOut.startAt) {
       return Math.max(0, fadeOutLevel(i.fadeOut.curve, i.fadeOut.from, t - i.fadeOut.startAt, i.fadeOut.ms))
     }
     return fadeInLevel(i.cue.timing.fadeInCurve, t - i.startAt, i.fadeInMs)
   }
 
-  private partLevel(i: Instance, key: string, t: number): number {
-    if (i.parts === null) return this.baseLevel(i, t)
+  private levelOf(i: Instance, key: string, t: number): number {
     const p = i.parts.get(key)
-    if (p === undefined || p.mode === 'gone') return 0
-    if (p.mode === 'hold') return p.level
+    if (p === undefined) return this.baseLevel(i, t)
+    if (p.mode === 'gone') return 0
+    if (p.mode === 'hold' || p.mode === 'handoff') return p.level
     if (t < p.startAt) return p.from
     return Math.max(0, fadeOutLevel(p.curve, p.from, t - p.startAt, p.ms))
   }
@@ -793,37 +945,36 @@ class CueEngine implements Engine {
       const startsAt = i.triggerAt + i.cue.timing.preWaitMs
       return { ...base, state: 'prewait', level: 0, elapsedMs: Math.max(0, t - i.triggerAt), remainingMs: Math.max(0, startsAt - t) }
     }
-    let state: InstanceState
-    let level: number
-    let endsAt: number | null = null
-    if (i.parts !== null) {
-      state = 'fading-out'
-      level = 0
-      let held = false
-      let fadeEnd = Number.NEGATIVE_INFINITY
-      for (const [k, p] of i.parts) {
-        level = Math.max(level, this.partLevel(i, k, t))
-        if (p.mode === 'hold') held = true
-        if (p.mode === 'fade') fadeEnd = Math.max(fadeEnd, p.startAt + p.ms)
+    let level = 0
+    let unknown = false
+    let endsAt = Number.NEGATIVE_INFINITY
+    let baseLive = false
+    for (const k of keysOf(i)) {
+      level = Math.max(level, this.levelOf(i, k, t))
+      const p = i.parts.get(k)
+      if (p === undefined) {
+        if (i.baseDone) continue
+        baseLive = true
+        if (i.fadeOut !== null) endsAt = Math.max(endsAt, i.fadeOut.startAt + i.fadeOut.ms)
+        else if (i.endAt !== null) endsAt = Math.max(endsAt, i.endAt)
+        else unknown = true
+      } else if (p.mode === 'fade') {
+        endsAt = Math.max(endsAt, p.startAt + p.ms)
+      } else if (p.mode !== 'gone') {
+        unknown = true
       }
-      if (!held && Number.isFinite(fadeEnd)) endsAt = fadeEnd
-      if (i.cue.type !== 'light' && i.endAt !== null) endsAt = endsAt === null ? (held ? null : i.endAt) : Math.min(endsAt, i.endAt)
-    } else {
-      level = this.baseLevel(i, t)
-      if (i.fadeOut !== null) {
-        state = 'fading-out'
-        endsAt = i.fadeOut.startAt + i.fadeOut.ms
-      } else {
-        state = t < i.startAt + i.fadeInMs ? 'fading-in' : 'running'
-      }
-      if (i.endAt !== null) endsAt = endsAt === null ? i.endAt : Math.min(endsAt, i.endAt)
     }
+    let ends: number | null = unknown || !Number.isFinite(endsAt) ? null : endsAt
+    if (i.cue.type !== 'light' && i.endAt !== null) ends = ends === null ? i.endAt : Math.min(ends, i.endAt)
+    let state: InstanceState
+    if (baseLive && i.fadeOut === null) state = t < i.startAt + i.fadeInMs ? 'fading-in' : 'running'
+    else state = 'fading-out'
     return {
       ...base,
       state,
       level,
       elapsedMs: Math.max(0, t - i.startAt),
-      remainingMs: endsAt === null ? null : Math.max(0, endsAt - t),
+      remainingMs: ends === null ? null : Math.max(0, ends - t),
     }
   }
 }

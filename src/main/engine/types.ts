@@ -18,7 +18,11 @@ export interface Engine {
   panic(): void
   setLightMaster(level: number): void
   setBlackout(on: boolean): void
-  /** Mixed fixture states for time `nowMs`. Pure: does not advance the engine. */
+  /**
+   * Advance the engine to `nowMs` (exactly like tick), then return the mixed fixture states, so a
+   * lighting loop that stalled never emits a stale frame. Time never goes backwards: a `nowMs`
+   * behind the engine's time is evaluated at the engine's time.
+   */
   lightFrame(nowMs: number): Map<string, FixtureState>
   status(): EngineStatus
   handleMediaEvent(e: MediaEvent): void

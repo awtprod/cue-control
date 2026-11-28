@@ -162,17 +162,68 @@ describe('instance lifecycle and natural end (4.2, 4.3)', () => {
     expect(r.frame('f1').intensity).toBeCloseTo(0.4, 6)
   })
 
-  it('setShow keeps the playhead when its cue still exists, and resets it when it was deleted', () => {
-    const show = makeShow([{ id: 's1', cues: [audio('a'), audio('b'), audio('c')] }])
+  it('setShow keeps the playhead on its cue when it moves, even to another scene', () => {
+    const show = makeShow([
+      { id: 's1', cues: [audio('a'), audio('b'), audio('c')] },
+      { id: 's2', cues: [audio('x')] },
+    ])
     const r = rig(show)
     r.engine.setPlayhead('b')
     const moved = structuredClone(show)
-    moved.scenes[0]?.cues.reverse()
+    const b = moved.scenes[0]!.cues.splice(1, 1)[0]!
+    moved.scenes[1]!.cues.push(b)
     r.engine.setShow(moved)
-    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: 'b' })
-    const deleted = structuredClone(moved)
-    deleted.scenes[0]!.cues = deleted.scenes[0]!.cues.filter((c) => c.id !== 'b')
-    r.engine.setShow(deleted)
-    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: 'c' })
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's2', cueId: 'b' })
+  })
+
+  it('deleting the standby cue moves standby to the next surviving step of the same scene, not the start of the show', () => {
+    const show = makeShow([
+      { id: 's1', cues: [audio('x')] },
+      { id: 's2', cues: [audio('a'), audio('b'), audio('b2', { start: { trigger: 'with-previous' } }), audio('c'), audio('d')] },
+    ])
+    const r = rig(show)
+    r.engine.setPlayhead('b')
+    const edited = structuredClone(show)
+    edited.scenes[1]!.cues = edited.scenes[1]!.cues.filter((c) => c.id !== 'b' && c.id !== 'c')
+    r.engine.setShow(edited)
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's2', cueId: 'd' })
+    const last = structuredClone(edited)
+    last.scenes[1]!.cues = last.scenes[1]!.cues.filter((c) => c.id !== 'd')
+    r.engine.setShow(last)
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's2', cueId: null }) // parked at end of scene
+  })
+
+  it('a probed-less media cue adopts the duration the player reports on started', () => {
+    const show = makeShow([
+      { id: 's1', cues: [audio('a', { media: { path: 'a.wav', kind: 'audio', durationMs: null, width: null, height: null }, timing: { fadeOutMs: 1_000 } })] },
+    ])
+    const r = rig(show, 0)
+    r.engine.go()
+    const id = r.instance('a')?.instanceId as string
+    r.advance(100)
+    r.engine.handleMediaEvent({ kind: 'started', instanceId: id, durationMs: 3_000 })
+    expect(r.instance('a')?.remainingMs).toBe(2_900)
+    r.advance(1_899)
+    expect(r.instance('a')?.state).toBe('running')
+    r.advance(1)
+    expect(r.instance('a')?.state).toBe('fading-out')
+    expect(r.commandsFor(id)).toEqual(['play', 'fade-out'])
+    r.advance(1_000)
+    expect(r.live()).toEqual([])
+  })
+
+  it('play tells the player how late the start is, measured to the time being processed', () => {
+    const show = makeShow([
+      { id: 's1', cues: [audio('a', { media: { path: 'a.wav', kind: 'audio', durationMs: 1_000, width: null, height: null } }), audio('b', { start: { trigger: 'after-previous' } })] },
+    ])
+    const r = rig(show, 0)
+    r.engine.go()
+    r.advance(1_250) // b started at 1000 but the engine only got here at 1250
+    const plays = r.commands.filter((c) => c.kind === 'play')
+    expect(plays.map((c) => c.kind === 'play' && [c.cue.id, c.lateByMs])).toEqual([
+      ['a', 0],
+      ['b', 250],
+    ])
+    expect(r.instance('b')?.elapsedMs).toBe(250)
   })
 })

@@ -77,15 +77,35 @@ describe('light mixing (4.6)', () => {
     expect(r.engine.status()).toMatchObject({ lightMaster: 0.5, blackout: false })
   })
 
-  it('lightFrame is deterministic for a given time and does not advance the engine', () => {
-    const show = makeShow([{ id: 's1', cues: [light('q', { look: look({ f1: 1 }), timing: { fadeInMs: 1_000, fadeInCurve: 'linear' } })] }])
+  it('lightFrame advances the engine first, so a stalled lighting loop never reads a stale frame', () => {
+    const show = makeShow([
+      { id: 's1', cues: [light('q', { look: look({ f1: 1 }), timing: { fadeInMs: 0, fadeOutMs: 1_000, fadeOutCurve: 'linear', durationMs: 2_000 } })] },
+    ])
     const r = rig(show, 0)
     r.engine.go()
-    const a = r.engine.lightFrame(400).get('f1')
-    const b = r.engine.lightFrame(400).get('f1')
-    expect(a).toEqual(b)
-    expect(a?.intensity).toBeCloseTo(0.4, 6)
-    expect(r.engine.status().instances[0]?.elapsedMs).toBe(0)
+    expect(r.engine.lightFrame(1_500).get('f1')?.intensity).toBeCloseTo(0.5, 6) // no tick in between
+    expect(r.engine.status().instances[0]?.state).toBe('fading-out')
+    // time never goes backwards: an older time reads at the engine's time
+    expect(r.engine.lightFrame(1_000).get('f1')?.intensity).toBeCloseTo(0.5, 6)
+    expect(r.engine.lightFrame(2_000).get('f1')?.intensity).toBe(0)
+    expect(r.live()).toEqual([])
+  })
+
+  it('fixture ids that collide with Object.prototype members never put NaN into a fixture state', () => {
+    const show = makeShow([{ id: 's1', cues: [light('q', { look: look({ f1: 1 }), timing: { fadeInMs: 0 } }), light('p', { look: look({ constructor: 0.5 }), timing: { fadeInMs: 0 } })] }], [
+      'f1',
+      'constructor',
+      'toString',
+    ])
+    const r = rig(show)
+    r.engine.fire('q') // its look has no 'constructor' or 'toString' entries of its own
+    r.engine.fire('p')
+    for (const [id, state] of r.engine.lightFrame(r.now())) {
+      for (const v of [state.intensity, state.r, state.g, state.b]) expect(Number.isNaN(v), id).toBe(false)
+    }
+    expect(r.frame('toString').intensity).toBe(0)
+    expect(r.frame('constructor').intensity).toBe(0.5)
+    expect(r.live()).toEqual(['q', 'p'])
   })
 
   it('fixtures in no look are dark; looks naming fixtures that no longer exist are ignored', () => {

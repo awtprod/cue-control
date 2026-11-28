@@ -36,6 +36,10 @@ describe('examples/demo.cueshow', () => {
     const engine = createEngine(show, { clock: () => now })
     engine.go()
     expect(engine.status().instances.map((i) => i.name)).toEqual(['House music', 'Pre-show wash'])
+    now = 1_100
+    engine.tick(now)
+    const music = engine.status().instances.find((i) => i.name === 'House music')
+    expect(music?.remainingMs).toBe(3_006 - 1_100) // positive: time left, the UI formats it
     for (; now < 6_000; now += 10) engine.tick(now)
     expect(engine.status().instances).toEqual([])
     expect(engine.status().playhead).toEqual({ sceneId: 'scene-act1', cueId: 'cue-opening-clip' })

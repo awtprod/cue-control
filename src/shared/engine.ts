@@ -6,7 +6,26 @@ import type { AudioCue, Cue, Curve, VideoCue } from './schema'
 /** Engine -> media players. Fades are declarative; the renderer executes them. */
 export type MediaCommand =
   | { kind: 'preload'; cueIds: string[] }
-  | { kind: 'play'; instanceId: string; cue: AudioCue | VideoCue; fadeInMs: number; fadeInCurve: Curve }
+  | {
+      kind: 'play'
+      instanceId: string
+      cue: AudioCue | VideoCue
+      fadeInMs: number
+      fadeInCurve: Curve
+      /**
+       * How far into the cue the engine already is when it issues the command (>= 0). When it
+       * exceeds 50 ms the player seeks forward by it and shortens the fade-in by the same amount.
+       */
+      lateByMs: number
+      /**
+       * Layer-0 video only: instances this cue takes over. The output window freezes each at its
+       * current opacity underneath the new layer and removes it once the new layer's fade-in has
+       * completed and its first frame has been presented, then reports `stopped` for each. If the
+       * new instance is faded or stopped first, the engine sends the replaced ones a `fade-out` and
+       * the player cancels the pending handoff. Empty for everything else.
+       */
+      replaces: string[]
+    }
   /** Fade from the current level to silence/transparent, then stop and report 'stopped'. */
   | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve }
   /** Cut now. */

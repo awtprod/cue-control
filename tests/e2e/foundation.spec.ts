@@ -39,6 +39,17 @@ test('GO runs the first step of the demo show end to end', async () => {
   await expect(wash).toHaveAttribute('data-state', 'running', { timeout: 3_000 })
   await expect(wash).toHaveAttribute('data-level', '1.000')
 
+  await expect(music.getByTestId('remaining')).toHaveText(/^\d+\.\d s left$/)
+
+  // The Content-Security-Policy is enforced: an injected inline script does not run.
+  const inlineRan = await page.evaluate(() => {
+    const s = document.createElement('script')
+    s.textContent = 'window.__cspProbe = true'
+    document.head.append(s)
+    return (window as unknown as { __cspProbe?: boolean }).__cspProbe === true
+  })
+  expect(inlineRan).toBe(false)
+
   mkdirSync(join(root, 'artifacts'), { recursive: true })
   await page.screenshot({ path: join(root, 'artifacts/foundation-control.png') })
 

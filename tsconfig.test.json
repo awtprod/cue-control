@@ -4,5 +4,5 @@
     "lib": ["ES2023", "DOM"],
     "types": ["node"]
   },
-  "include": ["tests/**/*.ts", "src/main/**/*.ts", "src/shared/**/*.ts"]
+  "include": ["tests/**/*.ts", "src/main/**/*.ts", "src/shared/**/*.ts", "electron.vite.config.mts"]
 }

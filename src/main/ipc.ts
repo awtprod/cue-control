@@ -1,6 +1,7 @@
 import { ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import { invokeRequestSchemas, sendPayloadSchemas } from '../shared/ipc'
 import type { Logger, TypedIpc, WindowRegistry } from './context'
+import { isTrustedSender } from './ipcSender'
 import type { z } from 'zod'
 
 function describe(error: z.ZodError): string {
@@ -11,13 +12,13 @@ function describe(error: z.ZodError): string {
 }
 
 export function createTypedIpc(windows: WindowRegistry, log: Logger): TypedIpc {
-  const fromUs = (e: IpcMainEvent | IpcMainInvokeEvent) => windows.roleOf(e.sender) !== null
+  const fromUs = (e: IpcMainEvent | IpcMainInvokeEvent) => isTrustedSender(e, (c) => windows.roleOf(c))
 
   return {
     handle(channel, handler, options) {
       const schema = invokeRequestSchemas[channel] as z.ZodType
       ipcMain.handle(channel, async (event, payload: unknown) => {
-        if (!fromUs(event)) throw new Error(`${channel}: sender is not a Cue Control window`)
+        if (!fromUs(event)) throw new Error(`${channel}: sender is not the main frame of a Cue Control window`)
         const parsed = schema.safeParse(payload)
         if (!parsed.success) {
           const message = `Invalid payload for ${channel}: ${describe(parsed.error)}`

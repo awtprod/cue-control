@@ -61,8 +61,17 @@ describe('release rules (4.4)', () => {
     expect(r.live()).toEqual(['ender']) // fadeOutMs 0 = cut
   })
 
-  it('a release during prewait cancels the pending start', () => {
-    const show = makeShow([{ id: 's1', cues: [audio('late', { release: { on: 'next-go' }, timing: { preWaitMs: 5_000 } }), audio('b')] }])
+  it('a release during prewait cancels the pending start, and does not chain its after-previous follower', () => {
+    const show = makeShow([
+      {
+        id: 's1',
+        cues: [
+          audio('late', { release: { on: 'next-go' }, timing: { preWaitMs: 5_000 } }),
+          audio('after-late', { start: { trigger: 'after-previous' } }),
+          audio('b'),
+        ],
+      },
+    ])
     const r = rig(show)
     r.engine.go()
     r.advance(300)
@@ -70,6 +79,15 @@ describe('release rules (4.4)', () => {
     r.advance(6_000)
     expect(r.live()).toEqual(['b'])
     expect(r.commands.some((c) => c.kind === 'play' && c.cue.id === 'late')).toBe(false)
+  })
+
+  it('a manual stop during prewait cancels without chaining too', () => {
+    const show = makeShow([{ id: 's1', cues: [audio('late', { timing: { preWaitMs: 5_000 } }), audio('after-late', { start: { trigger: 'after-previous' } })] }])
+    const r = rig(show)
+    r.engine.go()
+    r.engine.stop(r.instance('late')?.instanceId as string)
+    r.advance(6_000)
+    expect(r.live()).toEqual([])
   })
 
   it('whichever comes first wins: a release fade that would outlast the natural end is cut at the end', () => {
@@ -164,6 +182,32 @@ describe('release rules (4.4)', () => {
     expect(r.panics).toBe(1)
     expect(r.frame('f1').intensity).toBe(0)
     r.advance(20_000)
+    expect(r.live()).toEqual([])
+  })
+
+  it('stopAll fades a held light over panicFadeMs even when its holder is processed first and its own fade-out is 0', () => {
+    const show = makeShow([
+      {
+        id: 's1',
+        cues: [
+          light('B', { look: look({ f1: 1 }), timing: { preWaitMs: 1_000, fadeInMs: 2_000 } }),
+          light('A', { look: look({ f1: 1 }), timing: { fadeInMs: 0, fadeOutMs: 0 } }),
+        ],
+      },
+    ])
+    show.settings.panicFadeMs = 1_000
+    const r = rig(show, 0)
+    r.engine.fire('B')
+    r.engine.fire('A')
+    r.advance(1_500) // B took f1 over from A at 1 s and is part-way in
+    expect(r.frame('f1').intensity).toBe(1)
+    r.engine.stopAll()
+    const f1: number[] = [r.frame('f1').intensity]
+    r.run(1_000, 10, () => f1.push(r.frame('f1').intensity))
+    expect(f1[0]).toBeCloseTo(1, 6)
+    const steps = f1.slice(1).map((v, i) => Math.abs(v - (f1[i] as number)))
+    expect(Math.max(...steps)).toBeLessThan(0.05)
+    expect(f1.at(-1)).toBe(0)
     expect(r.live()).toEqual([])
   })
 })

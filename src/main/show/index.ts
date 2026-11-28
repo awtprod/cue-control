@@ -1,3 +1,3 @@
-export { ShowStore, type ReplaceOutcome, type ShowStoreEvents } from './store'
+export { ShowStore, type LoadedShow, type ReplaceOutcome, type ShowStoreEvents, type ShowStoreOptions } from './store'
 export { writeFileAtomic } from './atomicWrite'
 export { rebaseMediaPaths, resolveMediaPath, toStoredMediaPath } from './paths'

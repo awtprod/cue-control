@@ -108,6 +108,14 @@ describe('show model and load-time normalisation (section 3)', () => {
     expect(problems).toHaveLength(5)
   })
 
+  it('findProblems flags a light cue with an empty look', () => {
+    const raw = demo()
+    raw.scenes[0]!.cues.push(createLightCue({ id: 'empty-look' }))
+    expect(findProblems(raw)).toEqual([
+      expect.objectContaining({ cueId: 'empty-look', severity: 'warning', message: expect.stringContaining('look is empty') }),
+    ])
+  })
+
   it('the schema output type is the show type (no transforms leak into saved files)', () => {
     const show = demo()
     expect(ShowSchema.parse(show)).toEqual(show)

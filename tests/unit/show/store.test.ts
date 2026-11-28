@@ -1,7 +1,7 @@
 import { mkdtemp, readdir, readFile, rm, writeFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAudioCue, createShow } from '../../../src/shared/defaults'
 import { serializeShow } from '../../../src/shared/load'
 import { ShowStore } from '../../../src/main/show'
@@ -105,5 +105,56 @@ describe('ShowStore', () => {
     await store.saveAs(join(dir, 'deeper', 'moved.cueshow'))
     const moved = store.current().scenes[0]!.cues[0]
     expect(moved?.type === 'audio' && moved.media?.path).toBe(join(dir, 'media', 'a.wav'))
+  })
+
+  it('a save that finishes after New does not give the new show the old path or mark it saved', async () => {
+    let release: () => void = () => undefined
+    const writes: string[] = []
+    const store = new ShowStore(undefined, {
+      writeFile: async (path) => {
+        writes.push(path)
+        await new Promise<void>((r) => (release = r))
+      },
+    })
+    store.replace({ ...store.current(), name: 'Old show' })
+    const saving = store.saveAs(join(dir, 'old.cueshow'))
+    await vi.waitFor(() => expect(writes).toHaveLength(1))
+    store.newShow('New show')
+    store.replace({ ...store.current(), name: 'New show, edited' })
+    release()
+    await saving
+    expect(store.path()).toBeNull()
+    expect(store.current().name).toBe('New show, edited')
+    expect(store.isDirty()).toBe(true)
+  })
+
+  it('a save that finishes after Open does not overwrite the opened show\'s state', async () => {
+    const other = join(dir, 'other.cueshow')
+    await writeFile(other, serializeShow(withMedia('x.wav')))
+    let release: () => void = () => undefined
+    const store = new ShowStore(undefined, {
+      writeFile: async () => {
+        await new Promise<void>((r) => (release = r))
+      },
+    })
+    store.replace({ ...store.current(), name: 'Unsaved' })
+    const saving = store.saveAs(join(dir, 'old.cueshow'))
+    await store.open(other)
+    release()
+    await saving
+    expect(store.path()).toBe(other)
+    expect(store.current().name).toBe('Media show')
+    expect(store.isDirty()).toBe(false)
+  })
+
+  it('load validates without touching the current show; adopt swaps', async () => {
+    const path = join(dir, 'x.cueshow')
+    await writeFile(path, serializeShow(withMedia('x.wav')))
+    const store = new ShowStore()
+    const before = store.get()
+    const loaded = await store.load(path)
+    expect(store.get()).toEqual(before)
+    store.adopt(loaded)
+    expect(store.path()).toBe(path)
   })
 })

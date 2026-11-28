@@ -168,4 +168,19 @@ describe('steps, playhead and chaining (4.1)', () => {
     const preloads = r.commands.filter((c) => c.kind === 'preload')
     expect(preloads.at(-1)).toEqual({ kind: 'preload', cueIds: ['b', 'b2'] })
   })
+
+  it('GO honours enabled: a disabled standby cue is skipped and the next enabled step runs', () => {
+    const show = makeShow([{ id: 's1', cues: [audio('a'), audio('b'), audio('c')] }])
+    const r = rig(show)
+    r.engine.setPlayhead('b')
+    const edited = structuredClone(show)
+    edited.scenes[0]!.cues[1]!.enabled = false
+    // setPlayhead onto a disabled cue is allowed; GO skips it
+    r.engine.setShow(edited)
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: 'c' }) // setShow re-validates
+    r.engine.setPlayhead('b')
+    r.engine.go()
+    expect(r.live()).toEqual(['c'])
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: null })
+  })
 })

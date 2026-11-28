@@ -15,6 +15,7 @@ import { createLogger } from './logger'
 import { register as registerMedia } from './media'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
+import { createShowActions, type ShowDialogs } from './showActions'
 import { createWindowRegistry } from './windows'
 
 const TICK_MS = 10 // ~100 Hz engine tick
@@ -112,53 +113,41 @@ async function main(): Promise<void> {
   // ---- show.*
   ipc.handle('show.get', () => store.get())
   ipc.handle('show.replace', (show) => store.replace(show), { onInvalid: (error) => ({ ok: false, error }) })
-  ipc.handle('show.new', () => {
-    engine.stopAll()
-    return store.newShow()
-  })
-  ipc.handle('show.open', async () => {
-    const win = controlWindow()
-    const opts = {
-      title: 'Open show',
-      properties: ['openFile' as const],
-      filters: [{ name: 'Cue Control show', extensions: [SHOW_FILE_EXTENSION.slice(1)] }],
-    }
-    const picked = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
-    const path = picked.filePaths[0]
-    if (picked.canceled || path === undefined) return { ok: false, canceled: true }
-    try {
-      const state = await store.open(path)
-      engine.stopAll()
-      return { ok: true, state }
-    } catch (err) {
-      return { ok: false, canceled: false, error: errorMessage(err) }
-    }
-  })
-  const saveAs = async () => {
-    const win = controlWindow()
-    const opts = {
-      title: 'Save show as',
-      defaultPath: store.path() ?? `${store.current().name || 'Untitled show'}${SHOW_FILE_EXTENSION}`,
-      filters: [{ name: 'Cue Control show', extensions: [SHOW_FILE_EXTENSION.slice(1)] }],
-    }
-    const picked = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
-    if (picked.canceled || picked.filePath === undefined || picked.filePath === '') return { ok: false as const, canceled: true as const }
-    const target = picked.filePath.endsWith(SHOW_FILE_EXTENSION) ? picked.filePath : `${picked.filePath}${SHOW_FILE_EXTENSION}`
-    try {
-      return { ok: true as const, filePath: await store.saveAs(target) }
-    } catch (err) {
-      return { ok: false as const, canceled: false as const, error: errorMessage(err) }
-    }
+  const fileFilters = [{ name: 'Cue Control show', extensions: [SHOW_FILE_EXTENSION.slice(1)] }]
+  const dialogs: ShowDialogs = {
+    async pickOpenPath() {
+      const win = controlWindow()
+      const opts = { title: 'Open show', properties: ['openFile' as const], filters: fileFilters }
+      const picked = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts)
+      return picked.canceled ? null : (picked.filePaths[0] ?? null)
+    },
+    async pickSavePath(defaultPath) {
+      const win = controlWindow()
+      const opts = { title: 'Save show as', defaultPath, filters: fileFilters }
+      const picked = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
+      return picked.canceled ? null : (picked.filePath ?? null)
+    },
+    async confirmUnsaved(name) {
+      const win = controlWindow()
+      const opts = {
+        type: 'warning' as const,
+        title: 'Cue Control',
+        message: `Save changes to "${name}"?`,
+        detail: "Your changes will be lost if you don't save them.",
+        buttons: ['Save', "Don't Save", 'Cancel'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      }
+      const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+      return response === 0 ? 'save' : response === 1 ? 'discard' : 'cancel'
+    },
   }
-  ipc.handle('show.save', async () => {
-    if (store.path() === null) return saveAs()
-    try {
-      return { ok: true, filePath: await store.save() }
-    } catch (err) {
-      return { ok: false, canceled: false, error: errorMessage(err) }
-    }
-  })
-  ipc.handle('show.saveAs', saveAs)
+  const actions = createShowActions({ store, engine, dialogs })
+  ipc.handle('show.new', () => actions.newShow())
+  ipc.handle('show.open', () => actions.open())
+  ipc.handle('show.save', () => actions.save())
+  ipc.handle('show.saveAs', () => actions.saveAs())
 
   // ---- transport.*
   ipc.handle('transport.go', () => engine.go())
@@ -234,6 +223,32 @@ async function main(): Promise<void> {
         .catch((err: unknown) => log.error('could not show the startup error', err))
     }
   })
+  // Unsaved changes: Save / Don't Save / Cancel before the control window (and so the app) closes.
+  let closeConfirmed = false
+  let asking = false
+  control.on('close', (event) => {
+    if (closeConfirmed || !store.isDirty()) return
+    event.preventDefault()
+    if (asking) return
+    asking = true
+    actions.confirmDiscard().then(
+      (ok) => {
+        asking = false
+        if (!ok || control.isDestroyed()) return
+        closeConfirmed = true
+        control.close()
+      },
+      (err: unknown) => {
+        asking = false
+        log.error('could not confirm closing with unsaved changes', err)
+      },
+    )
+  })
+  app.on('second-instance', () => {
+    if (control.isDestroyed()) return
+    if (control.isMinimized()) control.restore()
+    control.focus()
+  })
   // The control window is the application: closing it quits, even with hidden player windows open.
   control.on('closed', () => app.quit())
 
@@ -264,7 +279,13 @@ async function main(): Promise<void> {
 
 app.on('window-all-closed', () => app.quit())
 
-main().catch((err: unknown) => {
-  log.error('fatal error during startup', err)
-  app.exit(1)
-})
+// One instance only: two copies would fight over DMX outputs and output displays.
+if (!app.requestSingleInstanceLock()) {
+  log.warn('Cue Control is already running; exiting this instance')
+  app.exit(0)
+} else {
+  main().catch((err: unknown) => {
+    log.error('fatal error during startup', err)
+    app.exit(1)
+  })
+}

@@ -21,8 +21,23 @@ export interface ShowStoreEvents {
 
 type Listener<K extends keyof ShowStoreEvents> = ShowStoreEvents[K]
 
+export interface ShowStoreOptions {
+  /** Injectable for tests; defaults to the atomic temp-file + fsync + rename writer. */
+  writeFile?: (path: string, data: string) => Promise<void>
+}
+
+/** A show read from disk and validated, not yet adopted (see ShowStore.load / adopt). */
+export interface LoadedShow {
+  show: Show
+  filePath: string
+  json: string
+}
+
 export class ShowStore {
   private show: Show
+  /** Bumped whenever a different document is adopted (new / open), so an in-flight save can tell. */
+  private generation = 0
+  private readonly writeFile: (path: string, data: string) => Promise<void>
   private filePath: string | null = null
   private savedJson: string
   private currentJson: string
@@ -33,7 +48,8 @@ export class ShowStore {
     dirty: new Set(),
   }
 
-  constructor(initial: Show = createShow()) {
+  constructor(initial: Show = createShow(), options: ShowStoreOptions = {}) {
+    this.writeFile = options.writeFile ?? writeFileAtomic
     this.show = parseShow(initial)
     this.currentJson = serializeShow(this.show)
     this.savedJson = this.currentJson
@@ -63,17 +79,29 @@ export class ShowStore {
 
   newShow(name?: string): ShowState {
     const show = createShow(name)
+    this.generation++
     this.set(show, null, serializeShow(show))
     return this.get()
   }
 
-  /** Load a show file. On any failure the current show is left untouched and the error is thrown. */
-  async open(path: string): Promise<ShowState> {
-    const abs = resolve(path)
-    const text = await readFile(abs, 'utf8')
+  /** Read and validate a show file without touching the current show. Throws on any failure. */
+  async load(path: string): Promise<LoadedShow> {
+    const filePath = resolve(path)
+    const text = await readFile(filePath, 'utf8')
     const show = parseShowJson(text)
-    this.set(show, abs, serializeShow(show))
+    return { show, filePath, json: serializeShow(show) }
+  }
+
+  /** Make a loaded show the current one. */
+  adopt(loaded: LoadedShow): ShowState {
+    this.generation++
+    this.set(loaded.show, loaded.filePath, loaded.json)
     return this.get()
+  }
+
+  /** Load a show file and adopt it. On any failure the current show is left untouched and the error is thrown. */
+  async open(path: string): Promise<ShowState> {
+    return this.adopt(await this.load(path))
   }
 
   /**
@@ -109,9 +137,13 @@ export class ShowStore {
     const run = async (): Promise<string> => {
       const fromPath = this.filePath
       const before = this.show
+      const generation = this.generation
       const written = rebase ? rebaseMediaPaths(before, fromPath, target) : before
       const json = serializeShow(written)
-      await writeFileAtomic(target, json)
+      await this.writeFile(target, json)
+      // New or Open happened while writing: the file holds the old show. Do not give the new
+      // document its path or mark it saved.
+      if (generation !== this.generation) return target
       const wasDirty = this.isDirty()
       const pathChanged = target !== fromPath
       if (this.show === before) {
