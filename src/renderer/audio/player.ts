@@ -3,37 +3,40 @@
 // Per instance: source -> envelope gain (fades) -> volume gain (volumeDb) -> stereo panner
 // [-> analyser, test hooks only] -> the AudioContext of its output device.
 //
-// Buffered vs streamed. Files whose probed length is at most BUFFER_MAX_MS are fetched and decoded
-// to an AudioBuffer: GO starts them sample-accurately within a few milliseconds and loops are
-// seamless. Longer files, and files whose length was never probed, are streamed through an
-// <audio> element (MediaElementAudioSourceNode), so hours of music cost a few MB, not GB of PCM
-// (one minute of 48 kHz stereo float PCM is ~23 MB). Trim/loop of a streamed file is enforced by
-// a bounded timer against the element clock (a few ms of accuracy, seamless enough for long beds).
+// Buffered vs streamed (bufferBudget.ts has the numbers). A file is decoded to an AudioBuffer when
+// its decoded PCM fits the per-file byte budget and the total budget: GO then starts it
+// sample-accurately within a few milliseconds and loops are seamless. Whether it fits is checked
+// against the file itself (its real length, its download size, and the decoded size), never only
+// against the probe stored in the show, which can be stale. Everything else is streamed through an
+// <audio> element (MediaElementAudioSourceNode), so hours of music cost a few MB. Trim and loop of
+// a streamed file are driven by region.ts against the element clock (a few ms of accuracy).
 //
-// Devices: one AudioContext per output device (setSinkId). An unknown or failing device falls back
-// to the system default and logs; it never fails the cue.
+// Devices: one AudioContext per output device (devices.ts). An unknown, failing or unplugged
+// device falls back to the system default and logs; it never fails a new cue. Cues playing on a
+// device that disappears are reported as errors (they are no longer audible).
 
 import type { MediaEvent } from '../../shared/engine'
 import type { PreloadItem, RendererMediaCommand } from '../../shared/ipc'
 import type { AudioCue, Curve } from '../../shared/schema'
+import { BufferBudget, COMPRESSED_FILE_MAX_BYTES, fitsPerFile, TooBigToBuffer } from './bufferBudget'
+import { DeviceContexts, listAudioOutputs, type ContextLike } from './devices'
 import { dbToGain, fadeIn, fadeOut, lateOffsetMs, regionEndMs, startOffsetSec } from './envelope'
 import { GainEnvelope } from './gainEnvelope'
+import { probeMedia } from './probe'
+import { StreamRegion } from './region'
 
-export const BUFFER_MAX_MS = 60_000
 const LOAD_TIMEOUT_MS = 15_000
-const SINK_TIMEOUT_MS = 5_000
 const DECLICK_S = 0.005
 const MAX_PRELOADS = 32
 /** How long a cue that left the standby list stays warm (GO's play adopts it in the meantime). */
 const PRELOAD_GRACE_MS = 3_000
+/** URLs remembered as too big to decode (so they are streamed straight away next time). */
+const MAX_STREAM_ONLY = 512
 
 type PlayCommand = Extract<RendererMediaCommand, { kind: 'play' }>
 type Log = (level: 'info' | 'warn' | 'error', message: string, err?: unknown) => void
 
-interface SinkContext extends AudioContext {
-  setSinkId?: (id: string) => Promise<void>
-  sinkId?: string
-}
+type SinkContext = AudioContext & ContextLike & { sinkId?: unknown }
 
 export interface AudioPlayerOptions {
   emit(e: MediaEvent): void
@@ -56,24 +59,18 @@ function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-export function shouldBuffer(cue: AudioCue): boolean {
-  const ms = cue.media?.durationMs ?? null
-  return ms !== null && ms <= BUFFER_MAX_MS
-}
-
-function deviceKey(id: string | null): string {
-  return id === null || id === '' || id === 'default' ? '' : id
-}
-
 class Voice {
   state: 'starting' | 'playing' | 'done' = 'starting'
   /** A stop or fade-out arrived before the voice was playing. */
   cancelled = false
   ctx: SinkContext | null = null
+  deviceKey = ''
+  fallback = false
   env: GainEnvelope | null = null
   nodes: AudioNode[] = []
   buffer: AudioBufferSourceNode | null = null
   element: HTMLAudioElement | null = null
+  region: StreamRegion | null = null
   analyser: AnalyserNode | null = null
   mode: 'buffer' | 'stream' | null = null
   timers = new Set<number>()
@@ -81,6 +78,10 @@ class Voice {
   bufferUrl: string | null = null
   receivedAt = performance.timeOrigin + performance.now()
   startedAt: number | null = null
+  /** Buffered: where in the file playback began (s) and when (context time), for position(). */
+  startOffset = 0
+  startCtxTime = 0
+  loopRegion: [number, number] | null = null
   constructor(
     readonly id: string,
     readonly cmd: PlayCommand,
@@ -96,10 +97,11 @@ interface BufferEntry {
 }
 
 export class AudioPlayer {
-  private readonly contexts = new Map<string, Promise<AudioContext>>()
-  private readonly failedSinks = new Set<string>()
+  private readonly devices: DeviceContexts<SinkContext>
+  private readonly budget = new BufferBudget()
   private readonly voices = new Map<string, Voice>()
   private readonly buffers = new Map<string, BufferEntry>()
+  private readonly streamOnly = new Set<string>()
   private readonly streams = new Map<string, { url: string; el: HTMLAudioElement }>()
   private disposed = false
   private wantedHolders = new Set<string>()
@@ -107,9 +109,17 @@ export class AudioPlayer {
   private preloadSweep: number | null = null
 
   constructor(private readonly opts: AudioPlayerOptions) {
+    this.devices = new DeviceContexts<SinkContext>({
+      create: () => new AudioContext({ latencyHint: 'interactive' }),
+      listOutputs: listAudioOutputs,
+      log: opts.log,
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: (h) => window.clearTimeout(h as number),
+      onLost: (ctx, reason) => this.onContextLost(ctx, reason),
+    })
     navigator.mediaDevices?.addEventListener('devicechange', this.onDeviceChange)
     // Warm the default device so the first GO does not pay for it.
-    this.contextFor(null).catch((err: unknown) => this.opts.log('error', 'the default audio device would not start', err))
+    this.devices.get(null).catch((err: unknown) => this.opts.log('error', 'the default audio device would not start', err))
   }
 
   handle(cmd: RendererMediaCommand): void {
@@ -149,11 +159,25 @@ export class AudioPlayer {
     this.start(voice, cmd.url).catch((err: unknown) => this.finish(voice, { kind: 'error', instanceId: voice.id, message: message(err) }))
   }
 
+  /** A running context for the cue's device, else the default (logged); throws when nothing can play. */
+  private async runningContext(deviceId: string | null): Promise<{ ctx: SinkContext; deviceKey: string; fallback: boolean }> {
+    const r = await this.devices.get(deviceId)
+    if (await this.devices.ensureRunning(r.ctx)) return r
+    if (r.deviceKey !== '') {
+      this.opts.log('warn', `audio output ${r.deviceKey} is not running; playing on the system default`)
+      const d = await this.devices.get(null)
+      if (await this.devices.ensureRunning(d.ctx)) return { ...d, fallback: true }
+    }
+    throw new Error('The audio output is not running')
+  }
+
   private async start(voice: Voice, url: string): Promise<void> {
     const cue = voice.cue
-    const ctx = await this.contextFor(cue.outputDeviceId)
+    const { ctx, deviceKey, fallback } = await this.runningContext(cue.outputDeviceId)
     if (this.abandoned(voice)) return
     voice.ctx = ctx
+    voice.deviceKey = deviceKey
+    voice.fallback = fallback
     const env = ctx.createGain()
     const vol = ctx.createGain()
     vol.gain.value = dbToGain(cue.volumeDb)
@@ -171,15 +195,28 @@ export class AudioPlayer {
     voice.nodes = [env, vol, pan, ...(voice.analyser ? [voice.analyser] : [])]
     voice.env = new GainEnvelope(env.gain, () => ctx.currentTime)
 
-    const cached = this.buffers.has(url)
-    if (cached || shouldBuffer(cue)) await this.startBuffered(voice, ctx, env, url)
-    else await this.startStreamed(voice, ctx, env, url)
+    const tryBuffer = this.buffers.has(url) || (!this.streamOnly.has(url) && fitsPerFile(cue.media?.durationMs ?? null, ctx.sampleRate))
+    if (tryBuffer) {
+      try {
+        await this.startBuffered(voice, ctx, env, url)
+        return
+      } catch (err) {
+        if (!(err instanceof TooBigToBuffer)) throw err
+        this.opts.log('info', `${cue.name}: ${err.message}; streaming it`)
+        voice.bufferUrl = null
+        if (this.abandoned(voice)) return
+      }
+    }
+    await this.startStreamed(voice, ctx, env, url)
   }
 
-  private async startBuffered(voice: Voice, ctx: AudioContext, env: GainNode, url: string): Promise<void> {
+  private async startBuffered(voice: Voice, ctx: SinkContext, env: GainNode, url: string): Promise<void> {
     voice.mode = 'buffer'
     voice.bufferUrl = url
-    const buffer = await withTimeout(this.bufferFor(url, voice.id), LOAD_TIMEOUT_MS, 'Loading the audio file')
+    const buffer = await withTimeout(this.bufferFor(url, voice.id, ctx.sampleRate), LOAD_TIMEOUT_MS, 'Loading the audio file')
+    if (this.abandoned(voice)) return
+    // Never report `started` into a context that died while the file loaded.
+    if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
     if (this.abandoned(voice)) return
     const cue = voice.cue
     const mediaMs = buffer.duration * 1000
@@ -194,17 +231,20 @@ export class AudioPlayer {
       src.loop = true
       src.loopStart = cue.inMs / 1000
       src.loopEnd = end / 1000
+      voice.loopRegion = [cue.inMs / 1000, end / 1000]
     }
     src.onended = () => {
       if (voice.state === 'playing') this.finish(voice, { kind: 'ended', instanceId: voice.id })
     }
     const when = ctx.currentTime
+    voice.startOffset = offset
+    voice.startCtxTime = when
     if (looping) src.start(when, offset)
     else src.start(when, offset, Math.max(0, end / 1000 - offset))
     this.playing(voice, Math.round(mediaMs))
   }
 
-  private async startStreamed(voice: Voice, ctx: AudioContext, env: GainNode, url: string): Promise<void> {
+  private async startStreamed(voice: Voice, ctx: SinkContext, env: GainNode, url: string): Promise<void> {
     voice.mode = 'stream'
     const cue = voice.cue
     const warm = this.streams.get(cue.id)
@@ -221,7 +261,7 @@ export class AudioPlayer {
       el.addEventListener('error', onError)
       voice.listeners.push(() => el.removeEventListener('error', onError))
     })
-    failed.catch(() => undefined) // handled through the race below or the error listener after start
+    failed.catch(() => undefined) // handled through the races below or the error listener after start
     if (el.readyState < HTMLMediaElement.HAVE_METADATA) {
       await withTimeout(Promise.race([once(el, 'loadedmetadata', voice), failed]), LOAD_TIMEOUT_MS, 'Loading the audio file')
     }
@@ -229,57 +269,26 @@ export class AudioPlayer {
     const mediaMs = Number.isFinite(el.duration) ? el.duration * 1000 : (cue.media?.durationMs ?? null)
     const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs: voice.cmd.lateByMs, mediaMs })
     if (Math.abs(el.currentTime - offset) > 0.02) el.currentTime = offset
-    el.loop = cue.loop && cue.inMs === 0 && cue.outMs === null
     const node = ctx.createMediaElementSource(el)
     node.connect(env)
     voice.nodes.unshift(node)
+    if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
     await withTimeout(Promise.race([el.play(), failed]), LOAD_TIMEOUT_MS, 'Starting the audio file')
     if (this.abandoned(voice)) return
     const onError = () => this.finish(voice, { kind: 'error', instanceId: voice.id, message: describeMediaError(el.error) })
-    const onEnded = () => {
-      if (voice.state === 'playing') this.finish(voice, { kind: 'ended', instanceId: voice.id })
-    }
     el.addEventListener('error', onError)
-    el.addEventListener('ended', onEnded)
-    voice.listeners.push(
-      () => el.removeEventListener('error', onError),
-      () => el.removeEventListener('ended', onEnded),
-    )
+    voice.listeners.push(() => el.removeEventListener('error', onError))
+    // Trim, loop (including restarting at the in point whenever the file runs out) and the end.
+    voice.region = new StreamRegion(el, cue, {
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: (h) => window.clearTimeout(h as number),
+      onEnd: () => {
+        if (voice.state === 'playing') this.finish(voice, { kind: 'ended', instanceId: voice.id })
+      },
+      onError: (msg) => this.finish(voice, { kind: 'error', instanceId: voice.id, message: msg }),
+    })
     this.playing(voice, mediaMs === null ? null : Math.round(mediaMs))
-    this.watchRegion(voice, el)
-  }
-
-  /** Stop or loop a streamed file at its out point (and loop a trimmed region). */
-  private watchRegion(voice: Voice, el: HTMLAudioElement): void {
-    const cue = voice.cue
-    if (cue.outMs === null && !(cue.loop && cue.inMs > 0)) return
-    const check = () => {
-      if (voice.state !== 'playing') return
-      const mediaMs = Number.isFinite(el.duration) ? el.duration * 1000 : null
-      const end = regionEndMs(cue.inMs, cue.outMs, mediaMs)
-      if (end === null) return // loop of [in, end of file]: the 'ended' event restarts it below
-      const left = end - el.currentTime * 1000
-      if (left <= 12) {
-        if (cue.loop) el.currentTime = cue.inMs / 1000
-        else {
-          this.finish(voice, { kind: 'ended', instanceId: voice.id })
-          return
-        }
-      }
-      this.later(voice, Math.max(4, Math.min(250, left - 8)), check)
-    }
-    check()
-    if (cue.loop && cue.outMs === null && cue.inMs > 0) {
-      // Region runs to the end of the file: restart at the in point when it ends.
-      el.loop = false
-      const restart = () => {
-        if (voice.state !== 'playing') return
-        el.currentTime = cue.inMs / 1000
-        el.play().catch((err: unknown) => this.finish(voice, { kind: 'error', instanceId: voice.id, message: message(err) }))
-      }
-      el.addEventListener('ended', restart)
-      voice.listeners.push(() => el.removeEventListener('ended', restart))
-    }
+    voice.region.start()
   }
 
   /** The source is running: start the fade-in on the audio clock and report `started`. */
@@ -345,6 +354,8 @@ export class AudioPlayer {
     this.voices.delete(voice.id)
     for (const t of voice.timers) window.clearTimeout(t)
     voice.timers.clear()
+    voice.region?.stop()
+    voice.region = null
     for (const off of voice.listeners) off()
     voice.listeners = []
     const ctx = voice.ctx
@@ -352,8 +363,8 @@ export class AudioPlayer {
     // A few ms ramp to silence (from wherever the envelope is) so a cut does not click, then tear down.
     try {
       const env = voice.env
-      if (env) env.run(fadeOut('linear', env.level(), DECLICK_S * 1000))
-      voice.buffer?.stop(t + DECLICK_S)
+      if (env && ctx && ctx.state !== 'closed') env.run(fadeOut('linear', env.level(), DECLICK_S * 1000))
+      if (ctx && ctx.state !== 'closed') voice.buffer?.stop(t + DECLICK_S)
     } catch (err) {
       this.opts.log('warn', `declick for ${voice.id} failed`, err)
     }
@@ -385,6 +396,19 @@ export class AudioPlayer {
     voice.timers.add(t)
   }
 
+  // ------------------------------------------------------------------ devices
+
+  private readonly onDeviceChange = () => {
+    this.devices.devicesChanged().catch((err: unknown) => this.opts.log('warn', 'handling an audio device change failed', err))
+  }
+
+  /** The device under `ctx` is gone: what played on it is no longer audible, so say so. */
+  private onContextLost(ctx: SinkContext, reason: string): void {
+    for (const v of [...this.voices.values()]) {
+      if (v.ctx === ctx) this.finish(v, { kind: 'error', instanceId: v.id, message: `Audio output lost: ${reason}` })
+    }
+  }
+
   // ------------------------------------------------------------------ preload and buffers
 
   private preload(items: readonly PreloadItem[]): void {
@@ -393,20 +417,24 @@ export class AudioPlayer {
     for (const item of items.slice(0, MAX_PRELOADS)) {
       if (item.cue.type !== 'audio') continue
       const cue = item.cue
-      this.contextFor(cue.outputDeviceId).catch((err: unknown) => this.opts.log('warn', 'warming an audio device failed', err))
-      if (shouldBuffer(cue)) {
-        const holder = `preload:${item.cueId}`
-        holders.add(`${item.url}\n${holder}`)
-        this.bufferFor(item.url, holder).catch((err: unknown) => this.opts.log('warn', `preloading ${cue.name} failed (it will be reported when it plays)`, err))
-      } else {
-        streams.add(item.cueId)
-        const warm = this.streams.get(item.cueId)
-        if (warm?.url === item.url) continue
-        if (warm) releaseElement(warm.el)
-        const el = newAudioElement(item.url)
-        el.currentTime = cue.inMs / 1000
-        this.streams.set(item.cueId, { url: item.url, el })
-      }
+      const holder = `preload:${item.cueId}`
+      holders.add(`${item.url}\n${holder}`)
+      this.devices.get(cue.outputDeviceId).then(
+        (r) => {
+          if (this.disposed || !fitsPerFile(cue.media?.durationMs ?? null, r.ctx.sampleRate) || this.streamOnly.has(item.url)) return
+          this.bufferFor(item.url, holder, r.ctx.sampleRate).catch((err: unknown) => this.opts.log('info', `preloading ${cue.name}: ${message(err)}`))
+        },
+        (err: unknown) => this.opts.log('warn', 'warming an audio device failed', err),
+      )
+      // A warm element too, unless the file will be decoded instead.
+      if (fitsPerFile(cue.media?.durationMs ?? null, 48_000) && !this.streamOnly.has(item.url)) continue
+      streams.add(item.cueId)
+      const warm = this.streams.get(item.cueId)
+      if (warm?.url === item.url) continue
+      if (warm) releaseElement(warm.el)
+      const el = newAudioElement(item.url)
+      el.currentTime = cue.inMs / 1000
+      this.streams.set(item.cueId, { url: item.url, el })
     }
     this.wantedHolders = holders
     this.wantedStreams = streams
@@ -420,7 +448,7 @@ export class AudioPlayer {
   }
 
   private sweepPreloads(): void {
-    for (const [url, entry] of this.buffers) {
+    for (const [url, entry] of [...this.buffers]) {
       for (const h of [...entry.holders]) if (h.startsWith('preload:') && !this.wantedHolders.has(`${url}\n${h}`)) this.dropHolder(url, h)
     }
     for (const [cueId, warm] of this.streams) {
@@ -431,88 +459,98 @@ export class AudioPlayer {
     }
   }
 
-  private bufferFor(url: string, holder: string): Promise<AudioBuffer> {
+  /**
+   * The decoded file, shared by every holder (live instances and preloads). Rejects with
+   * TooBigToBuffer when the file must be streamed: its real length, download size or decoded size
+   * is over budget.
+   */
+  private bufferFor(url: string, holder: string, sampleRate: number): Promise<AudioBuffer> {
     let entry = this.buffers.get(url)
     if (!entry) {
-      const promise = (async () => {
-        const res = await fetch(url)
-        if (!res.ok) throw new Error(res.status === 404 ? 'Media file not found' : `Media file could not be read (HTTP ${res.status})`)
-        const data = await res.arrayBuffer()
-        const ctx = await this.contextFor(null)
-        try {
-          return await ctx.decodeAudioData(data)
-        } catch (err) {
-          throw new Error(`Audio file could not be decoded: ${message(err)}`, { cause: err })
-        }
-      })()
+      const promise = this.loadBuffer(url, sampleRate)
       const created: BufferEntry = { promise, holders: new Set() }
       entry = created
       this.buffers.set(url, created)
-      // A failed load is not cached: the next attempt retries.
-      promise.catch(() => {
-        if (this.buffers.get(url) === created) this.buffers.delete(url)
-      })
+      promise.then(
+        () => {
+          // Every holder left while it loaded: do not keep it.
+          if (this.buffers.get(url) === created && created.holders.size === 0) this.forget(url)
+        },
+        (err: unknown) => {
+          // A failed load is not cached: the next attempt retries (or streams straight away).
+          if (this.buffers.get(url) === created) this.buffers.delete(url)
+          if (err instanceof TooBigToBuffer) {
+            if (this.streamOnly.size >= MAX_STREAM_ONLY) this.streamOnly.clear()
+            this.streamOnly.add(url)
+          }
+        },
+      )
     }
     entry.holders.add(holder)
+    this.budget.touch(url)
     return entry.promise
+  }
+
+  private async loadBuffer(url: string, sampleRate: number): Promise<AudioBuffer> {
+    // 1. The file's real length (the stored probe may be stale).
+    const probed = await probeMedia(url, 'audio')
+    if (probed.error === null && probed.durationMs !== null && !fitsPerFile(probed.durationMs, sampleRate)) {
+      throw new TooBigToBuffer(`${Math.round(probed.durationMs / 1000)} s of audio would decode past the per-file budget`)
+    }
+    // 2. Its download size.
+    const abort = new AbortController()
+    const res = await fetch(url, { signal: abort.signal })
+    if (!res.ok) throw new Error(res.status === 404 ? 'Media file not found' : `Media file could not be read (HTTP ${res.status})`)
+    const length = Number(res.headers.get('content-length'))
+    if (Number.isFinite(length) && length > COMPRESSED_FILE_MAX_BYTES) {
+      abort.abort()
+      throw new TooBigToBuffer(`the file is ${Math.round(length / 1_048_576)} MiB`)
+    }
+    const data = await res.arrayBuffer()
+    const ctx = (await this.devices.get(null)).ctx
+    let buffer: AudioBuffer
+    try {
+      buffer = await ctx.decodeAudioData(data)
+    } catch (err) {
+      throw new Error(`Audio file could not be decoded: ${message(err)}`, { cause: err })
+    }
+    // 3. The decoded size, against the per-file and total budgets.
+    const bytes = buffer.length * buffer.numberOfChannels * 4
+    const admitted = this.budget.admit(
+      url,
+      bytes,
+      (k) => [...(this.buffers.get(k)?.holders ?? [])].every((h) => h.startsWith('preload:')),
+      (k) => {
+        this.opts.log('info', 'evicting a preloaded audio file to stay within the decoded-audio budget')
+        this.buffers.delete(k)
+      },
+    )
+    if (!admitted) throw new TooBigToBuffer(`${Math.round(bytes / 1_048_576)} MiB decoded does not fit the decoded-audio budget`)
+    return buffer
   }
 
   private dropHolder(url: string, holder: string): void {
     const entry = this.buffers.get(url)
     if (!entry) return
     entry.holders.delete(holder)
-    if (entry.holders.size === 0) this.buffers.delete(url)
+    if (entry.holders.size === 0) this.forget(url)
   }
 
-  // ------------------------------------------------------------------ devices
-
-  private contextFor(deviceId: string | null): Promise<AudioContext> {
-    const key = deviceKey(deviceId)
-    const existing = this.contexts.get(key)
-    if (existing) return existing
-    const p = this.openContext(key)
-    this.contexts.set(key, p)
-    return p
-  }
-
-  private async openContext(key: string): Promise<AudioContext> {
-    if (key === '') {
-      const ctx = new AudioContext({ latencyHint: 'interactive' })
-      if (ctx.state !== 'running') {
-        await withTimeout(ctx.resume(), 2_000, 'Starting audio').catch((err: unknown) => this.opts.log('warn', 'the default AudioContext is not running yet', err))
-      }
-      return ctx
-    }
-    const ctx = new AudioContext({ latencyHint: 'interactive' }) as SinkContext
-    try {
-      if (typeof ctx.setSinkId !== 'function') throw new Error('this platform cannot choose an audio output device')
-      await withTimeout(ctx.setSinkId(key), SINK_TIMEOUT_MS, 'Selecting the audio device')
-      if (ctx.state !== 'running') await withTimeout(ctx.resume(), 2_000, 'Starting audio')
-      return ctx
-    } catch (err) {
-      this.opts.log('warn', `audio output device ${key} is not available; using the system default`, err)
-      this.failedSinks.add(key)
-      ctx.close().catch((e: unknown) => this.opts.log('warn', 'closing a failed AudioContext failed', e))
-      const fallback = this.contextFor(null)
-      this.contexts.set(key, fallback)
-      return fallback
-    }
-  }
-
-  private readonly onDeviceChange = () => {
-    // A device that failed may have been plugged in: try it again next time.
-    for (const key of this.failedSinks) this.contexts.delete(key)
-    this.failedSinks.clear()
+  private forget(url: string): void {
+    this.buffers.delete(url)
+    this.budget.release(url)
   }
 
   // ------------------------------------------------------------------ test hooks
 
-  levels(): Record<string, number> {
+  /** RMS per instance over the most recent `windowSamples` output samples (default: the whole 2048). */
+  levels(windowSamples = 2048): Record<string, number> {
     const out: Record<string, number> = {}
     for (const v of this.voices.values()) {
       if (!v.analyser) continue
-      const data = new Float32Array(v.analyser.fftSize)
-      v.analyser.getFloatTimeDomainData(data)
+      const all = new Float32Array(v.analyser.fftSize)
+      v.analyser.getFloatTimeDomainData(all)
+      const data = all.subarray(Math.max(0, all.length - windowSamples))
       let sum = 0
       for (const s of data) sum += s * s
       out[v.id] = Math.sqrt(sum / data.length)
@@ -520,28 +558,42 @@ export class AudioPlayer {
     return out
   }
 
-  voicesInfo(): Array<{ instanceId: string; state: string; mode: string | null; receivedAt: number; startedAt: number | null; sinkId: string | null }> {
+  /** Playback position in the file, seconds. */
+  private position(v: Voice): number | null {
+    if (v.element) return v.element.currentTime
+    if (!v.buffer || !v.ctx) return null
+    const p = v.startOffset + (v.ctx.currentTime - v.startCtxTime)
+    if (!v.loopRegion || p < v.loopRegion[1]) return p
+    const [a, b] = v.loopRegion
+    return a + ((p - a) % (b - a))
+  }
+
+  voicesInfo() {
     return [...this.voices.values()].map((v) => ({
       instanceId: v.id,
       state: v.state,
       mode: v.mode,
       receivedAt: v.receivedAt,
       startedAt: v.startedAt,
-      sinkId: v.ctx?.sinkId ?? null,
+      lateByMs: v.cmd.lateByMs,
+      position: this.position(v),
+      loops: v.region?.loops ?? null,
+      deviceKey: v.deviceKey,
+      fallback: v.fallback,
+      sinkId: typeof v.ctx?.sinkId === 'string' ? v.ctx.sinkId : null,
     }))
   }
 
-  async contextsInfo(): Promise<Array<{ key: string; state: string; sinkId: string | null }>> {
-    const out: Array<{ key: string; state: string; sinkId: string | null }> = []
-    for (const [key, p] of this.contexts) {
-      const ctx: SinkContext = await p
-      out.push({ key, state: ctx.state, sinkId: typeof ctx.sinkId === 'string' ? ctx.sinkId : null })
-    }
-    return out
+  contextsInfo(): Array<{ key: string; state: string; sinkId: string | null }> {
+    return this.devices.opened().map(({ key, ctx }) => ({ key, state: ctx.state, sinkId: typeof ctx.sinkId === 'string' ? ctx.sinkId : null }))
   }
 
   bufferedUrls(): string[] {
     return [...this.buffers.keys()]
+  }
+
+  bufferedBytes(): number {
+    return this.budget.usedBytes
   }
 
   dispose(): void {
@@ -554,11 +606,7 @@ export class AudioPlayer {
     for (const w of this.streams.values()) releaseElement(w.el)
     this.streams.clear()
     this.buffers.clear()
-    const contexts = [...new Set(this.contexts.values())]
-    this.contexts.clear()
-    for (const p of contexts) {
-      p.then((c) => c.close()).catch((err: unknown) => this.opts.log('warn', 'closing an AudioContext failed', err))
-    }
+    this.devices.dispose()
   }
 }
 

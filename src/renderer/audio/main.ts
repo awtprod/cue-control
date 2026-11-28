@@ -24,7 +24,9 @@ const player = new AudioPlayer({
   analysers: testHooks,
 })
 
+const commands: Array<{ kind: string; instanceId: string | null; at: number }> = []
 const offCommand = window.cue.on('media.command', (cmd) => {
+  if (testHooks) commands.push({ kind: cmd.kind, instanceId: 'instanceId' in cmd ? cmd.instanceId : null, at: performance.timeOrigin + performance.now() })
   try {
     player.handle(cmd)
   } catch (err) {
@@ -53,10 +55,24 @@ if (testHooks) {
   // Present only when main runs with CUE_TEST_HOOKS=1 (passed as ?testHooks=1).
   Object.defineProperty(window, '__cueTest', {
     value: Object.freeze({
-      levels: () => player.levels(),
+      levels: (windowSamples?: number) => player.levels(windowSamples),
+      commands: () => commands.slice(),
+      // Sample one instance every 5 ms inside the page (no IPC jitter): RMS over the last 2048 and the last 128 samples.
+      trace: (instanceId: string, ms: number) =>
+        new Promise<Array<{ at: number; rms: number | null; now: number | null }>>((resolve) => {
+          const out: Array<{ at: number; rms: number | null; now: number | null }> = []
+          const end = performance.now() + Math.min(ms, 10_000)
+          const tick = () => {
+            out.push({ at: performance.timeOrigin + performance.now(), rms: player.levels()[instanceId] ?? null, now: player.levels(128)[instanceId] ?? null })
+            if (performance.now() < end) window.setTimeout(tick, 5)
+            else resolve(out)
+          }
+          tick()
+        }),
       voices: () => player.voicesInfo(),
       contexts: () => player.contextsInfo(),
       buffered: () => player.bufferedUrls(),
+      bufferedBytes: () => player.bufferedBytes(),
       events: () => events.slice(),
       devices: async () => (await navigator.mediaDevices.enumerateDevices()).map((d) => ({ kind: d.kind, deviceId: d.deviceId, label: d.label })),
     }),

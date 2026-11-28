@@ -6,20 +6,25 @@
 //   for video, decode() then two animation frames for images): a layer never flashes black.
 // - Trim and loop-within-trim are watched per presented frame (requestVideoFrameCallback metadata).
 
+import { FIRST_FRAME_TIMEOUT_MS } from '../../shared/mediaTiming'
 import type { VideoCue } from '../../shared/schema'
-import { dbToGain, durationMs, finalLevel, levelAt, regionEndMs, samplePoints, startOffsetSec, type Segment } from '../audio/envelope'
+import { dbToGain, durationMs, finalLevel, levelAt, samplePoints, startOffsetSec, type Segment } from '../audio/envelope'
 import { GainEnvelope } from '../audio/gainEnvelope'
+import { onFileEnded, regionAction, usesNativeLoop } from '../audio/region'
 import type { LayerFactory, LayerHooks, LayerView, PlayCommand } from './stack'
 
-/** Loading a file or showing its first frame may take at most this long before the cue fails. */
-export const FIRST_FRAME_TIMEOUT_MS = 10_000
+/** Act this long before the out point (about a frame), so the frame after it is never shown. */
+const FRAME_MARGIN_MS = 20
 /** How long a cue that left the standby list stays warm. */
 const PRELOAD_GRACE_MS = 3_000
 
 export interface DomLayerEnv {
   container: HTMLElement
-  /** The window's AudioContext, or null when Web Audio is unavailable (the video then plays muted). */
-  audio(): AudioContext | null
+  /**
+   * The AudioContext for video soundtracks (on the show's audio output device), or null when Web
+   * Audio is unavailable (the video then plays muted).
+   */
+  audio(): Promise<AudioContext | null>
   pool: PreloadPool
   log(level: 'info' | 'warn' | 'error', message: string, err?: unknown): void
 }
@@ -172,8 +177,11 @@ class DomLayer implements LayerView {
   start(): void {
     const url = this.cmd.url as string
     const isImage = this.cue.media?.kind === 'image'
+    // Shorter than the engine's handoff safety window (src/shared/mediaTiming.ts): a B that never
+    // appears is reported promptly, so the layer it replaces fades by its own rule instead of
+    // being cut under an invisible B.
     this.after(FIRST_FRAME_TIMEOUT_MS, () => {
-      if (!this.presented) this.fail(isImage ? 'Image could not be shown in time' : 'Video did not show a frame in time')
+      if (!this.presented) this.fail(isImage ? `Image could not be shown within ${FIRST_FRAME_TIMEOUT_MS} ms` : `Video did not show a frame within ${FIRST_FRAME_TIMEOUT_MS} ms`)
     })
     if (isImage) this.startImage(url)
     else this.startVideo(url)
@@ -198,13 +206,19 @@ class DomLayer implements LayerView {
     const v = this.env.pool.takeVideo(this.cue.id, url) ?? newVideoElement(url)
     this.video = v
     const cue = this.cue
-    const untrimmedLoop = cue.loop && cue.inMs === 0 && cue.outMs === null
-    v.loop = untrimmedLoop
+    v.loop = usesNativeLoop(cue)
     this.on(v, 'error', () => this.fail(describeMediaError(v.error)))
     this.on(v, 'ended', () => {
-      if (!this.disposed) this.hooks.ended()
+      if (this.disposed) return
+      // A looping cue whose file ran out (a loop from an in point, or a late out-point check)
+      // starts over at its in point; it never ends.
+      if (onFileEnded(cue) === 'restart') {
+        v.currentTime = cue.inMs / 1000
+        v.play().catch((err: unknown) => this.fail(`Video could not loop: ${err instanceof Error ? err.message : String(err)}`))
+        return
+      }
+      this.hooks.ended()
     })
-    this.routeSound(v)
     this.box.append(v)
     this.env.container.append(this.box)
 
@@ -218,8 +232,22 @@ class DomLayer implements LayerView {
         if (!this.disposed) this.fail(`Video could not start: ${err instanceof Error ? err.message : String(err)}`)
       })
     }
-    if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
-    else this.on(v, 'loadedmetadata', go, true)
+    // The sound is routed before playback starts, so it never plays unrouted on the default device.
+    this.env.audio().then(
+      (ctx) => {
+        if (this.disposed) return
+        this.routeSound(v, ctx)
+        if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
+        else this.on(v, 'loadedmetadata', go, true)
+      },
+      (err: unknown) => {
+        this.env.log('warn', 'no audio output for video sound; playing muted', err)
+        if (this.disposed) return
+        this.routeSound(v, null)
+        if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
+        else this.on(v, 'loadedmetadata', go, true)
+      },
+    )
   }
 
   /** Each presented frame: the first one makes the layer visible; later ones enforce the trim. */
@@ -232,22 +260,19 @@ class DomLayer implements LayerView {
       if (this.disposed) return
       if (!this.presented) this.onPresented(Number.isFinite(v.duration) ? Math.round(v.duration * 1000) : null)
       const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : null
-      const end = cue.outMs === null ? null : regionEndMs(cue.inMs, cue.outMs, mediaMs)
-      if (end !== null && meta.mediaTime * 1000 >= end - 20) {
-        if (cue.loop && end > cue.inMs) v.currentTime = cue.inMs / 1000
-        else {
-          v.pause() // stays on this frame
-          this.hooks.ended()
-          return
-        }
+      const action = regionAction(meta.mediaTime * 1000, cue, mediaMs, FRAME_MARGIN_MS)
+      if (action === 'loop') v.currentTime = cue.inMs / 1000
+      else if (action === 'end') {
+        v.pause() // stays on this frame
+        this.hooks.ended()
+        return
       }
       this.rvfc = v.requestVideoFrameCallback(onFrame)
     }
     this.rvfc = v.requestVideoFrameCallback(onFrame)
   }
 
-  private routeSound(v: HTMLVideoElement): void {
-    const ctx = this.env.audio()
+  private routeSound(v: HTMLVideoElement, ctx: AudioContext | null): void {
     const volume = dbToGain(this.cue.volumeDb)
     if (ctx === null) {
       v.muted = true
@@ -261,6 +286,8 @@ class DomLayer implements LayerView {
       this.source.connect(envGain).connect(vol).connect(ctx.destination)
       this.gains = [envGain, vol]
       this.sound = new GainEnvelope(envGain.gain, () => ctx.currentTime)
+      const sink = (ctx as AudioContext & { sinkId?: unknown }).sinkId
+      this.box.dataset['sinkId'] = typeof sink === 'string' ? sink : ''
     } catch (err) {
       this.env.log('warn', `video sound for ${this.cmd.instanceId} cannot be routed; playing muted`, err)
       v.muted = true

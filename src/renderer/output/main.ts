@@ -4,8 +4,12 @@
 import './styles.css'
 import type { MediaEvent } from '../../shared/engine'
 import type { RendererMediaCommand } from '../../shared/ipc'
+import { DeviceContexts, listAudioOutputs, type ContextLike } from '../audio/devices'
 import { createDomLayerFactory, PreloadPool } from './domLayer'
+import { ShowAudioDevice } from './showDevice'
 import { OutputStack } from './stack'
+
+type SinkContext = AudioContext & ContextLike & { sinkId?: unknown }
 
 const params = new URLSearchParams(location.search)
 const outputId = params.get('outputId') ?? 'unknown'
@@ -19,17 +23,34 @@ const log = (level: 'info' | 'warn' | 'error', message: string, err?: unknown) =
   else console[level](line, err)
 }
 
-let audio: AudioContext | null = null
-function audioContext(): AudioContext | null {
-  if (audio !== null) return audio
+// Video soundtracks play on the show's audio output device, with the audio window's fallback
+// rules: an unknown or unplugged device plays on the system default (and says so in the log).
+const showDevice = new ShowAudioDevice(
+  { get: () => window.cue.invoke('show.get'), onChanged: (fn) => window.cue.on('show.changed', fn) },
+  (message, err) => log('warn', message, err),
+)
+const devices = new DeviceContexts<SinkContext>({
+  create: () => new AudioContext({ latencyHint: 'interactive' }),
+  listOutputs: listAudioOutputs,
+  log,
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (h) => window.clearTimeout(h as number),
+  // The picture carries on; its sound on that device is gone (the log says why).
+  onLost: (_ctx, reason) => log('warn', `video sound output lost: ${reason}`),
+})
+const onDeviceChange = () => {
+  devices.devicesChanged().catch((err: unknown) => log('warn', 'handling an audio device change failed', err))
+}
+navigator.mediaDevices?.addEventListener('devicechange', onDeviceChange)
+async function audioContext(): Promise<AudioContext | null> {
   try {
-    audio = new AudioContext({ latencyHint: 'interactive' })
-    audio.resume().catch((err: unknown) => log('warn', 'the output AudioContext would not start', err))
+    const r = await devices.get(await showDevice.current())
+    if (!(await devices.ensureRunning(r.ctx))) log('warn', 'the audio output for video sound is not running')
+    return r.ctx
   } catch (err) {
     log('warn', 'Web Audio is unavailable; videos play muted', err)
-    audio = null
+    return null
   }
-  return audio
 }
 
 const events: Array<MediaEvent & { at: number }> = []
@@ -51,7 +72,6 @@ const off = window.cue.on('media.command', (cmd: RendererMediaCommand) => {
       pool.set(cmd.items.flatMap((i) => (i.cue.type === 'video' ? [{ cueId: i.cueId, url: i.url, cue: i.cue }] : [])))
       return
     }
-    if (cmd.kind === 'play') audioContext() // created before the layer needs it
     stack.handle(cmd)
   } catch (err) {
     log('error', `media.command ${cmd.kind} failed`, err)
@@ -63,8 +83,9 @@ window.addEventListener('pagehide', () => {
   off()
   stack.dispose()
   pool.clear()
-  audio?.close().catch((err: unknown) => log('warn', 'closing the AudioContext failed', err))
-  audio = null
+  showDevice.dispose()
+  navigator.mediaDevices?.removeEventListener('devicechange', onDeviceChange)
+  devices.dispose()
 })
 
 if (testHooks) {
@@ -77,7 +98,13 @@ if (testHooks) {
           return { ...l, opacity: box ? Number(getComputedStyle(box).opacity) : null, inDom: box !== null }
         }),
       events: () => events.slice(),
-      audioState: () => audio?.state ?? null,
+      contexts: () => devices.opened().map(({ key, ctx }) => ({ key, state: ctx.state, sinkId: typeof ctx.sinkId === 'string' ? ctx.sinkId : null })),
+      positions: () =>
+        Object.fromEntries(
+          [...stage.querySelectorAll<HTMLElement>('.layer')].map((box) => [box.dataset['instanceId'] ?? '', box.querySelector('video')?.currentTime ?? null]),
+        ),
+      videoSinks: () =>
+        Object.fromEntries([...stage.querySelectorAll<HTMLElement>('.layer')].map((box) => [box.dataset['instanceId'] ?? '', box.dataset['sinkId'] ?? null])),
     }),
   })
 }
