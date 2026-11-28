@@ -55,6 +55,8 @@ fileAssociations:
 
 win:
   icon: build/icon.ico
+  # The portable zip (the NSIS installer has its own name below).
+  artifactName: CueControl-${version}-win-x64-portable.${ext}
   target:
     - target: nsis
       arch: [x64]

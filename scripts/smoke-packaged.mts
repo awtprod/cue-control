@@ -23,6 +23,7 @@ const root = resolve(import.meta.dirname, '..')
 const require = createRequire(import.meta.url)
 const playwrightCli = require.resolve('@playwright/test/cli')
 
+const PROG_ID = 'HKCU\\Software\\Classes\\Cue Control show'
 const STEP_TIMEOUT_MS = 180_000
 const TEST_TIMEOUT_MS = 420_000
 const UNINSTALL_TIMEOUT_MS = 120_000
@@ -153,9 +154,9 @@ async function waitFor(what: string, ok: () => boolean, timeoutMs: number): Prom
 interface Prepared {
   exe: string
   env?: Record<string, string>
-  /** Undo the install / mount. Runs on every path. */
-  cleanup: Array<() => Promise<void>>
 }
+/** Undo steps (uninstall, unmount), registered as soon as there is something to undo; run on every path. */
+type Cleanup = Array<() => Promise<void>>
 
 function artifact(suffix: string): string {
   const files = existsSync(dist) ? readdirSync(dist).filter((f) => f.startsWith('CueControl-') && f.endsWith(suffix)) : []
@@ -168,8 +169,7 @@ function check(ok: boolean, what: string): void {
   console.log(`  ok: ${what}`)
 }
 
-async function prepare(target: Target, work: string): Promise<Prepared> {
-  const cleanup: Prepared['cleanup'] = []
+async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<Prepared> {
   switch (target) {
     case 'nsis': {
       const installer = artifact('-win-x64.exe')
@@ -184,14 +184,19 @@ async function prepare(target: Target, work: string): Promise<Prepared> {
         await run(uninstaller, ['/S'], { timeoutMs: UNINSTALL_TIMEOUT_MS })
         // The uninstaller hands over to a copy of itself in %TEMP% and returns at once.
         await waitFor('the uninstaller to remove the app', () => !existsSync(exe), UNINSTALL_TIMEOUT_MS)
-        check(spawnSync('reg', ['query', 'HKCU\\Software\\Classes\\.cueshow'], { windowsHide: true }).status !== 0, 'uninstall removed the .cueshow association')
+        // electron-builder's uninstaller removes the file type (ProgID) and its open command; like most
+        // Windows uninstallers it leaves the bare .cueshow extension key behind.
+        check(spawnSync('reg', ['query', PROG_ID], { windowsHide: true }).status !== 0, 'uninstall removed the "Cue Control show" file type')
         console.log('  ok: uninstalled')
       })
       check(existsSync(exe), 'installed per-user without elevation')
       check(existsSync(uninstaller), 'uninstaller present')
       check(existsSync(join(dir, 'resources', 'examples', 'demo.cueshow')), 'demo show installed')
-      const assoc = spawnSync('reg', ['query', 'HKCU\\Software\\Classes\\.cueshow', '/ve'], { encoding: 'utf8', windowsHide: true })
-      check(assoc.status === 0, `.cueshow registered for the current user (${assoc.stdout.trim().split(/\r?\n/).pop() ?? ''})`)
+      const ext = spawnSync('reg', ['query', 'HKCU\\Software\\Classes\\.cueshow', '/ve'], { encoding: 'utf8', windowsHide: true })
+      check(ext.status === 0 && ext.stdout.includes('Cue Control show'), '.cueshow registered for the current user')
+      const command = spawnSync('reg', ['query', `${PROG_ID}\\shell\\open\\command`, '/ve'], { encoding: 'utf8', windowsHide: true })
+      const opens = command.stdout.trim().split(/\r?\n/).pop()?.trim() ?? ''
+      check(command.status === 0 && opens.toLowerCase().includes(exe.toLowerCase()) && opens.includes('"%1"'), `.cueshow opens with the installed app (${opens})`)
       // The one-click installer may start the app after installing; stop that copy (default profile).
       await sleep(3_000)
       const started = processesMatching(dir)
@@ -199,7 +204,7 @@ async function prepare(target: Target, work: string): Promise<Prepared> {
         console.log(`  note: the installer started the app (${started.length} process(es)); stopping it`)
         killPids(started.map((p) => p.pid))
       }
-      return { exe, cleanup }
+      return { exe }
     }
     case 'zip': {
       const zip = artifact('-win-x64-portable.zip')
@@ -209,7 +214,7 @@ async function prepare(target: Target, work: string): Promise<Prepared> {
       await run(join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', zip, '-C', dir])
       const exe = join(dir, 'Cue Control.exe')
       check(existsSync(exe), 'portable zip contains Cue Control.exe')
-      return { exe, cleanup }
+      return { exe }
     }
     case 'dmg': {
       const dmg = artifact(`-mac-${process.arch}.dmg`)
@@ -231,7 +236,7 @@ async function prepare(target: Target, work: string): Promise<Prepared> {
       const archs = (await run('lipo', ['-archs', exe])).trim()
       check(archs.split(/\s+/).includes(process.arch === 'arm64' ? 'arm64' : 'x86_64'), `executable architecture ${archs}`)
       check(existsSync(join(app, 'Contents', 'Resources', 'examples', 'demo.cueshow')), 'demo show in Contents/Resources')
-      return { exe, cleanup }
+      return { exe }
     }
     case 'appimage': {
       const image = artifact('-linux-x64.AppImage')
@@ -240,7 +245,7 @@ async function prepare(target: Target, work: string): Promise<Prepared> {
       mkdirSync(tmp)
       // The AppImage runtime normally mounts itself with FUSE; extract-and-run needs no FUSE and is
       // cleaned up by the runtime on exit (and with `work` here in any case).
-      return { exe: image, env: { APPIMAGE_EXTRACT_AND_RUN: '1', TMPDIR: tmp }, cleanup }
+      return { exe: image, env: { APPIMAGE_EXTRACT_AND_RUN: '1', TMPDIR: tmp } }
     }
     case 'deb': {
       const deb = artifact('-linux-x64.deb')
@@ -263,7 +268,7 @@ async function prepare(target: Target, work: string): Promise<Prepared> {
       check(mime.includes('<glob pattern="*.cueshow"/>'), 'MIME package maps *.cueshow')
       const exe = join(dir, 'opt', 'Cue Control', 'cue-control')
       check(existsSync(join(dir, 'opt', 'Cue Control', 'resources', 'examples', 'demo.cueshow')), 'demo show in resources')
-      return { exe, cleanup }
+      return { exe }
     }
   }
 }
@@ -271,11 +276,11 @@ async function prepare(target: Target, work: string): Promise<Prepared> {
 async function smoke(target: Target): Promise<void> {
   const work = mkdtempSync(join(process.env['RUNNER_TEMP'] ?? tmpdir(), `cue-smoke-${target}-`))
   const profile = join(work, 'profile')
-  let prepared: Prepared | undefined
+  const cleanup: Cleanup = []
   let failure: Error | null = null
   try {
     console.log(`\n== ${target}`)
-    prepared = await prepare(target, work)
+    const prepared = await prepare(target, work, cleanup)
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...prepared.env,
@@ -293,7 +298,7 @@ async function smoke(target: Target): Promise<void> {
   }
   // Cleanup on every path; its own failures are reported, never hidden behind the test's.
   const errors: unknown[] = []
-  for (const step of prepared?.cleanup.reverse() ?? []) {
+  for (const step of cleanup.reverse()) {
     try {
       await step()
     } catch (err) {

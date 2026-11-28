@@ -4,7 +4,7 @@
 
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
@@ -31,7 +31,8 @@ test.afterEach(async () => {
 
 /** A copy of the demo show (with its media) renamed, so a successful open is unambiguous. */
 function showCopy(name: string): { file: string; work: string } {
-  const work = mkdtempSync(join(tmpdir(), 'cue-os-open-e2e-'))
+  // Real path: on macOS the temp dir is under /var, a symlink to /private/var; the app reports resolved paths.
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'cue-os-open-e2e-')))
   dir = work
   cpSync(join(root, 'examples'), work, { recursive: true })
   const file = join(work, `${name}.cueshow`)

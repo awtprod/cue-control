@@ -58,6 +58,10 @@ jobs:
     env:
       # Unsigned builds: never look for a signing identity in the keychain.
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      # electron-builder skips all macOS signing on pull requests unless told otherwise, which leaves
+      # Electron's own signature broken and the arm64 app unlaunchable. The only signing here is
+      # ad-hoc (identity "-"): no certificates or secrets are involved.
+      CSC_FOR_PULL_REQUEST: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
