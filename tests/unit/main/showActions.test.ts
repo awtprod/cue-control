@@ -19,7 +19,7 @@ function setup(answers: { unsaved?: UnsavedAnswer; open?: string | null; save?: 
   const store = new ShowStore(createShow('Running show'))
   const log: string[] = []
   const asked: string[] = []
-  const engine = { stopAll: () => log.push(`stopAll while "${store.current().name}" is current`) }
+  const engine = { stopAll: () => log.push(`stopAll while "${store.current().name}" is current`), status: () => ({ instances: [] }) }
   const dialogs: ShowDialogs = {
     pickOpenPath: () => Promise.resolve(answers.open ?? null),
     pickSavePath: () => Promise.resolve(answers.save ?? null),
@@ -27,6 +27,8 @@ function setup(answers: { unsaved?: UnsavedAnswer; open?: string | null; save?: 
       asked.push(name)
       return Promise.resolve(answers.unsaved ?? 'cancel')
     },
+    confirmStopRunning: () => Promise.reject(new Error('nothing is running in these tests')),
+    confirmDropUnapplied: () => Promise.reject(new Error('not closing in these tests')),
   }
   return { store, log, asked, actions: createShowActions({ store, engine, dialogs }) }
 }

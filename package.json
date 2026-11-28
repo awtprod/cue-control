@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "description": "Cross-platform show controller for live video and stage: audio, video and lighting cues.",
+  "author": "Cue Control contributors",
+  "homepage": "https://github.com/awtprod/cue-control",
+  "desktopName": "cue-control.desktop",
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
@@ -11,13 +14,17 @@
     "typecheck": "tsc -p tsconfig.main.json && tsc -p tsconfig.preload.json && tsc -p tsconfig.renderer.json && tsc -p tsconfig.test.json && tsc -p tsconfig.tooling.json",
     "lint": "eslint --max-warnings 0 .",
     "test": "vitest run",
-    "e2e": "electron-vite build && xvfb-run -a playwright test"
+    "e2e": "electron-vite build && node scripts/run-e2e.mts",
+    "icons": "node scripts/make-icons.mts",
+    "dist": "electron-vite build && electron-builder --publish never",
+    "smoke:packaged": "node scripts/smoke-packaged.mts"
   },
   "dependencies": {
     "serialport": "13.0.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@electron/fuses": "1.8.0",
     "@eslint/js": "10.0.1",
     "@playwright/test": "1.65.1",
     "@types/node": "24.19.4",
@@ -25,6 +32,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.0",
     "electron": "45.5.0",
+    "electron-builder": "26.18.1",
     "electron-vite": "6.0.0",
     "eslint": "10.16.0",
     "eslint-plugin-react-hooks": "7.1.1",

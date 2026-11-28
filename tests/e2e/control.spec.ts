@@ -911,6 +911,62 @@ test('a rejected and unsaved show asks one question when closing (item 9)', asyn
   expect(await controlWindow(a)).toBe(true)
 })
 
+test('while cues run, File > New Show and closing ask the running-show question; with refused, unsaved edits it is still one question', async () => {
+  const showPath = tempDemo()
+  const before = readFileSync(showPath, 'utf8')
+  const page = await launch(showPath)
+  const a = app as ElectronApplication
+  // Every box answers with the button named here, or Cancel (its cancelId) when none is named.
+  const answerWith = (label: string | null) =>
+    a.evaluate(({ dialog }, l) => {
+      const g = globalThis as { __boxes?: string[] }
+      g.__boxes = []
+      dialog.showMessageBox = ((...args: unknown[]) => {
+        const opts = args.find((x): x is { message: string; buttons?: string[]; cancelId?: number } => typeof x === 'object' && x !== null && 'message' in x)
+        g.__boxes?.push(opts?.message ?? '')
+        const i = l === null ? -1 : (opts?.buttons ?? []).indexOf(l)
+        return Promise.resolve({ response: i >= 0 ? i : (opts?.cancelId ?? 0), checkboxChecked: false })
+      })
+    }, label)
+  await page.getByTestId('go').click()
+  await expect(instance(page, 'cue-house-music')).toHaveAttribute('data-state', 'running')
+
+  // The application menu's New goes through the same guard as everything else.
+  await answerWith(null)
+  await a.evaluate(({ Menu }) => {
+    const file = Menu.getApplicationMenu()?.items.find((i) => i.label === 'File')
+    file?.submenu?.items.find((i) => i.label === 'New Show')?.click()
+  })
+  await expect.poll(() => boxes(a)).toEqual(['A show is running. Stop it and open a new show?'])
+  await expect(page.getByTestId('show-name')).toContainText('The Lighthouse Keeper (demo)')
+  await expect(instance(page, 'cue-house-music')).toHaveCount(1)
+
+  // Running, unsaved and with a refused edit: closing asks ONE question; Cancel keeps it all running.
+  await installRejectSwitch(a)
+  await selectScene(page, 'Pre-show') // GO moved the view on with the playhead
+  await row(page, 'Logo').click()
+  await typeInto(page.getByTestId('cue-name-input'), 'Applied')
+  await expect(page.getByTestId('unsaved')).toBeVisible()
+  await setReject(a, true)
+  await typeInto(page.getByTestId('cue-name-input'), 'Rejected')
+  await expect(page.getByTestId('sync-error')).toBeVisible()
+  await answerWith(null)
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await expect.poll(() => boxes(a)).toHaveLength(1)
+  await page.waitForTimeout(500)
+  expect(await boxes(a)).toEqual(['A show is running. Stop it and close Cue Control?'])
+  expect(await controlWindow(a)).toBe(true)
+  await expect(instance(page, 'cue-house-music')).toHaveCount(1)
+
+  // "Stop and Close Without Saving": the app quits and the file is as it was.
+  await answerWith('Stop and Close Without Saving')
+  const exited = new Promise<void>((done) => a.process().once('exit', () => done()))
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await exited
+  app = undefined
+  expect(readFileSync(showPath, 'utf8')).toBe(before)
+})
+
 test('keyboard inside Setup: Space never presses a button, Enter does (item 5); Esc over the monitor still fades all (item 6)', async () => {
   const page = await launch(tempDemo())
   await page.getByTestId('open-setup').click()

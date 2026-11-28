@@ -14,6 +14,71 @@ lighting cues from one cue list, like QLab, with two differences:
 One GO can start several cues of any type together. Crossfades between looks and between full-screen
 videos do not dip through black.
 
+<!-- section: download-and-install (owned by the packaging slice; edit freely, keep the markers) -->
+## Download and install
+
+Installers are built for every push to `dev` and `main` by the **Build installers** workflow
+(Actions tab > a run > *Artifacts*; you need to be signed in to GitHub), and attached to a draft
+GitHub release for each `v*` tag.
+
+| System | File | Notes |
+|---|---|---|
+| Windows 10/11 (64-bit) | `CueControl-<version>-win-x64.exe` | Installer. Installs for your user only; no administrator rights needed. |
+| | `CueControl-<version>-win-x64-portable.zip` | Portable: unzip anywhere and run `Cue Control.exe`. |
+| macOS on Apple silicon (M1 and later) | `CueControl-<version>-mac-arm64.dmg` (or `.zip`) | |
+| macOS on Intel | `CueControl-<version>-mac-x64.dmg` (or `.zip`) | |
+| Linux (64-bit) | `CueControl-<version>-linux-x64.deb` | Debian, Ubuntu and derivatives: `sudo apt install ./CueControl-<version>-linux-x64.deb` |
+| | `CueControl-<version>-linux-x64.AppImage` | Any distribution: `chmod +x` it and run it. |
+
+**These builds are not code-signed or notarised**, and the app does not update itself. Windows and
+macOS will warn you the first time you open it. This is expected for unsigned apps. Do not turn
+off SmartScreen or Gatekeeper; allow just this app as described below.
+
+**Windows, first launch.** Run the installer. If Windows shows *Windows protected your PC*
+(Microsoft Defender SmartScreen), click **More info**, then **Run anyway**. The installer puts the
+app in `%LOCALAPPDATA%\Programs\cue-control`, adds Start menu and desktop shortcuts, starts the
+app, and makes `.cueshow` files open in Cue Control. The portable zip can show the same SmartScreen
+warning when you first run `Cue Control.exe`. To uninstall, use Settings > Apps > Installed apps.
+
+**macOS, first launch.** Open the `.dmg` and drag **Cue Control** into **Applications**. Then open
+it from Applications. macOS refuses the first time: *"Cue Control" Not Opened* / *Apple could not
+verify "Cue Control" is free of malware*. Click **Done** (not *Move to Trash*), then:
+
+- macOS 15 Sequoia and later: open **System Settings > Privacy & Security**, scroll down to
+  *"Cue Control" was blocked to protect your Mac*, click **Open Anyway**, enter your password, and
+  click **Open Anyway** again.
+- macOS 14 Sonoma and earlier: in Finder, right-click (Control-click) **Cue Control** in
+  Applications, choose **Open**, then click **Open** in the dialog. (On Sequoia this shortcut no
+  longer works; use Privacy & Security.)
+
+You only do this once per installed copy. The check happens because the browser that downloaded the
+file marked it with the `com.apple.quarantine` attribute, and that mark is copied to the app when
+you drag it out of the dmg. Copies that never had the mark (for example, ones you built yourself)
+open without asking. The app has an ad-hoc signature, not an Apple Developer ID, so macOS cannot
+tell who made it. After you allow it, `.cueshow` files open in Cue Control.
+
+**Linux.** The `.deb` installs to `/opt/Cue Control`, adds a menu entry and the `.cueshow` file type,
+and on Ubuntu 24.04 and later installs the AppArmor profile Electron's sandbox needs. Prefer it on
+Ubuntu. The AppImage needs FUSE 2 (`sudo apt install libfuse2t64` on Ubuntu 24.04). Without FUSE,
+run it with `--appimage-extract-and-run`. On Ubuntu 24.04 and later the AppImage may refuse to start
+because of the system's restriction on unprivileged user namespaces; use the `.deb` there.
+
+**The demo show** ships with the app. Start it with `--demo` to open it, for example
+`open -a "Cue Control" --args --demo` on macOS, or
+`"%LOCALAPPDATA%\Programs\cue-control\Cue Control.exe" --demo` on Windows. It lives in the app's
+`resources/examples` folder (`Cue Control.app/Contents/Resources/examples` on macOS).
+
+**Build the installers yourself** on the system you are building for (installers are not
+cross-built): `npm ci`, then `npm run dist`. They land in `dist/`. `npm run smoke:packaged` then
+installs or unpacks each one, opens the demo in it, fires GO and checks that audio, video and the
+serial-port module work. On Windows the installer check really installs Cue Control into your user
+account (and uninstalls it after), so it is skipped unless you add `--allow-install`
+(`npm run smoke:packaged -- --allow-install`; CI does this), and it refuses to run over an existing
+install. The portable zip, dmg, AppImage and deb checks only unpack into a temporary folder. On Linux, run both under a umask of 022 (`umask 022`), or the `.deb` gets
+private file modes; the smoke test checks for this. `npm run icons` regenerates the icons in
+`build/` from `assets/icon.svg` (on Linux under `xvfb-run -a`).
+<!-- /section: download-and-install -->
+
 ## What works today
 
 - **Operator window**: scenes, a cue list grouped into GO steps, a large GO with the whole standby
@@ -27,6 +92,10 @@ videos do not dip through black.
 - **Lighting**: Art-Net, sACN and Enttec DMX USB Pro outputs at 40 Hz; DMX fixtures with built-in
   and custom profiles; looks with intensity, colour and white temperature; a live monitor of every
   fixture and channel. Neewer Bluetooth lights through the operator window.
+- **Show files**: one `.cueshow` JSON file per show, validated on load and saved atomically; media
+  next to the show is stored with relative paths.
+
+`examples/demo.cueshow` is a small three-scene demo with generated test media.
 
 ### Before you switch a lighting output on
 
@@ -38,21 +107,18 @@ send to **everyone on that network** who listens to that universe, including ano
 lighting desk or a house rig. Turning such an output on can black out or override lights that are
 not yours. Point it at your own node's address, or use a universe nobody else uses, before you
 switch it on. The demo show ships with its output switched off.
-- **Show files**: one `.cueshow` JSON file per show, validated on load and saved atomically; media
-  next to the show is stored with relative paths.
-
-`examples/demo.cueshow` is a small three-scene demo with generated test media.
 
 ## What is not verified yet
 
-Everything above is tested automatically on Linux in a virtual display, with the real players and
-real network output measured end to end. It has **not** been checked on:
+Everything above is tested automatically on Linux, Windows and macOS (on Linux in a virtual
+display), with the real players and real network output measured end to end. It has **not** been checked on:
 
 - real sound hardware beyond the default output (other output devices are tested with fake devices),
 - several physical displays and projectors,
 - real DMX fixtures, interfaces or nodes, and real Bluetooth lights (the Bluetooth code has never
   talked to a Neewer light),
-- Windows and macOS (the code has no platform-specific paths, but nobody has run it there yet).
+- a real show on Windows or macOS (the automated tests run there in CI, on virtual machines with
+  no sound or lighting hardware).
 
 Treat a first show on new equipment as a rehearsal.
 
@@ -70,7 +136,7 @@ npm run build && npm start                        # run the production build
 ```
 
 A show can also be opened at launch with `--show <path>` or the `CUE_SHOW` environment variable.
-There are no installers yet.
+To install a built copy instead, see [Download and install](#download-and-install).
 
 ## Run the tests
 
@@ -81,7 +147,8 @@ npm test            # unit tests (Vitest)
 npm run e2e         # builds, then runs the Electron end-to-end tests (Playwright)
 ```
 
-`npm run e2e` runs under `xvfb-run`, so on Linux it needs the `xvfb` package. Each test starts its
+On Linux `npm run e2e` runs under `xvfb-run`, so it needs the `xvfb` package; on Windows and macOS it
+uses the desktop session. Each test starts its
 own copy of the app with a private profile folder. Tests only switch on outputs aimed at loopback
 addresses (127.x.x.x), so nothing reaches the network. `tests/e2e/app.spec.ts` is the whole-product
 test: it builds a show from nothing in the operator window, checks that a new Art-Net output sends

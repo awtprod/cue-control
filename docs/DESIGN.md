@@ -476,9 +476,16 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
   cancelling that cancels the whole action.
 - Closing: before deciding, main sends `show.flushRequest` and waits for `show.flushed` (at most
   `CLOSE_FLUSH_TIMEOUT_MS`, 1 s, `src/main/closeFlush.ts`), so the control window's pending edits
-  are applied first and an edit made just before closing still counts as unsaved. When the answer
-  says `unapplied` (main rejected the working copy), main first asks whether to close without
-  those changes. With no answer in time, main decides on what it has.
+  are applied first and an edit made just before closing still counts as unsaved. With no answer
+  in time, main decides on what it has.
+- A running show (any live cue instance) is never stopped by New, Open, an open from the OS or
+  closing without asking, even when it is saved: "A show is running. Stop it and open <name>?" (or
+  "... and close Cue Control?"), Cancel by default. Every guard asks **one** question
+  (`src/main/showActions.ts`): running wins and also names unsaved changes (Save, Stop and ... /
+  Stop and ... Without Saving / Cancel); otherwise Save / Don't Save / Cancel; otherwise, when the
+  only problem is edits main rejected (`unapplied`), "Close without the changes that were never
+  applied?". Rejected edits are mentioned in whichever question is asked; they are never a second
+  dialog. The application menu's New and Open go through the same `show.new` / `show.open` paths.
 - `show.open` reads and validates the new file first. Only if that succeeds does main `stopAll()`
   the old show and then swap; a file that fails leaves the running show untouched. `show.new`
   likewise stops the old show just before swapping.
