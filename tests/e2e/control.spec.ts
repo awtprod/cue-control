@@ -231,6 +231,8 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   await page.keyboard.press('Space') // Opening clip + look (pre-wait)
   await expect(instance(page, 'cue-opening-clip')).toBeVisible()
   await expect(page.getByTestId('playhead')).toHaveText('11 Door chime')
+  // With real playback, wait until the picture is up: a layer faded before its first frame just goes.
+  await expect(instance(page, 'cue-opening-clip')).toHaveAttribute('data-state', 'running')
   await page.keyboard.press('Escape')
   await expect(instance(page, 'cue-opening-clip')).toHaveAttribute('data-state', 'fading-out')
   await expect(page.getByTestId('instance')).toHaveCount(0, { timeout: 5_000 })
@@ -513,7 +515,7 @@ test('cues fire once per activation: no row double-click, no double fire, no key
   // The missing file is flagged on the row and in the inspector, with its stored path.
   await expect(added.getByTestId('cue-file-problem')).toBeVisible()
   await expect(page.getByTestId('media-file-problem')).toContainText('not-there.ogg')
-  await expect(page.getByTestId('media-path')).toContainText(join(dir as string, 'media', 'not-there.ogg'))
+  await expect(page.getByTestId('media-path')).toHaveText('media/not-there.ogg') // stored relative to the show file
   await page.waitForTimeout(400)
   await expect(page.getByTestId('engine-error')).toHaveCount(1)
 
