@@ -92,6 +92,8 @@ export interface MediaPaths {
 }
 
 export interface MainContext {
+  /** The monotonic clock (ms) the engine runs on. Use it for anything timed against the engine. */
+  clock: () => number
   engine: Engine
   show: ShowStore
   ipc: TypedIpc

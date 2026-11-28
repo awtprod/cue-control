@@ -46,8 +46,9 @@ async function main(): Promise<void> {
   const engineLog = log.child('engine')
 
   let statusQueued = false
+  const clock = (): number => performance.now()
   const engine = createEngine(store.current(), {
-    clock: () => performance.now(),
+    clock,
     onMediaCommand: (cmd) => mediaCommands.emit(cmd),
     onChange: () => {
       refreshMediaAllowlist()
@@ -81,6 +82,7 @@ async function main(): Promise<void> {
   })
 
   const ctx: MainContext = {
+    clock,
     engine,
     show: store,
     ipc,
@@ -207,7 +209,7 @@ async function main(): Promise<void> {
   refreshMediaAllowlist()
 
   // ---- engine clock
-  const tickTimer = setInterval(() => engine.tick(performance.now()), TICK_MS)
+  const tickTimer = setInterval(() => engine.tick(clock()), TICK_MS)
   const statusTimer = setInterval(() => {
     if (engine.status().instances.length > 0) pushStatus()
   }, STATUS_MS)
