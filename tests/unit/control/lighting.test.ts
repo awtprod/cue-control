@@ -22,6 +22,8 @@ describe('output health in plain words', () => {
     expect(describeHealth(h('failing', 'send ENETUNREACH 10.0.0.9:6454'))).toEqual({ tone: 'bad', text: 'Not reachable, still sending: send ENETUNREACH 10.0.0.9:6454' })
     expect(describeHealth(h('retrying', 'port not found', 4_200))).toEqual({ tone: 'bad', text: 'Retrying in 5 s: port not found' })
     expect(describeHealth(h('retrying', null, 300)).text).toBe('Retrying in 1 s')
+    // The serial driver's errors arrive as "Error: ..."; the prefix is dropped.
+    expect(describeHealth(h('retrying', 'Error: No such file or directory, cannot open /dev/ttyX', 900)).text).toBe('Retrying in 1 s: No such file or directory, cannot open /dev/ttyX')
   })
 })
 

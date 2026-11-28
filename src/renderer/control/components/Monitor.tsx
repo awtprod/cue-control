@@ -57,12 +57,34 @@ function ChannelGrid({ values, name }: { values: Uint8Array | undefined; name: s
         ctx.fillStyle = `rgba(255, 204, 120, ${0.15 + (v / 255) * 0.85})`
         const h = (cell - 2) * (v / 255)
         ctx.fillRect(x + 1, y + cell - 1 - h, cell - 2, h)
-        ctx.fillStyle = v > 140 ? '#10151c' : '#e6ecf2'
-        ctx.fillText(String(v), x + cell / 2, y + cell / 2)
+        // Numbers only where they fit; the bar height and the hover readout carry the value otherwise.
+        if (cell >= 24) {
+          ctx.fillStyle = v > 140 ? '#10151c' : '#e6ecf2'
+          ctx.fillText(String(v), x + cell / 2, y + cell / 2)
+        }
       }
     }
   }, [values, w])
-  return <canvas ref={canvas} className="channel-grid" role="img" aria-label={`${name}: channel levels`} />
+  const [hover, setHover] = useState<number | null>(null)
+  const readout = hover === null ? 'Point at a channel to read its value.' : `Channel ${hover + 1}: ${values?.[hover] ?? 0}`
+  return (
+    <>
+      <canvas
+        ref={canvas}
+        className="channel-grid"
+        role="img"
+        aria-label={`${name}: channel levels`}
+        onMouseMove={(e) => {
+          const r = e.currentTarget.getBoundingClientRect()
+          const cell = r.width / COLS
+          const i = Math.floor((e.clientY - r.top) / cell) * COLS + Math.floor((e.clientX - r.left) / cell)
+          setHover(i >= 0 && i < DMX_UNIVERSE_SIZE ? i : null)
+        }}
+        onMouseLeave={() => setHover(null)}
+      />
+      <span className="muted small grid-readout">{readout}</span>
+    </>
+  )
 }
 
 export function LightMonitor() {

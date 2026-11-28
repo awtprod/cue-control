@@ -14,9 +14,15 @@ export interface HealthWords {
   text: string
 }
 
+/** Driver errors arrive as "Error: ..." (a stringified Error); the prefix tells the operator nothing. */
+export function cleanError(message: string | null): string | null {
+  return message === null ? null : message.replace(/^(?:Error:\s*)+/, '')
+}
+
 /** opening / ok / failing / retrying in words an operator understands. */
-export function describeHealth(h: OutputHealth | undefined): HealthWords {
-  if (!h) return { tone: 'unknown', text: 'No live status yet' }
+export function describeHealth(health: OutputHealth | undefined): HealthWords {
+  if (!health) return { tone: 'unknown', text: 'No live status yet' }
+  const h = { ...health, error: cleanError(health.error) }
   switch (h.state) {
     case 'opening':
       return { tone: 'busy', text: 'Starting…' }

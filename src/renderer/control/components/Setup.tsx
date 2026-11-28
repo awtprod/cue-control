@@ -17,7 +17,7 @@ import {
   type VideoOutput,
 } from '../../../shared/schema'
 import * as E from '../model/edits'
-import { describeHealth, fixturePatchProblems } from '../model/lighting'
+import { cleanError, describeHealth, fixturePatchProblems } from '../model/lighting'
 import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, footprint, newBleFixture, newDmxFixture, newProfile, type DmxKind } from '../model/setup'
 import { useLightingFrame } from '../state/frames'
 import { useController, useSession, useUi } from '../state/hooks'
@@ -238,7 +238,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: OutputHea
               .ready('Test')
               .then((ok) => (ok ? c.api.invoke('lighting.testOutput', { outputId: output.id }) : { ok: false as const, error: 'the show on screen is not applied yet' }))
               .then(
-                (r) => setTest(r.ok ? 'Test passed: the output is open and sending.' : `Test failed: ${r.error}`),
+                (r) => setTest(r.ok ? 'Test passed: the output is open and sending.' : `Test failed: ${cleanError(r.error) ?? ''}`),
                 (err: unknown) => setTest(`Test failed: ${errText(err)}`),
               )
           }}
