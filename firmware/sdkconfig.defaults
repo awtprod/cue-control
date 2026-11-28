@@ -1,0 +1,38 @@
+# Common settings for every board. Board files in boards/ are applied after this.
+CONFIG_IDF_TARGET="esp32s3"
+
+# 1 ms tick
+CONFIG_FREERTOS_HZ=1000
+
+# Log console on UART0 only. The native USB port (USB-Serial-JTAG CDC) carries
+# the binary Enttec protocol and must never receive log text.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+# The ESP32-S3 ROM printf can also reach the USB-Serial-JTAG port while the
+# bootloader and early startup run (before app_main). Keep that output short:
+# only warnings by default; main.c raises the firmware's own tags to INFO,
+# which are printed through the UART0 console only.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
+
+# W5500 SPI Ethernet
+CONFIG_ETH_USE_SPI_ETHERNET=y
+CONFIG_ETH_SPI_ETHERNET_W5500=y
+
+# DHCP with 169.254.x.x link-local fallback after 2 unanswered DISCOVERs
+CONFIG_LWIP_AUTOIP=y
+CONFIG_LWIP_AUTOIP_TRIES=2
+
+# A stuck DMX task resets the chip
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=5
+CONFIG_ESP_SYSTEM_PANIC_PRINT_REBOOT=y
+
+# 4 MB layout runs on any ESP32-S3 module with >= 4 MB flash
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_PARTITION_TABLE_SINGLE_APP=y
+
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
