@@ -51,7 +51,7 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await new Promise<void>((resolve) => (artnet ? artnet.close(() => resolve()) : resolve()))
-  if (dir) rmSync(dir, { recursive: true, force: true })
+  if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) // child processes may still be writing into the profile just after the kill
 })
 
 async function launch(showPath?: string): Promise<Page> {

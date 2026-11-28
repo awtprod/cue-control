@@ -75,7 +75,7 @@ function tempDemo(): string {
 
 test.afterEach(async () => {
   await kill()
-  if (dir) rmSync(dir, { recursive: true, force: true })
+  if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) // child processes may still be writing into the profile just after the kill
   dir = undefined
 })
 
