@@ -240,7 +240,7 @@ input[type='range'] { accent-color: #8fb4dd; cursor: pointer; }
 /* ---------- scenes ---------- */
 
 .scenes { display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
-.scene-list { overflow: auto; flex: 1; padding: 0 8px 8px; display: flex; flex-direction: column; gap: 3px; }
+.scene-list { overflow-x: hidden; overflow-y: auto; flex: 1; padding: 0 8px 8px; display: flex; flex-direction: column; gap: 3px; }
 .scene-item { position: relative; display: flex; align-items: stretch; border-radius: var(--radius); }
 .scene-color { width: 4px; border-radius: 2px; flex: none; margin: 4px 0; }
 .list-title .scene-color { height: 18px; align-self: center; margin: 0; }
@@ -251,7 +251,7 @@ input[type='range'] { accent-color: #8fb4dd; cursor: pointer; }
 .scene-select:hover:not(:disabled) { background: var(--raised); border-color: transparent; }
 .scene-item.selected .scene-select { background: var(--select); border-color: var(--select-line); }
 .scene-name { font-weight: 600; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.scene-meta { display: flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
+.scene-meta { display: flex; gap: 4px 6px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--muted); }
 .scene-rename { flex: 1; margin: 3px 0 3px 4px; }
 .scene-item.drop-cues .scene-select { outline: 2px dashed var(--focus); outline-offset: -2px; }
 .scene-item.drop-before::before, .scene-item.drop-after::after { content: ''; position: absolute; left: 0; right: 0; height: 2px; background: var(--focus); }

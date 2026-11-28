@@ -1025,3 +1025,15 @@ test('at 1100x700 the Live column never cuts a word (item 14)', async () => {
   )
   expect(clipped).toEqual([])
 })
+
+test('scene badges wrap instead of being cut at 1100x700 (item 14)', async () => {
+  const showPath = tempDemo()
+  rmSync(join(dir as string, 'media', 'tone.ogg'))
+  const page = await launch(showPath)
+  await sizeControl(1100, 700)
+  await expect(scene(page, 'Pre-show').getByTestId('scene-missing')).toBeVisible()
+  const cut = await page.evaluate(() =>
+    [...document.querySelectorAll('.scene-meta .badge, .problem-badge')].filter((el) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > (el.closest('.scene-item, .cue-row') as HTMLElement).getBoundingClientRect().right + 1).map((el) => el.textContent),
+  )
+  expect(cut).toEqual([])
+})

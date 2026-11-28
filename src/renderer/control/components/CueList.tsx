@@ -163,7 +163,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
           </span>
           {p.missingPath !== null && (
             <span className="problem-badge error file" title={`File not found: ${p.missingPath}`} data-testid="cue-missing-file" aria-label={`File not found: ${p.missingPath}`}>
-              <WarnIcon size={14} /> Missing file
+              <WarnIcon size={14} /> Missing
             </span>
           )}
           {p.fileProblem !== null && p.missingPath === null && (
