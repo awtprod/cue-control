@@ -124,13 +124,18 @@ export function LightMonitor() {
       {outputs.map((o) => {
         const health = describeHealth(frame?.outputs[o.id], o.kind)
         return (
-          <section key={o.id} className="universe" data-testid="monitor-output">
+          <section key={o.id} className={`universe ${o.enabled ? '' : 'not-sent'}`} data-testid="monitor-output" data-enabled={o.enabled}>
             <h3>
               {o.name || o.kind}{' '}
               <span className={`health ${health.tone}`} data-testid="monitor-health">
                 {health.text}
               </span>
             </h3>
+            {!o.enabled && (
+              <p className="note" data-testid="monitor-not-sent">
+                This output is switched off: these are the values it would send, but they are not being sent.
+              </p>
+            )}
             <ChannelGrid values={frame?.universes[o.id]} name={o.name} />
           </section>
         )

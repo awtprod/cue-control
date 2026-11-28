@@ -47,6 +47,10 @@ describe('every add, convert, duplicate and paste helper makes a show main accep
     expect(switched.kind === 'sacn' && switched.interfaceAddress).toBe('127.0.0.1')
     acceptedAsIs(withOutput(demo(), switched))
     expect(dmxOutputOfKind('artnet').kind === 'artnet' && dmxOutputOfKind('artnet')).toMatchObject({ interfaceAddress: null })
+    // Made by the shared factories and switched off (item 3); a converted output is off too.
+    expect(dmxOutputOfKind('artnet').enabled).toBe(false)
+    expect(dmxOutputOfKind('sacn', { id: 'x', name: 'Was on' }).enabled).toBe(false)
+    expect(enttecOutput('COM3')?.enabled).toBe(false)
     // No port, no Enttec output: the UI cannot construct what main would reject.
     expect(enttecOutput('')).toBeNull()
     expect(enttecOutput('   ')).toBeNull()

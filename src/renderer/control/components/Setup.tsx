@@ -19,7 +19,7 @@ import {
 import * as E from '../model/edits'
 import { errorMessage } from '../../../shared/errorMessage'
 import { describeHealth, describeTest, fixturePatchProblems } from '../model/lighting'
-import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, footprint, newBleFixture, newDmxFixture, newProfile, type DmxKind } from '../model/setup'
+import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, sendTarget, footprint, newBleFixture, newDmxFixture, newProfile, type DmxKind } from '../model/setup'
 import { useLightingFrame } from '../state/frames'
 import { useController, useSession, useUi } from '../state/hooks'
 import type { SetupTab } from '../state/ui'
@@ -180,7 +180,27 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: OutputHea
   const set = (fn: (o: DmxOutput) => DmxOutput, key?: string) => change((s) => ({ ...s, lighting: { ...s.lighting, outputs: E.updateList(s.lighting.outputs, output.id, fn) } }), key)
   const used = c.session.show.lighting.fixtures.filter((f) => f.kind === 'dmx' && f.outputId === output.id).length
   return (
-    <li className="setup-item" data-testid="dmx-output">
+    <li className={`setup-item ${output.enabled ? 'sending' : 'not-sending'}`} data-testid="dmx-output" data-enabled={output.enabled}>
+      <div className="sending-row">
+        <label className="sending-switch">
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch big"
+            checked={output.enabled}
+            aria-checked={output.enabled}
+            data-testid="output-enabled"
+            onChange={(e) => {
+              const enabled = e.target.checked
+              set((o) => ({ ...o, enabled }))
+            }}
+          />
+          <span className="sending-label">{output.enabled ? 'Sending' : 'Not sending'}</span>
+        </label>
+        <span className="sending-note" data-testid="output-sending-note">
+          {output.enabled ? `Sending to ${sendTarget(output)}.` : `Nothing is sent until this is on. Then it sends to ${sendTarget(output)}.`}
+        </span>
+      </div>
       <div className="setup-item-head">
         <NameField value={output.name} onCommit={(name) => set((o) => ({ ...o, name }))} />
         <Select<DmxKind>

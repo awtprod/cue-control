@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest'
 import { buildPatch, CCT_COOL_K, CCT_DEFAULT_K, CCT_WARM_K } from '../../../src/main/lighting/patch'
 import { CCT_CHANNEL_COOL_K, CCT_CHANNEL_DEFAULT_K, CCT_CHANNEL_WARM_K } from '../../../src/shared/cct'
 import { CCT_CHANNEL_MAX_K, CCT_CHANNEL_MIN_K, colourCaps, colourModeOf, colourModes, describeHealth, describeTest, fixturePatchProblems, withCct, withColourMode } from '../../../src/renderer/control/model/lighting'
+import { sendTarget } from '../../../src/renderer/control/model/setup'
+import { createArtNetOutput, createEnttecOutput, createSacnOutput } from '../../../src/shared/defaults'
 import type { OutputHealth } from '../../../src/shared/ipc'
 import { parseShowJson } from '../../../src/shared/load'
 import type { Fixture, LookEntry, Show } from '../../../src/shared/schema'
@@ -18,6 +20,7 @@ describe('output health in plain words', () => {
   const h = (state: OutputHealth['state'], error: string | null = null, retryInMs: number | null = null): OutputHealth => ({ ok: state === 'ok', error, state, retryInMs })
   it('covers all four states', () => {
     expect(describeHealth(undefined)).toEqual({ tone: 'unknown', text: 'No live status yet' })
+    expect(describeHealth(h('off'), 'artnet')).toEqual({ tone: 'off', text: 'Off: nothing is sent' })
     expect(describeHealth(h('opening'))).toEqual({ tone: 'busy', text: 'Starting…' })
     expect(describeHealth(h('ok'))).toEqual({ tone: 'ok', text: 'Working' })
     // A network output only knows it sent the packet (item 10).
@@ -57,6 +60,17 @@ describe('fixture patch problems come from the backend’s structured report', (
       expect(fixturePatchProblems(show, fixture(show, id), null)).toHaveLength(1)
     }
     expect(backend.map((p) => p.kind).sort()).toEqual(['missing-output', 'missing-profile', 'overflow'])
+  })
+})
+
+describe('the Sending switch says where an output sends (item 3)', () => {
+  it('names broadcast and multicast as everyone on the network', () => {
+    const art = { ...createArtNetOutput(), host: '255.255.255.255', universe: 1 }
+    expect(sendTarget(art)).toBe('everyone on this network (broadcast to 255.255.255.255), Art-Net universe 1')
+    expect(sendTarget({ ...art, host: '10.0.0.255' })).toContain('everyone on this network')
+    expect(sendTarget({ ...art, host: '10.0.0.7' })).toBe('the device at 10.0.0.7, Art-Net universe 1')
+    expect(sendTarget(createSacnOutput())).toBe('everyone on this network listening to sACN universe 1 (multicast)')
+    expect(sendTarget(createEnttecOutput('COM3'))).toBe('the USB interface on COM3')
   })
 })
 

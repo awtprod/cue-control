@@ -10,7 +10,7 @@ import { CCT_MAX_K, CCT_MIN_K, type DmxOutput, type Fixture, type LookEntry, typ
 // ---------- output health ----------
 
 export interface HealthWords {
-  tone: 'ok' | 'busy' | 'bad' | 'unknown'
+  tone: 'ok' | 'busy' | 'bad' | 'unknown' | 'off'
   text: string
 }
 
@@ -22,6 +22,8 @@ export interface HealthWords {
 export function describeHealth(h: OutputHealth | undefined, kind: DmxOutput['kind'] = 'enttec-pro'): HealthWords {
   if (!h) return { tone: 'unknown', text: 'No live status yet' }
   switch (h.state) {
+    case 'off':
+      return { tone: 'off', text: 'Off: nothing is sent' }
     case 'opening':
       return { tone: 'busy', text: 'Starting…' }
     case 'ok':

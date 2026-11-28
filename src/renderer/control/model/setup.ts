@@ -1,6 +1,7 @@
 // Pure helpers for the setup view: new outputs and fixtures, DMX footprints.
 
 import { findProfile } from '../../../shared/fixtures'
+import { createArtNetOutput, createEnttecOutput, createSacnOutput } from '../../../shared/defaults'
 import { newId } from '../../../shared/ids'
 import { DMX_UNIVERSE_SIZE, type DmxOutput, type Fixture, type FixtureProfile, type Show } from '../../../shared/schema'
 
@@ -15,27 +16,38 @@ export const DMX_KIND_LABEL: Record<DmxKind, string> = {
 export type NetworkKind = 'artnet' | 'sacn'
 
 /**
- * A network output of a kind, keeping id and name when converting an existing one. Every output
- * these helpers return passes the show schema as it is (nothing for main to reject or clamp).
+ * A network output of a kind, made by the shared factories (src/shared/defaults.ts), keeping id and
+ * name when converting an existing one. New and converted outputs are switched off: nothing is sent
+ * until the operator turns Sending on (a converted output sends somewhere new). Every output these
+ * helpers return passes the show schema as it is.
  */
 export function dmxOutputOfKind(kind: NetworkKind, base?: Pick<DmxOutput, 'id' | 'name'>): DmxOutput {
-  const id = base?.id ?? newId()
-  const name = base?.name ?? ''
+  const made = kind === 'artnet' ? createArtNetOutput() : createSacnOutput()
   // Switching between Art-Net and sACN keeps the chosen network adapter.
   const interfaceAddress = base && 'interfaceAddress' in base && typeof base.interfaceAddress === 'string' ? base.interfaceAddress : null
-  switch (kind) {
-    case 'artnet':
-      return { id, name: name || 'Art-Net', kind, host: '255.255.255.255', universe: 0, interfaceAddress }
-    case 'sacn':
-      return { id, name: name || 'sACN', kind, universe: 1, host: null, priority: 100, interfaceAddress }
-  }
+  return { ...made, id: base?.id ?? made.id, name: base?.name || made.name, interfaceAddress, enabled: false }
 }
 
-/** An Enttec USB output. It needs a port, so there is none until one has been chosen or typed. */
+/** An Enttec USB output, switched off. It needs a port, so there is none until one has been chosen or typed. */
 export function enttecOutput(portPath: string, base?: Pick<DmxOutput, 'id' | 'name'>): DmxOutput | null {
   const port = portPath.trim()
   if (port === '') return null
-  return { id: base?.id ?? newId(), name: base?.name || 'Enttec USB', kind: 'enttec-pro', portPath: port }
+  const made = createEnttecOutput(port)
+  return { ...made, id: base?.id ?? made.id, name: base?.name || made.name, enabled: false }
+}
+
+/** Where an output sends, in words, for the line under its Sending switch. */
+export function sendTarget(o: DmxOutput): string {
+  switch (o.kind) {
+    case 'artnet':
+      return o.host === '255.255.255.255' || o.host.endsWith('.255')
+        ? `everyone on this network (broadcast to ${o.host}), Art-Net universe ${o.universe}`
+        : `the device at ${o.host}, Art-Net universe ${o.universe}`
+    case 'sacn':
+      return o.host === null ? `everyone on this network listening to sACN universe ${o.universe} (multicast)` : `the device at ${o.host}, sACN universe ${o.universe}`
+    case 'enttec-pro':
+      return `the USB interface on ${o.portPath}`
+  }
 }
 
 /** The first free address on an output that fits `channels` channels, or 1. */

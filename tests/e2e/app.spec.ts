@@ -190,10 +190,17 @@ test('from a new show to sound, picture and light: build it in the UI, run it, s
   // ---- Setup: an Art-Net output aimed at this run's loopback address, two fixtures, a windowed video output.
   await control.getByTestId('open-setup').click()
   await control.getByTestId('add-artnet').click()
+  // A new output is switched off: nothing may reach the network until the operator turns it on.
+  await expect(control.getByTestId('output-enabled')).not.toBeChecked()
   const sendTo = control.getByLabel('Send to (IP or broadcast)')
   await sendTo.fill(listenAddress)
   await sendTo.press('Enter')
+  await expect(control.getByTestId('output-health')).toHaveText('Off: nothing is sent')
+  await control.waitForTimeout(1_000)
+  expect(dmx.frames, 'Art-Net packets before the output was switched on').toBe(0)
+  await control.getByTestId('output-enabled').check()
   await expect(control.getByTestId('output-health')).toHaveText('Sending', { timeout: 10_000 })
+  await expect.poll(() => dmx.frames, { timeout: 5_000 }).toBeGreaterThan(10)
   await control.getByTestId('setup-tab-fixtures').click()
   await control.getByTestId('add-dmx-fixture').click()
   await control.getByTestId('add-dmx-fixture').click()

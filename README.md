@@ -27,6 +27,17 @@ videos do not dip through black.
 - **Lighting**: Art-Net, sACN and Enttec DMX USB Pro outputs at 40 Hz; DMX fixtures with built-in
   and custom profiles; looks with intensity, colour and white temperature; a live monitor of every
   fixture and channel. Neewer Bluetooth lights through the operator window.
+
+### Before you switch a lighting output on
+
+Every DMX output has a **Sending** switch in Setup, and a new output starts with it off: nothing
+goes out until you turn it on, and the line under the switch says where it will send. On a shared
+network that matters. An Art-Net output aimed at a broadcast address (the default
+`255.255.255.255`, or an address ending in `.255`) and an sACN output with no address (multicast)
+send to **everyone on that network** who listens to that universe, including another company's
+lighting desk or a house rig. Turning such an output on can black out or override lights that are
+not yours. Point it at your own node's address, or use a universe nobody else uses, before you
+switch it on. The demo show ships with its output switched off.
 - **Show files**: one `.cueshow` JSON file per show, validated on load and saved atomically; media
   next to the show is stored with relative paths.
 
@@ -71,10 +82,13 @@ npm run e2e         # builds, then runs the Electron end-to-end tests (Playwrigh
 ```
 
 `npm run e2e` runs under `xvfb-run`, so on Linux it needs the `xvfb` package. Each test starts its
-own copy of the app with a private profile folder, and network output in tests goes to loopback
-addresses only. `tests/e2e/app.spec.ts` is the whole-product test: it builds a show from nothing in
-the operator window, runs it, and measures the sound level, the video pixels and the Art-Net
-channel values that really come out; then it saves, relaunches and does it again.
+own copy of the app with a private profile folder. Tests only switch on outputs aimed at loopback
+addresses (127.x.x.x), so nothing reaches the network. `tests/e2e/app.spec.ts` is the whole-product
+test: it builds a show from nothing in the operator window, checks that a new Art-Net output sends
+nothing until it is switched on, runs the show, and measures the audio level inside the audio
+player (just before the sound device), the pixels of the video output window and the Art-Net packets
+received on loopback; then it saves, relaunches and does it again. It does not listen to a
+loudspeaker or look at a projector.
 
 ## Build your own DMX dongle
 

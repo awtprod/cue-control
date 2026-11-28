@@ -62,8 +62,13 @@ function tempDemo(): string {
   dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
   cpSync(join(root, 'examples'), dir, { recursive: true })
   const file = join(dir, 'demo.cueshow')
-  const show = JSON.parse(readFileSync(file, 'utf8')) as { lighting: { outputs: Array<{ kind: string; host?: string }> } }
-  for (const o of show.lighting.outputs) if (o.kind === 'artnet') o.host = '127.0.0.1'
+  const show = JSON.parse(readFileSync(file, 'utf8')) as { lighting: { outputs: Array<{ kind: string; host?: string; enabled?: boolean }> } }
+  // The demo ships with its output switched off; this copy sends, to loopback only.
+  for (const o of show.lighting.outputs) {
+    if (o.kind !== 'artnet') continue
+    o.host = '127.0.0.1'
+    o.enabled = true
+  }
   writeFileSync(file, JSON.stringify(show, null, 2))
   return file
 }
@@ -512,9 +517,10 @@ test('cues fire once per activation: no row double-click, no double fire, no key
   await expect(page.getByTestId('media-length-unknown')).toBeVisible()
   await added.getByTestId('fire').dblclick()
   await expect(page.getByTestId('engine-error')).toHaveCount(1)
-  // The missing file is flagged on the row and in the inspector, with its stored path.
-  await expect(added.getByTestId('cue-file-problem')).toBeVisible()
-  await expect(page.getByTestId('media-file-problem')).toContainText('not-there.ogg')
+  // The missing file is flagged on the row and in the inspector, with its stored path (found by
+  // media.check as soon as it was added, before any GO).
+  await expect(added.getByTestId('cue-missing-file')).toBeVisible()
+  await expect(page.getByTestId('media-missing')).toContainText('media/not-there.ogg')
   await expect(page.getByTestId('media-path')).toHaveText('media/not-there.ogg') // stored relative to the show file
   await page.waitForTimeout(400)
   await expect(page.getByTestId('engine-error')).toHaveCount(1)
@@ -737,6 +743,15 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   await adapter.selectOption({ value: '127.0.0.1' })
   await expect(page.getByTestId('sync-error')).toHaveCount(0)
   await expect(page.getByTestId('output-health')).toHaveText('Sending', { timeout: 10_000 })
+  // The Sending switch (item 3): off means nothing goes out, and the line says where it would send.
+  await expect(page.getByTestId('output-sending-note')).toHaveText('Sending to the device at 127.0.0.1, Art-Net universe 0.')
+  await page.getByTestId('output-enabled').uncheck()
+  await expect(page.getByTestId('output-health')).toHaveText('Off: nothing is sent')
+  await expect(page.getByTestId('output-sending-note')).toHaveText('Nothing is sent until this is on. Then it sends to the device at 127.0.0.1, Art-Net universe 0.')
+  await page.getByTestId('test-output').click()
+  await expect(page.getByTestId('test-result')).toHaveText('Test failed: This output is switched off. Switch it on to test it.')
+  await page.getByTestId('output-enabled').check()
+  await expect(page.getByTestId('output-health')).toHaveText('Sending', { timeout: 10_000 })
 
   // Fixtures: Identify completes; a deliberate overlap shows once on each fixture, by name.
   await page.getByTestId('setup-tab-fixtures').click()
@@ -775,6 +790,16 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   await expect.poll(async () => Number(await cyc.getAttribute('data-intensity')), { timeout: 5_000 }).toBeGreaterThan(0.5)
   await page.keyboard.press('Shift+Escape')
   await expect(cyc).toHaveAttribute('data-intensity', '0.000', { timeout: 3_000 })
+
+  // A switched-off output: the monitor shows its values as not being sent.
+  await page.getByTestId('monitor').getByTestId('dialog-close').click()
+  await page.getByTestId('open-setup').click()
+  await page.getByTestId('setup-tab-outputs').click()
+  await page.getByTestId('output-enabled').uncheck()
+  await page.keyboard.press('Escape')
+  await page.getByTestId('open-monitor').click()
+  await expect(page.getByTestId('monitor-health')).toHaveText('Off: nothing is sent')
+  await expect(page.getByTestId('monitor-not-sent')).toBeVisible()
   expect(pageErrors).toEqual([])
 })
 
