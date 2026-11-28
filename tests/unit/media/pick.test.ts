@@ -4,18 +4,18 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { handleMediaRequest, MediaRegistry, SERVABLE_EXTENSIONS } from '../../../src/main/mediaProtocol'
 import { allowDevice, allowPermission } from '../../../src/main/media/permissions'
-import { filtersFor, pickMedia, PROBE_TIMEOUT_MS, type PickDeps } from '../../../src/main/media/pick'
+import { filtersFor, pickMedia, reprobeMedia, type PickDeps, type ReprobeDeps } from '../../../src/main/media/pick'
 import { placeOutput, samePlacement } from '../../../src/main/media/placement'
 import type { MediaKind } from '../../../src/shared/schema'
 import { silentLogger } from './fakes'
 
-function deps(over: Partial<PickDeps> = {}): PickDeps & { probed: Array<[string, MediaKind, number]> } {
-  const probed: Array<[string, MediaKind, number]> = []
+function deps(over: Partial<PickDeps> = {}): PickDeps & { probed: Array<[string, MediaKind]> } {
+  const probed: Array<[string, MediaKind]> = []
   return {
     probed,
     showOpenDialog: () => Promise.resolve('/shows/media/clip.webm'),
-    probe: (p, k, t) => {
-      probed.push([p, k, t])
+    probe: (p, k) => {
+      probed.push([p, k])
       return Promise.resolve({ durationMs: 2_000.4, width: 1920, height: 1080, error: null })
     },
     toStored: (abs) => abs.replace('/shows/', ''),
@@ -35,7 +35,7 @@ describe('media.pick', () => {
   it('probes the picked file (bounded) and stores its path the show way', async () => {
     const d = deps()
     await expect(pickMedia('video', d)).resolves.toEqual({ path: 'media/clip.webm', kind: 'video', durationMs: 2_000, width: 1920, height: 1080 })
-    expect(d.probed).toEqual([['/shows/media/clip.webm', 'video', PROBE_TIMEOUT_MS]])
+    expect(d.probed).toEqual([['/shows/media/clip.webm', 'video']])
   })
 
   it('a cancelled dialog is null and probes nothing', async () => {
@@ -54,6 +54,42 @@ describe('media.pick', () => {
   it('keeps only what the kind can have', async () => {
     await expect(pickMedia('audio', deps())).resolves.toMatchObject({ durationMs: 2_000, width: null, height: null })
     await expect(pickMedia('image', deps())).resolves.toMatchObject({ durationMs: null, width: 1920, height: 1080 })
+  })
+})
+
+describe('media.reprobe', () => {
+  const stored = { path: 'media/tone.ogg', kind: 'audio' as const, durationMs: null, width: null, height: null }
+  const rdeps = (over: Partial<ReprobeDeps> = {}): ReprobeDeps & { probed: string[] } => {
+    const probed: string[] = []
+    return {
+      probed,
+      findRef: (id) => (id === 'cue-1' ? stored : null),
+      resolve: (p) => `/shows/${p}`,
+      probe: (abs) => {
+        probed.push(abs)
+        return Promise.resolve({ durationMs: 3006.5, width: null, height: null, error: null })
+      },
+      log: silentLogger(),
+      ...over,
+    }
+  }
+
+  it("reads the cue's file again, resolving the path from the loaded show, and keeps its stored path", async () => {
+    const d = rdeps()
+    await expect(reprobeMedia('cue-1', d)).resolves.toEqual({ ok: true, ref: { ...stored, durationMs: 3007 }, error: null })
+    expect(d.probed).toEqual(['/shows/media/tone.ogg'])
+  })
+
+  it('a cue without media, an unknown cue, or an unresolvable path is refused without probing', async () => {
+    const d = rdeps({ resolve: () => null })
+    await expect(reprobeMedia('nope', d)).resolves.toMatchObject({ ok: false })
+    await expect(reprobeMedia('cue-1', d)).resolves.toMatchObject({ ok: false, error: expect.stringMatching(/Save the show/) })
+    expect(d.probed).toEqual([])
+  })
+
+  it('when the length still cannot be read, the ref says so and the error says why', async () => {
+    const d = rdeps({ probe: () => Promise.resolve({ durationMs: null, width: null, height: null, error: 'Probing timed out (2 attempts of 8000 ms)' }) })
+    await expect(reprobeMedia('cue-1', d)).resolves.toEqual({ ok: true, ref: stored, error: 'Probing timed out (2 attempts of 8000 ms)' })
   })
 })
 

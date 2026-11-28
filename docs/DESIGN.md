@@ -430,7 +430,7 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 `window.cue`. `contextIsolation` on, `nodeIntegration` off, no remote module.
 
 - control -> main (invoke): `show.get`, `show.replace(show)`, `show.new`, `show.open`, `show.save`,
-  `show.saveAs`, `media.pick(kind)`, `transport.*` (the Engine verbs above plus `transport.status`),
+  `show.saveAs`, `media.pick(kind)`, `media.reprobe({ cueId })`, `transport.*` (the Engine verbs above plus `transport.status`),
   `system.displays`, `system.serialPorts`, `system.networkInterfaces` (IPv4 interfaces: name,
   address, netmask, broadcast, internal; for an output's interface picker), `lighting.testOutput(outputId)`
   (opens a failed output now and sends the current frame; on success `{ ok: true, proof, message }`
@@ -472,8 +472,20 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
   `preload` also carries `items: { cueId, cue, url }[]`, the standby cues of the receiving window
   resolved by main (a renderer cannot map cue ids to files).
 - main -> audio window: `media.probe { requestId, url, kind }`, answered with `media.probeResult
-  { requestId, durationMs, width, height, error }` (used by `media.pick`; the file is served through
-  a temporary `cue-media://` entry while it is probed).
+  { requestId, durationMs, width, height, error }` (used by `media.pick` and `media.reprobe`; the
+  file is served through a temporary `cue-media://` entry until the probe, retries included, is
+  over). A probe asked for before the audio window is ready (at launch, while it is recreated) is
+  queued, never dropped; one that window never answered because it died is sent to its
+  replacement; each attempt is bounded at 8 s and a timed-out attempt is retried once (16 s at
+  most). In the audio window a length the container header does not carry (Ogg, some MP3/WebM:
+  `Infinity`/`NaN` at `loadedmetadata`) is read by seeking past the end and reading `duration` on
+  `durationchange`/`seeked`, within a 7 s bound. A length that still cannot be read is null, never
+  guessed.
+- `media.reprobe({ cueId })` reads the length and size of a cue's media again. The file is the
+  cue's stored ref in the **loaded show** (resolved by main, never a path from a renderer). Result:
+  `{ ok: true, ref, error }` with the same path and kind (`ref` has nulls and `error` says why
+  when it still cannot be read), or `{ ok: false, error }` when the cue has no media in the loaded
+  show or its relative path cannot be resolved (an untitled show).
 - `system.displays` is implemented by the foundation; `system.serialPorts` (it needs `serialport`)
   and `system.networkInterfaces` by lighting-io; `media.pick` by the media slice. `media.event` reaches the engine only through
   the media slice's router, which forwards an event only when it comes from the window the
