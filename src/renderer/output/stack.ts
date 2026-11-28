@@ -56,6 +56,12 @@ interface Rec {
   pending: Set<string>
   /** The layer this one is frozen under, if any. */
   frozenUnder: string | null
+  /**
+   * Frozen at its level by a `replaces`. Stays true when the handoff is cancelled (the new layer
+   * failed or left early) until this layer's own fade-out or stop arrives: until then it neither
+   * fades in when its first frame arrives nor ends when its media does.
+   */
+  frozen: boolean
 }
 
 export interface StackDeps {
@@ -111,7 +117,7 @@ export class OutputStack {
         cueId: r.cmd.cue.id,
         layer: r.cmd.cue.type === 'video' ? r.cmd.cue.layer : 0,
         presented: r.presented,
-        frozen: r.frozenUnder !== null,
+        frozen: r.frozen,
         exiting: r.exiting,
       }))
   }
@@ -147,6 +153,7 @@ export class OutputStack {
       terminal: false,
       pending: new Set(),
       frozenUnder: null,
+      frozen: false,
     }
     for (const id of cmd.replaces) this.freezeUnder(id, rec)
     const hooks: LayerHooks = {
@@ -182,6 +189,7 @@ export class OutputStack {
     r.pending.clear()
     r.view.hold()
     r.view.setFrozen(true)
+    r.frozen = true
     r.frozenUnder = holder.id
     holder.pending.add(id)
   }
@@ -225,7 +233,8 @@ export class OutputStack {
     if (rec.terminal || rec.presented) return
     rec.presented = true
     this.deps.emit({ kind: 'started', instanceId: rec.id, durationMs })
-    if (rec.exiting) return
+    // A layer frozen before its first frame stays at its frozen level (0): it never fades in.
+    if (rec.exiting || rec.frozen) return
     const seg = fadeIn(rec.cmd.fadeInCurve, rec.cmd.fadeInMs, lateOffsetMs(rec.cmd.lateByMs))
     rec.view.fade(seg, () => {
       if (rec.terminal || rec.exiting) return
@@ -237,7 +246,7 @@ export class OutputStack {
   private onEnded(rec: Rec): void {
     if (rec.terminal) return
     const cue = rec.cmd.cue
-    if (rec.frozenUnder !== null || (cue.type === 'video' && cue.holdLastFrame)) return // stay on the last frame
+    if (rec.frozen || (cue.type === 'video' && cue.holdLastFrame)) return // stay on the last frame
     this.finish(rec, { kind: 'ended', instanceId: rec.id })
   }
 
@@ -262,14 +271,16 @@ export class OutputStack {
     rec.pending.clear()
   }
 
-  /** `rec` (a frozen layer) got its own command: it is no longer waiting to be handed off. */
+  /** `rec` (a frozen layer) got its own command: it is no longer waiting to be handed off, nor frozen. */
   private leaveHandoff(rec: Rec): void {
-    if (rec.frozenUnder === null) return
-    this.layers.get(rec.frozenUnder)?.pending.delete(rec.id)
+    if (rec.frozenUnder !== null) this.layers.get(rec.frozenUnder)?.pending.delete(rec.id)
     rec.frozenUnder = null
+    if (!rec.frozen) return
+    rec.frozen = false
     rec.view.setFrozen(false)
   }
 
+  /** The handoff `id` was waiting for is off: it stays frozen until its own fade-out or stop. */
   private unlink(id: string): void {
     const r = this.layers.get(id)
     if (r) r.frozenUnder = null

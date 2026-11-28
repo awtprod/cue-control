@@ -287,4 +287,43 @@ describe('output stack: layer-0 handoff', () => {
     clock.advance(0)
     expect(alive()).toEqual(['A', 'B'])
   })
+
+  it('item 1: a layer replaced before its first frame stays at 0 when its frame arrives (picture and sound)', () => {
+    play('C', { fadeInMs: 1_000 })
+    play('D', { fadeInMs: 1_000, replaces: ['C'] })
+    view('C').present() // C's first frame arrives while it is frozen under D
+    clock.advance(500)
+    expect(view('C').level()).toBe(0)
+    expect(stack.info().find((l) => l.instanceId === 'C')?.frozen).toBe(true)
+    view('D').present()
+    clock.advance(1_000)
+    expect(view('C').level()).toBe(0)
+    expect(alive()).toEqual(['A', 'D'])
+    expect(ev()).toEqual(['started:C', 'started:D', 'stopped:C'])
+  })
+
+  it('item 9: after a cancelled handoff the layer stays frozen: its media ending does not cut it', () => {
+    play('B', { fadeInMs: 1_000, replaces: ['A'] })
+    view('B').present()
+    clock.advance(300)
+    fadeOut('B', 100) // B leaves before reaching full: handoff cancelled
+    clock.advance(100)
+    view('A').hooks.ended() // A's media ends before the engine's fade-out for A arrives
+    expect(alive()).toEqual(['A'])
+    expect(view('A').level()).toBe(1)
+    expect(stack.info()[0]?.frozen).toBe(true)
+    fadeOut('A', 200) // the engine's fade for A: now it obeys
+    expect(stack.info()[0]?.frozen).toBe(false)
+    clock.advance(200)
+    expect(ev()).toEqual(['started:B', 'stopped:B', 'stopped:A'])
+  })
+
+  it('item 9: the same holds when B failed before its first frame', () => {
+    play('B', { fadeInMs: 1_000, replaces: ['A'] })
+    view('B').hooks.error('Video did not show a frame in time')
+    view('A').hooks.ended()
+    expect(alive()).toEqual(['A'])
+    expect(ev()).toEqual(['error:B'])
+  })
 })
+
