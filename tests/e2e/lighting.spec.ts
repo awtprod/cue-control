@@ -23,6 +23,16 @@ interface Packet {
   data: Buffer
 }
 
+/**
+ * Launch arguments for an isolated app instance. Each run gets its own Chromium/Electron profile
+ * (`--user-data-dir`), which is where the single-instance lock (and userData such as the sACN CID)
+ * lives, so several checkouts can run e2e on one machine at once without "already running".
+ * Copy this into other specs: `electron.launch({ args: isolatedLaunchArgs(profileDir, '--show', path), cwd: root })`.
+ */
+function isolatedLaunchArgs(profileDir: string, ...appArgs: string[]): string[] {
+  return [join(root, 'out/main/index.js'), '--no-sandbox', `--user-data-dir=${profileDir}`, ...appArgs]
+}
+
 test.afterEach(async () => {
   await app?.close()
   app = undefined
@@ -38,12 +48,13 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   cpSync(join(root, 'examples'), dir, { recursive: true })
   const showPath = join(dir, 'demo.cueshow')
   const show = JSON.parse(readFileSync(showPath, 'utf8')) as {
-    lighting: { outputs: Array<{ kind: string; host?: string }> }
+    lighting: { outputs: Array<{ kind: string; host?: string; interfaceAddress?: string | null }> }
     scenes: Array<{ cues: Array<{ id: string; timing: { durationMs: number | null } }> }>
   }
   const output = show.lighting.outputs.find((o) => o.kind === 'artnet')
   if (!output) throw new Error('demo show has no Art-Net output')
   output.host = '127.0.0.1'
+  output.interfaceAddress = '127.0.0.1' // sent from the chosen interface (bound to it)
   // The pre-show wash ends by itself after 2.5 s; let it live until panic instead.
   const wash = show.scenes.flatMap((s) => s.cues).find((c) => c.id === 'cue-preshow-wash')
   if (!wash) throw new Error('demo show has no pre-show wash')
@@ -62,19 +73,22 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   })
 
   app = await electron.launch({
-    // Own profile: the single-instance lock and the sACN CID live there, so this run never collides
-    // with another copy of the app (or another checkout's tests) on the same machine.
-    args: [join(root, 'out/main/index.js'), '--no-sandbox', `--user-data-dir=${join(dir, 'profile')}`, '--show', showPath],
+    args: isolatedLaunchArgs(join(dir, 'profile'), '--show', showPath),
     cwd: root,
     env: { ...process.env, ELECTRON_ENABLE_LOGGING: '1' },
   })
   const page = await app.firstWindow()
   await page.waitForFunction(() => typeof (window as unknown as Partial<CueWindow>).cue?.invoke === 'function')
+  // The profile really is the temporary one (so the lock and userData are isolated).
+  expect(await app.evaluate(({ app: a }) => a.getPath('userData'))).toBe(join(dir, 'profile'))
 
   // serialport's native binding loads inside the real Electron main process.
   const ports = await page.evaluate(() => (window as unknown as CueWindow).cue.invoke('system.serialPorts'))
   expect(Array.isArray(ports)).toBe(true)
   for (const p of ports) expect(typeof p.label).toBe('string')
+  // system.networkInterfaces lists IPv4 interfaces, loopback included.
+  const nics = await page.evaluate(() => (window as unknown as CueWindow).cue.invoke('system.networkInterfaces'))
+  expect(nics.find((n) => n.address === '127.0.0.1')).toMatchObject({ netmask: '255.0.0.0', broadcast: '127.255.255.255', internal: true })
 
   // lighting.frame reaches a subscribed window.
   await page.evaluate(() => {

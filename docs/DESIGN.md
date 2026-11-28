@@ -138,10 +138,14 @@ interface VideoOutput { id: string; name: string; displayId: number | null; full
 // displayId null = a windowed preview on the primary display
 
 type DmxOutput =
-  | { id: string; name: string; kind: 'artnet'; host: string; universe: number }       // port-address 0..32767, host may be broadcast
-  | { id: string; name: string; kind: 'sacn'; universe: number; host: string | null; priority: number } // null host = multicast
+  | { id: string; name: string; kind: 'artnet'; host: string; universe: number       // port-address 0..32767, host may be broadcast
+      interfaceAddress: string | null }
+  | { id: string; name: string; kind: 'sacn'; universe: number; host: string | null; priority: number // null host = multicast
+      interfaceAddress: string | null }
   | { id: string; name: string; kind: 'enttec-pro'; portPath: string }
 // one output = one DMX universe
+// interfaceAddress: IPv4 address of the local network interface to send from (see system.networkInterfaces).
+// null = the OS default route. Defaulted to null on load, so files written before it existed still load.
 
 type Fixture =
   | { id: string; name: string; kind: 'dmx'; outputId: string; address: number /* 1..512 */; profileId: string }
@@ -418,7 +422,8 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 
 - control -> main (invoke): `show.get`, `show.replace(show)`, `show.new`, `show.open`, `show.save`,
   `show.saveAs`, `media.pick(kind)`, `transport.*` (the Engine verbs above plus `transport.status`),
-  `system.displays`, `system.serialPorts`, `lighting.testOutput(outputId)`,
+  `system.displays`, `system.serialPorts`, `system.networkInterfaces` (IPv4 interfaces: name,
+  address, netmask, broadcast, internal; for an output's interface picker), `lighting.testOutput(outputId)`,
   `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
 - main -> control (events): `show.changed`, `show.dirty`, `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
@@ -452,8 +457,8 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - One instance only: a second launch exits and focuses the running control window.
 - `media.command` to renderers is the engine's `MediaCommand` except that `play` also carries
   `url: string | null` (the `cue-media://` URL of the file).
-- `system.displays` is implemented by the foundation; `system.serialPorts` by lighting-io (it needs
-  `serialport`); `media.pick` by the media slice. `media.event` is wired to the engine by the
+- `system.displays` is implemented by the foundation; `system.serialPorts` (it needs `serialport`)
+  and `system.networkInterfaces` by lighting-io; `media.pick` by the media slice. `media.event` is wired to the engine by the
   bootstrap.
 
 Editing model: the control window keeps a working copy of the show, edits it locally (with
@@ -483,14 +488,38 @@ output -> send. Drivers:
 
 - **Art-Net** (ArtDmx over UDP 6454), broadcast or unicast.
 - **sACN / E1.31** (UDP 5568), multicast or unicast, stable CID, sequence numbers, priority.
+- Both bind to the output's `interfaceAddress` when set (and sACN multicast sends on it). An
+  address that is not on this machine fails the open with a clear health error and is retried, so
+  an adapter plugged in later is picked up.
 - **Enttec DMX USB Pro** over `serialport` (label 6 frames). FTDI "Open DMX" dongles are not
-  supported: they need break timing a serial API cannot give reliably.
+  supported: they need break timing a serial API cannot give reliably. The baud rate is not used
+  for timing: the Pro's FTDI FIFO interface and native-USB CDC devices (e.g. an ESP32-S3 dongle)
+  are baud-independent. Interfaces built on a plain USB-UART bridge (CP210x, CH340 and similar),
+  whose line actually runs at the configured baud rate, are **not supported** by the `enttec-pro`
+  output.
 - **Bluetooth (Neewer)**: main sends changed fixture states to the control window's BLE bridge,
   which writes GATT over Web Bluetooth. Rate-limited per light with newest-wins coalescing.
   Unverified against real hardware so far.
 
-A driver failure (port unplugged, socket error) is reported in status and retried with backoff. It
-never throws into the loop and never stops the other outputs.
+A driver failure (port unplugged, socket error, a serial write still pending after 400 ms) is
+reported in status and retried with backoff. It never throws into the loop and never stops the
+other outputs. A UDP **send** error (ENETUNREACH, EHOSTUNREACH, EPERM, ENOBUFS) is soft: the
+socket is kept, every frame is still sent, health is `failing` with the error (logged once, then at
+most every 10 s), and it is `ok` again on the first send that succeeds. Only a socket-level error
+closes and reopens a UDP driver.
+
+Bluetooth delivery: main sends a fixture's state only when it changes, so the bridge owns
+convergence. A failed write drops what the bridge believes the light has and re-applies the latest
+state after 250 ms, doubling to 4 s, at most 6 times per link; past that, or after a write timeout
+(when no further GATT write is started on that link), the link is restarted and the reconnect
+re-applies the state.
+
+Bluetooth after a reload or restart: Electron 45 has no way to restore a Web Bluetooth grant
+without a user gesture (no device-permission handler covers Bluetooth, and `getDevices()` needs a
+Chromium feature flag). The bridge still tries `getDevices()` where it exists (reconnect without a
+click, best effort). Otherwise a fixture with a saved `deviceName` reports "Needs re-selecting"
+(`LightView.needsReselect`), and the panel offers a one-click Re-select that scans for that name
+only and picks the first match.
 
 Encoding (`src/main/lighting/patch.ts`): values are `round(v * 255)`. A profile without an
 `intensity` channel multiplies intensity into red/green/blue/white/amber. `white` takes
@@ -498,7 +527,7 @@ min(r, g, b) out of the RGB channels; `amber` then takes min(r, g) of what is le
 2700..6500 K linearly onto 0..255 and sits at 5600 K when the topmost entry is not a CCT entry; it is
 never scaled by intensity. Fixtures past channel 512 or with a missing output/profile are skipped;
 on overlapping addresses the later fixture in the show wins. Both are reported in `lighting.frame`
-(`patch`). Health per output is `opening | ok | retrying` with the next retry time; the backoff
+(`patch`). Health per output is `opening | ok | failing | retrying` with the next retry time; the backoff
 doubles from 0.5 s to 10 s and resets after 5 s without a fault. sACN uses a CID stored once per
 install in the app's userData folder and sends three Stream_Terminated packets on close.
 

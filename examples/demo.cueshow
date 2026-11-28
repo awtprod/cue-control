@@ -23,7 +23,8 @@
         "name": "Art-Net universe 0",
         "kind": "artnet",
         "host": "255.255.255.255",
-        "universe": 0
+        "universe": 0,
+        "interfaceAddress": null
       }
     ],
     "fixtures": [
