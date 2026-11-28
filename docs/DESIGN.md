@@ -135,7 +135,11 @@ interface LookEntry {
 type Cue = AudioCue | VideoCue | LightCue
 
 interface VideoOutput { id: string; name: string; displayId: number | null; fullscreen: boolean }
-// displayId null = a windowed preview on the primary display
+// displayId: null = the primary display; set = that display. fullscreen: true = frameless
+// fullscreen on that display; false = a normal resizable 16:9 window on it. A set displayId that is
+// not connected = a normal resizable 16:9 window on the primary display, even when fullscreen is
+// true (never fullscreen over the operator's screen by surprise), with a logged warning; when the
+// display appears, the output moves to it as configured.
 
 type DmxOutput =
   | { id: string; name: string; kind: 'artnet'; host: string; universe: number       // port-address 0..32767, host may be broadcast
@@ -457,9 +461,36 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - One instance only: a second launch exits and focuses the running control window.
 - `media.command` to renderers is the engine's `MediaCommand` except that `play` also carries
   `url: string | null` (the `cue-media://` URL of the file).
+  `preload` also carries `items: { cueId, cue, url }[]`, the standby cues of the receiving window
+  resolved by main (a renderer cannot map cue ids to files).
+- main -> audio window: `media.probe { requestId, url, kind }`, answered with `media.probeResult
+  { requestId, durationMs, width, height, error }` (used by `media.pick`; the file is served through
+  a temporary `cue-media://` entry while it is probed).
 - `system.displays` is implemented by the foundation; `system.serialPorts` (it needs `serialport`)
-  and `system.networkInterfaces` by lighting-io; `media.pick` by the media slice. `media.event` is wired to the engine by the
-  bootstrap.
+  and `system.networkInterfaces` by lighting-io; `media.pick` by the media slice. `media.event` reaches the engine only through
+  the media slice's router, which forwards an event only when it comes from the window the
+  instance was routed to and the instance is still live there (anything else is dropped).
+- A player window that crashes, is closed, reloads, or stays unresponsive for 4 s reports `error`
+  for what it was playing and is recreated. A video or image that has not shown its first frame
+  `FIRST_FRAME_TIMEOUT_MS` (3 s, `src/shared/mediaTiming.ts`) after `play` fails with `error`:
+  shorter than the engine's handoff safety window (`HANDOFF_SAFETY_MS`, 5 s, same file, which the
+  engine imports), so a B
+  that never appears lets A fade by its own rule instead of being cut under it.
+
+Permissions (one policy, installed on every session): only the **main frame** of one of our own
+registered windows, showing its own page, may use `speaker-selection` (choosing an audio output
+with `setSinkId`) and pass the `media` permission *check* for audio (so `enumerateDevices()`
+returns device labels; ids are hashed per origin and match between the control and audio pages).
+Everything else is denied for every page and frame: camera/microphone capture, clipboard (the
+operator UI keeps its own in-app clipboard), notifications, page-requested fullscreen (main puts
+output windows in fullscreen itself), geolocation, MIDI, and WebHID/Web Serial/WebUSB (main opens
+serial ports natively). The policy lives in `src/main/media/permissions.ts`; a slice that needs
+another permission adds it there, scoped the same way, and documents it here.
+Web Bluetooth is not gated by these handlers in Electron 45 (no permission request, check or
+device-permission call is made for it; verified from the control window's main frame): device
+selection is the lighting slice's `select-bluetooth-device` chooser, attached to the control
+window only, and pairing prompts go through its `setBluetoothPairingHandler`. Note that on Linux
+Chromium exposes `navigator.bluetooth` only with `--enable-experimental-web-platform-features`.
 
 Editing model: the control window keeps a working copy of the show, edits it locally (with
 undo/redo), and sends `show.replace` debounced. Main validates and rejects a bad payload without
@@ -473,7 +504,9 @@ edit removes their cue, so a playing video can keep seeking. Only files whose ex
 media type consistent with the ref's `kind` are ever served: audio (`.mp3 .wav .wave .m4a .aac .ogg
 .oga .opus .flac .aif .aiff`, plus the video containers for their soundtrack), video (`.mp4 .m4v
 .mov .webm .mkv .ogv`), image (`.png .jpg .jpeg .gif .webp .bmp .avif`). Anything else is 404,
-even when a show references it.
+even when a show references it. Responses carry `Access-Control-Allow-Origin: *` (the scheme is
+`corsEnabled`), because players decode audio with `fetch` and route `<audio>`/`<video>` through Web
+Audio, which needs CORS.
 
 Every renderer page carries a strict Content-Security-Policy in its HTML: `default-src 'self';
 script-src 'self'; style-src 'self'; img-src 'self' cue-media: data:; media-src cue-media:;
@@ -544,7 +577,7 @@ src/preload/**                contextBridge                                     
 src/main/lighting/**          output loop, DMX encode, drivers                          lighting-io
 src/renderer/control/ble/**   Web Bluetooth bridge                                      lighting-io
 src/main/media/**             window management, command routing, probing               media
-                              (holds a simulated player until the media slice replaces it)
+                              (CUE_MEDIA=simulated swaps in a simulated player, no windows)
 src/renderer/audio/**         audio player window                                       media
 src/renderer/output/**        video output window                                       media
 src/renderer/control/**       operator UI (everything but ble/)                         control-ui
@@ -561,7 +594,7 @@ bootstrap. A slice that needs a contract change edits `src/shared` and says so i
 `register(ctx: MainContext)` (types in `src/main/context.ts`) may return a disposer, awaited for at
 most 3 s on quit. `ctx` holds `engine`, `show` (the store), `ipc` (`handle` / `on` with Zod
 validation, `send`, `broadcast`), `windows` (`create(role, page, opts)` with the secure defaults,
-`get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `onCommand(listener)`), `engineEvents`
+`get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `temporaryUrl(absPath, kind)`, `onCommand(listener)`), `engineEvents`
 (`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`) and `log`. Renderer pages are
 `src/renderer/{control,audio,output}/index.html`; they are already in the build config.
 

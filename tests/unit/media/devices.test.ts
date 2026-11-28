@@ -1,0 +1,161 @@
+// Output-device contexts (devices.ts) with fake AudioContexts and a fake clock: item 5 (recovery)
+// and the fallback rules the audio and output windows share (item 4).
+
+import { beforeEach, describe, expect, it } from 'vitest'
+import { DeviceContexts, type ContextLike } from '../../../src/renderer/audio/devices'
+import { FakeClock } from './fakes'
+
+class FakeCtx implements ContextLike {
+  static all: FakeCtx[] = []
+  state = 'running'
+  sinkId = ''
+  resumes = 0
+  resumeWorks = true
+  private listeners = new Map<string, Set<() => void>>()
+  constructor() {
+    FakeCtx.all.push(this)
+  }
+  setSinkId = (id: string) => {
+    if (!present.has(id)) return Promise.reject(new Error('NotFoundError'))
+    this.sinkId = id
+    return Promise.resolve()
+  }
+  resume() {
+    this.resumes++
+    if (this.resumeWorks && this.state !== 'closed') this.set('running')
+    return Promise.resolve()
+  }
+  close() {
+    this.set('closed')
+    return Promise.resolve()
+  }
+  addEventListener(t: string, fn: () => void) {
+    if (!this.listeners.has(t)) this.listeners.set(t, new Set())
+    this.listeners.get(t)!.add(fn)
+  }
+  removeEventListener(t: string, fn: () => void) {
+    this.listeners.get(t)?.delete(fn)
+  }
+  set(state: string) {
+    this.state = state
+    for (const fn of [...(this.listeners.get('statechange') ?? [])]) fn()
+  }
+  fire(type: string) {
+    for (const fn of [...(this.listeners.get(type) ?? [])]) fn()
+  }
+}
+
+let present: Set<string>
+let clock: FakeClock
+let lost: Array<[FakeCtx, string]>
+let logs: string[]
+let devices: DeviceContexts<FakeCtx>
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve()
+}
+
+beforeEach(() => {
+  FakeCtx.all = []
+  present = new Set(['usb-1', 'hdmi'])
+  clock = new FakeClock()
+  lost = []
+  logs = []
+  devices = new DeviceContexts<FakeCtx>({
+    create: () => new FakeCtx(),
+    listOutputs: () => Promise.resolve(['default', ...present]),
+    log: (level, m) => logs.push(`${level} ${m}`),
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    onLost: (ctx, reason) => lost.push([ctx, reason]),
+  })
+})
+
+describe('device contexts', () => {
+  it('one context per device; the same device reuses it', async () => {
+    const a = await devices.get('usb-1')
+    const b = await devices.get('usb-1')
+    const d = await devices.get(null)
+    expect(a.ctx).toBe(b.ctx)
+    expect(a.ctx.sinkId).toBe('usb-1')
+    expect(d.ctx).not.toBe(a.ctx)
+    expect(await devices.get('default')).toMatchObject({ ctx: d.ctx, deviceKey: '' })
+  })
+
+  it('an unknown device falls back to the default, says so in the log, and never fails', async () => {
+    const r = await devices.get('nope')
+    expect(r).toMatchObject({ deviceKey: '', fallback: true })
+    expect(r.ctx).toBe((await devices.get(null)).ctx)
+    const again = await devices.get('nope')
+    expect(again.fallback).toBe(true)
+    expect(logs.filter((l) => l.includes('nope'))).toHaveLength(2) // every cue says so
+  })
+
+  it('item 5: a suspended or interrupted context is resumed, with backoff, until it runs', async () => {
+    const { ctx } = await devices.get('usb-1')
+    ctx.resumeWorks = false
+    ctx.set('interrupted')
+    clock.advance(250)
+    await flush()
+    expect(ctx.resumes).toBe(1)
+    clock.advance(499)
+    await flush()
+    expect(ctx.resumes).toBe(1)
+    clock.advance(1)
+    await flush()
+    expect(ctx.resumes).toBe(2)
+    ctx.resumeWorks = true
+    clock.advance(1_000)
+    await flush()
+    expect(ctx.state).toBe('running')
+    expect(clock.pending()).toBe(0)
+  })
+
+  it('item 5: a device that disappears is closed and reported lost; its cues use the default until it returns', async () => {
+    const usb = (await devices.get('usb-1')).ctx
+    present.delete('usb-1')
+    await devices.devicesChanged()
+    expect(usb.state).toBe('closed')
+    expect(lost).toEqual([[usb, 'the audio output device was disconnected']])
+    const meanwhile = await devices.get('usb-1')
+    expect(meanwhile).toMatchObject({ deviceKey: '', fallback: true })
+    expect(meanwhile.ctx.state).toBe('running') // never the dead one
+    // It comes back: the next cue opens it again.
+    present.add('usb-1')
+    await devices.devicesChanged()
+    const back = await devices.get('usb-1')
+    expect(back.fallback).toBe(false)
+    expect(back.ctx).not.toBe(usb)
+    expect(back.ctx.sinkId).toBe('usb-1')
+    expect(back.ctx.state).toBe('running')
+  })
+
+  it('item 5: a context that closes or errors by itself is reported lost and replaced', async () => {
+    const first = (await devices.get(null)).ctx
+    first.fire('error')
+    expect(lost.map(([c]) => c)).toEqual([first])
+    const second = (await devices.get(null)).ctx
+    expect(second).not.toBe(first)
+    second.set('closed')
+    expect(lost).toHaveLength(2)
+    expect((await devices.get(null)).ctx).not.toBe(second)
+  })
+
+  it('ensureRunning is bounded and false for a dead context', async () => {
+    const { ctx } = await devices.get(null)
+    ctx.resumeWorks = false
+    ctx.state = 'suspended'
+    expect(await devices.ensureRunning(ctx)).toBe(false)
+    ctx.state = 'closed'
+    expect(await devices.ensureRunning(ctx)).toBe(false)
+  })
+
+  it('dispose closes everything and cancels timers', async () => {
+    const { ctx } = await devices.get('hdmi')
+    ctx.resumeWorks = false
+    ctx.set('suspended')
+    devices.dispose()
+    expect(FakeCtx.all.every((c) => c.state === 'closed')).toBe(true)
+    expect(clock.pending()).toBe(0)
+    expect(lost).toEqual([])
+  })
+})
