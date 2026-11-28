@@ -6,7 +6,7 @@ import { app, dialog, protocol, screen, type BrowserWindow } from 'electron'
 import type { EngineStatus, MediaCommand } from '../shared/engine'
 import type { ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
-import { absoluteShowPath, isShowFileName, showPathFromArgs } from './args'
+import { absoluteShowPath, isRemotePath, isShowFileName, showPathFromArgs } from './args'
 import { Emitter, type MainContext, type SliceRegister } from './context'
 import { createEngine } from './engine'
 import { createTypedIpc } from './ipc'
@@ -237,7 +237,7 @@ async function main(): Promise<void> {
   const demoPath = app.isPackaged ? join(process.resourcesPath, 'examples', 'demo.cueshow') : join(app.getAppPath(), 'examples', 'demo.cueshow')
   const startupPath = launchedWith ?? showPathFromArgs(process.argv, process.env, demoPath)
   let startupError: string | null = null
-  if (launchedWith !== undefined && !isShowFileName(launchedWith)) {
+  if (launchedWith !== undefined && (!isShowFileName(launchedWith) || isRemotePath(launchedWith))) {
     startupError = `Could not open the file the app was opened with: it is not a Cue Control show file (${SHOW_FILE_EXTENSION}).`
     log.error(startupError)
   } else if (startupPath !== null) {
@@ -304,9 +304,11 @@ async function main(): Promise<void> {
   openFromOs = (path: string) => {
     osOpenChain = osOpenChain.then(async () => {
       focusControl()
-      const result = isShowFileName(path)
-        ? await actions.openPath(path)
-        : { ok: false as const, canceled: false as const, error: `Not a Cue Control show file (${SHOW_FILE_EXTENSION}).` }
+      const result = !isShowFileName(path)
+        ? { ok: false as const, canceled: false as const, error: `Not a Cue Control show file (${SHOW_FILE_EXTENSION}).` }
+        : isRemotePath(path)
+          ? { ok: false as const, canceled: false as const, error: 'Shows on network locations are not opened this way. Use File > Open.' }
+          : await actions.openPath(path)
       if (result.ok) {
         log.info(`opened show "${result.state.show.name}" from the OS`)
         return

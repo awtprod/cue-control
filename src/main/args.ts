@@ -37,14 +37,36 @@ export function showFileFromOsArgs(argv: readonly string[]): string | null {
 function osPathFromArg(arg: string): string | null {
   if (arg === '' || arg.startsWith('-')) return null
   if (/^file:/i.test(arg)) {
+    let url: URL
     try {
-      return fileURLToPath(arg)
+      url = new URL(arg)
     } catch {
-      return null // not a local file URL (e.g. file://otherhost/...): not something we can open
+      return null // not a URL at all
     }
+    // file://host/... names a file on another machine (on Windows fileURLToPath turns it into a UNC
+    // path, and opening that makes Windows authenticate to the host over SMB). Only local files:
+    // an empty host (file:///...; the URL parser also empties "localhost").
+    if (url.hostname !== '') return null
+    let path: string
+    try {
+      path = fileURLToPath(url)
+    } catch {
+      return null // not a valid local file URL on this platform
+    }
+    return isRemotePath(path) ? null : path
   }
   if (/^[a-z][a-z0-9+.-]+:\/\//i.test(arg)) return null // any other URL scheme
+  if (isRemotePath(arg)) return null
   return arg
+}
+
+/**
+ * A UNC or device path (\\host\share\..., //host/share/..., \\?\..., \\.\...): on Windows, touching a
+ * remote one authenticates to that host. Shows handed over by the OS are refused when they are one;
+ * File > Open through the dialog is not affected.
+ */
+export function isRemotePath(path: string): boolean {
+  return /^[\\/]{2}/.test(path)
 }
 
 /** True when the name ends in `.cueshow` (any case). */

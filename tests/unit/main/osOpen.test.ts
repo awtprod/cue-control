@@ -3,9 +3,9 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { absoluteShowPath, isShowFileName, showFileFromOsArgs, showPathFromArgs } from '../../../src/main/args'
+import { absoluteShowPath, isRemotePath, isShowFileName, showFileFromOsArgs, showPathFromArgs } from '../../../src/main/args'
 import { ShowStore } from '../../../src/main/show'
 import { createShowActions, type UnsavedAnswer } from '../../../src/main/showActions'
 import { createShow } from '../../../src/shared/defaults'
@@ -107,5 +107,30 @@ describe('--demo', () => {
     expect(showPathFromArgs(['app', '--demo'], { CUE_SHOW: 'c.cueshow' }, '/res/examples/demo.cueshow')).toBe('/res/examples/demo.cueshow')
     expect(showPathFromArgs(['app', '--demo', '--show', 'b.cueshow'], {}, '/res/examples/demo.cueshow')).toBe('b.cueshow')
     expect(showPathFromArgs(['app', '--demo'], {})).toBeNull()
+  })
+})
+
+describe('shows on other machines are refused when the OS hands them over', () => {
+  it('a file:// URL with a host (Windows would turn it into a UNC path and authenticate to the host)', () => {
+    expect(showFileFromOsArgs(['app', 'file://fileserver/share/show.cueshow'])).toBeNull()
+    expect(showFileFromOsArgs(['app', 'file://192.0.2.7/c$/show.cueshow'])).toBeNull()
+    expect(showFileFromOsArgs(['app', 'FILE://fileserver/share/show.cueshow'])).toBeNull()
+  })
+
+  it('a local file:// URL, with no host or "localhost", is accepted', () => {
+    const local = resolve(tmpdir(), 'local show.cueshow')
+    const url = pathToFileURL(local).href // file:///...
+    expect(showFileFromOsArgs(['app', url])).toBe(fileURLToPath(url))
+    expect(showFileFromOsArgs(['app', url.replace(/^file:\/\//, 'file://localhost')])).toBe(fileURLToPath(url))
+  })
+
+  it('UNC and device paths, with either slash', () => {
+    for (const p of [String.raw`\\fileserver\share\show.cueshow`, '//fileserver/share/show.cueshow', String.raw`\\?\UNC\fileserver\share\show.cueshow`, String.raw`\/fileserver/share/show.cueshow`]) {
+      expect(isRemotePath(p), p).toBe(true)
+      expect(showFileFromOsArgs(['app', p]), p).toBeNull()
+    }
+    expect(isRemotePath(String.raw`C:\Shows\a.cueshow`)).toBe(false)
+    expect(isRemotePath('/home/me/a.cueshow')).toBe(false)
+    expect(isRemotePath('relative/a.cueshow')).toBe(false)
   })
 })
