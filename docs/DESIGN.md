@@ -148,6 +148,11 @@ type DmxOutput =
       interfaceAddress: string | null }
   | { id: string; name: string; kind: 'enttec-pro'; portPath: string }
 // one output = one DMX universe
+// Every DMX output also has `enabled: boolean`. Off = no socket or port is opened and nothing is
+// sent. Files without it load as on (shows written before it existed keep working); outputs made by
+// the factories in src/shared/defaults.ts (createArtNetOutput / createSacnOutput / createEnttecOutput)
+// start off, and examples/demo.cueshow ships with its Art-Net output off, so adding an output or
+// opening the demo never transmits on a shared venue network by itself.
 // interfaceAddress: IPv4 address of the local network interface to send from (see system.networkInterfaces).
 // null = the OS default route. Defaulted to null on load, so files written before it existed still load.
 
@@ -548,6 +553,13 @@ output -> send. Drivers:
   which writes GATT over Web Bluetooth. Rate-limited per light with newest-wins coalescing.
   Unverified against real hardware so far.
 
+A switched-off output (`enabled: false`) has no driver and sends nothing, panic blackouts included;
+its health state is `off`. Switching it off closes the driver cleanly (sACN sends its
+Stream_Terminated packets); switching it on opens it through the normal path. Fixtures patched to
+it are not a patch problem, and `lighting.frame` still carries its encoded universe, so the monitor
+shows what it would send. `lighting.testOutput` on it fails with "This output is switched off" and
+does not open it.
+
 A driver failure (port unplugged, socket error, a serial write still pending after 400 ms) is
 reported in status and retried with backoff. It never throws into the loop and never stops the
 other outputs. A UDP **send** error (ENETUNREACH, EHOSTUNREACH, EPERM, ENOBUFS) is soft: the
@@ -593,7 +605,7 @@ missing-profile | empty-profile`), `fixtureId`, `otherFixtureId`, `outputId`, `p
 fixture, `loses` for the earlier; an overlap is reported once on each of the two). `message` is for
 people and uses fixture and output names. Error texts in `OutputHealth.error`,
 `TestOutputResult.error` and Bluetooth messages are plain messages (`src/shared/errorMessage.ts`:
-no "Error:" prefixes). Health per output is `opening | ok | failing | retrying` with the next retry time; the backoff
+no "Error:" prefixes). Health per output is `off | opening | ok | failing | retrying` with the next retry time; the backoff
 doubles from 0.5 s to 10 s and resets after 5 s without a fault. sACN uses a CID stored once per
 install in the app's userData folder and sends three Stream_Terminated packets on close.
 
