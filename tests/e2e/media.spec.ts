@@ -8,6 +8,8 @@
 //   e2e-gray.webm      color=0xC8C8C8 160x90 25 fps 2 s, VP8
 //   e2e-orange.webm    color=0xE0A040 160x90 25 fps 2 s, VP8
 //   e2e-blue-h264.mp4  color=0x3080E0 160x90 25 fps 1 s, H.264 + AAC 440 Hz
+//   e2e-audio-only.webm  sine=440 Hz 4 s, mono Opus 12k, no video track (a "video" that never shows a frame)
+//   e2e-long.ogg       sine=500 Hz 100 s, mono Opus 6k voip (decodes to ~38 MB of stereo PCM: over budget)
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -68,6 +70,20 @@ const cues = [
   videoCue('v-blue', videoRef('e2e-blue-h264.mp4', 1_000)),
   videoCue('v-missing', videoRef('e2e-missing.webm', 2_000)),
   videoCue('v-no-output', videoRef('e2e-gray.webm', 2_000), { outputId: 'out-nope' }),
+  audioCue('a-fade-mid', audioRef('e2e-tone.ogg', 6_000), { timing: timing({ fadeInMs: 2_000, fadeOutMs: 1_000 }) }),
+  // Streamed (the 100 s file never fits the decode budget), looping from 98.5 s with no out point.
+  audioCue('a-loop-stream', audioRef('e2e-long.ogg', null), { loop: true, inMs: 98_500 }),
+  audioCue('a-late', audioRef('e2e-tone.ogg', 6_000), { timing: timing({ preWaitMs: 100, fadeInMs: 1_000 }) }),
+  // Stored length says 5 s (stale): the real file is 100 s and must not be decoded.
+  audioCue('a-long-stale', audioRef('e2e-long.ogg', 5_000)),
+  // Stale stored length (10 s for a 2 s clip): the player's own end comes first.
+  videoCue('v-once', videoRef('e2e-gray.webm', 10_000), { loop: false }),
+  videoCue('v-hold', videoRef('e2e-gray.webm', 10_000), { loop: false, holdLastFrame: true }),
+  videoCue('v-trim', videoRef('e2e-gray.webm', 2_000), { loop: false, inMs: 500, outMs: 1_200 }),
+  videoCue('v-trim-loop', videoRef('e2e-gray.webm', 2_000), { loop: true, inMs: 500, outMs: 1_000 }),
+  videoCue('v-gray-fade', videoRef('e2e-gray.webm', 2_000), { timing: timing({ fadeOutMs: 800 }) }),
+  videoCue('v-orange-slow', videoRef('e2e-orange.webm', 2_000), { timing: timing({ fadeInMs: 2_000 }) }),
+  videoCue('v-no-frame', videoRef('e2e-audio-only.webm', 4_000), { timing: timing({ fadeInMs: 500 }) }),
 ]
 
 function writeShow(): string {
@@ -93,7 +109,10 @@ async function launch(env: Record<string, string> = { CUE_TEST_HOOKS: '1' }, chr
     cwd: root,
     env: { ...process.env, ELECTRON_ENABLE_LOGGING: '1', ...env },
   })
-  const control = await app.firstWindow()
+  // The control window by its page, not by which window opened first.
+  const launched = app
+  await expect.poll(() => launched.windows().some((w) => w.url().includes('/renderer/control/')), { timeout: 15_000 }).toBe(true)
+  const control = launched.windows().find((w) => w.url().includes('/renderer/control/')) as Page
   await control.waitForLoadState('domcontentloaded')
   return { control }
 }
@@ -124,16 +143,50 @@ interface Layer {
   frozen: boolean
   opacity: number | null
 }
+interface Voice {
+  instanceId: string
+  mode: string | null
+  receivedAt: number
+  startedAt: number | null
+  lateByMs: number
+  position: number | null
+  loops: number | null
+  sinkId: string | null
+  at: number
+}
+interface TraceSample {
+  at: number
+  rms: number | null
+  now: number | null
+}
 type Hooks = {
   levels(): Record<string, number>
   events(): Array<{ kind: string; instanceId: string; at: number; durationMs?: number | null }>
-  voices(): Array<{ instanceId: string; mode: string | null; receivedAt: number; startedAt: number | null; sinkId: string | null }>
-  contexts(): Promise<Array<{ key: string; state: string; sinkId: string | null }>>
+  commands(): Array<{ kind: string; instanceId: string | null; at: number }>
+  voices(): Voice[]
+  contexts(): Array<{ key: string; state: string; sinkId: string | null }>
   devices(): Promise<Array<{ kind: string; deviceId: string; label: string }>>
+  bufferedBytes(): number
+  trace(instanceId: string, ms: number): Promise<TraceSample[]>
   layers(): Layer[]
+  positions(): Record<string, number | null>
+  videoSinks(): Record<string, string | null>
 }
 const hooks = <T>(page: Page, fn: (h: Hooks) => T | Promise<T>) =>
   page.evaluate<T>(`(${fn.toString()})(window.__cueTest)`)
+/** In-page level trace of one audio instance (5 ms steps), so timing is the audio window's own. */
+const trace = (audio: Page, instanceId: string, ms: number) =>
+  audio.evaluate(([i, d]) => (window as unknown as { __cueTest: Hooks }).__cueTest.trace(i, d), [instanceId, ms] as const)
+const outputEvents = async (output: Page, id: string) => (await hooks(output, (h) => h.events())).filter((e) => e.instanceId === id).map((e) => e.kind)
+const layerOf = async (output: Page, id: string) => (await hooks(output, (h) => h.layers())).find((l) => l.instanceId === id)
+/** Block main's event loop (and so the engine clock) for `ms`. */
+const stallMain = (ms: number) =>
+  (app as ElectronApplication).evaluate((_e, d) => {
+    const end = Date.now() + d
+    while (Date.now() < end) {
+      // busy
+    }
+  }, ms)
 
 /** Capture the output window as composited and return its mean colour (and the PNG). */
 async function captureOutput(): Promise<{ r: number; g: number; b: number; luma: number; png: Buffer }> {
@@ -165,45 +218,50 @@ test('audio: the measured level follows the fade-in, holds, and reaches silence 
   const audio = await windowFor('audio')
   expect(await audio.evaluate(() => typeof (window as unknown as { __cueTest?: unknown }).__cueTest)).toBe('object')
 
-  const t0 = Date.now()
   await fire(control, 'a-tone')
   const id = await instanceOf(control, 'a-tone')
-  const samples: Array<{ t: number; rms: number | undefined }> = []
-  let released = 0
-  while (Date.now() - t0 < 2_600) {
-    if (released === 0 && Date.now() - t0 >= 1_500) {
-      await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), id)
-      released = Date.now() - t0
-    }
-    samples.push({ t: Date.now() - t0, rms: (await hooks(audio, (h) => h.levels()))[id] })
-    await sleep(40)
-  }
-  const at = (from: number, to: number) => samples.filter((s) => s.t >= from && s.t < to && s.rms !== undefined).map((s) => s.rms as number)
-  const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length)
-  const plateau = at(900, 1_450)
-  const p = mean(plateau)
-  console.log(`audio RMS samples: ${samples.map((s) => `${s.t}:${s.rms?.toFixed(3) ?? '-'}`).join(' ')}`)
+  // Measured inside the audio window, against its own clock: the level over the last 10 ms of
+  // output (not the analyser's whole 43 ms window, which lags the envelope by ~21 ms), relative to
+  // the moment the window started the instance (`started`) and received the fade-out.
+  const traced = trace(audio, id, 2_600)
+  await sleep(1_300)
+  await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), id)
+  const samples = (await traced).filter((x) => x.now !== null) as Array<{ at: number; now: number }>
+  const started = (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'started') as { at: number; durationMs?: number | null }
+  const fadeOutAt = (await hooks(audio, (h) => h.commands())).find((c) => c.kind === 'fade-out' && c.instanceId === id)?.at as number
+  const lin = (x: number) => Math.min(1, Math.max(0, x / 600))
+  const plateau = samples.filter((x) => x.at > started.at + 700 && x.at < fadeOutAt - 20).map((x) => x.now)
+  const p = plateau.reduce((a, b) => a + b, 0) / plateau.length
+  const r = (x: { now: number }) => x.now / p
+  console.log(`fade-out ${samples.filter((x) => x.at >= fadeOutAt).map((x) => `${(x.at - fadeOutAt).toFixed(0)}:${r(x).toFixed(3)}`).join(' ')}`)
   // ffmpeg's sine source peaks at 1/8; x0.5 -> 0.0625 peak, 0.044 RMS, and a mono file panned centre
   // (equal-power law) is -3 dB per channel: ~0.031.
   expect(p).toBeGreaterThan(0.02)
-  // It holds: the plateau is flat.
-  expect(Math.max(...plateau) - Math.min(...plateau)).toBeLessThan(p * 0.15)
-  // It rises over the 600 ms fade-in (from near silence).
-  const early = at(0, 200)
-  const mid = at(250, 450)
-  expect(early.length).toBeGreaterThan(0)
-  expect(Math.min(...early)).toBeLessThan(p * 0.45)
-  expect(mean(mid)).toBeGreaterThan(mean(early))
-  expect(mean(mid)).toBeLessThan(p * 0.95)
-  // It falls over the 600 ms fade-out and reaches silence at the end.
-  const fall = at(released + 250, released + 400)
-  expect(mean(fall)).toBeLessThan(p * 0.8)
-  const tail = at(released + 560, released + 2_000)
-  for (const v of tail) expect(v).toBeLessThan(p * 0.08)
+  // Holds: flat within a few %.
+  for (const v of plateau) expect(v / p).toBeGreaterThan(0.95)
+  for (const v of plateau) expect(v / p).toBeLessThan(1.05)
+  // Fade-in: follows the 600 ms ramp from `started` (allowing the 10 ms window and up to 30 ms of output pipeline).
+  for (const x of samples.filter((s) => s.at >= started.at && s.at < started.at + 600)) {
+    const e = x.at - started.at
+    expect(r(x), `fade-in at ${e.toFixed(0)} ms`).toBeGreaterThanOrEqual(lin(e - 40) - 0.06)
+    expect(r(x), `fade-in at ${e.toFixed(0)} ms`).toBeLessThanOrEqual(lin(e + 5) + 0.06)
+  }
+  // Fade-out: follows the 600 ms ramp down from the moment the window received it...
+  const out = samples.filter((s) => s.at >= fadeOutAt)
+  expect(out.length).toBeGreaterThan(80)
+  for (const x of out) {
+    const e = x.at - fadeOutAt
+    expect(r(x), `fade-out at ${e.toFixed(0)} ms`).toBeLessThanOrEqual(1 - lin(e - 40) + 0.06)
+    expect(r(x), `fade-out at ${e.toFixed(0)} ms`).toBeGreaterThanOrEqual(1 - lin(e + 5) - 0.06)
+  }
+  // ... reaches silence by its end, and the instance is released right after (on time, not late).
+  for (const x of out.filter((s) => s.at - fadeOutAt >= 610)) expect(r(x)).toBeLessThan(0.02)
+  const stopped = (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'stopped')
+  expect((stopped?.at ?? 0) - fadeOutAt).toBeGreaterThanOrEqual(600)
+  expect((stopped?.at ?? 0) - fadeOutAt).toBeLessThan(700)
   // ... and the instance reports started then stopped, exactly once each.
-  await expect.poll(async () => (await hooks(audio, (h) => h.events())).filter((e) => e.instanceId === id).map((e) => e.kind), { timeout: 3_000 }).toEqual(['started', 'stopped'])
-  const started = (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'started')
-  expect(started?.durationMs).toBeGreaterThan(5_900)
+  expect((await hooks(audio, (h) => h.events())).filter((e) => e.instanceId === id).map((e) => e.kind)).toEqual(['started', 'stopped'])
+  expect(started.durationMs).toBeGreaterThan(5_900)
   await expect.poll(async () => (await status(control)).instances.length).toBe(0)
   expect((await status(control)).errors).toEqual([])
 
@@ -449,4 +507,280 @@ test('test hooks are absent from a normal run', async () => {
   const audio = await windowFor('audio')
   const output = await windowFor('output')
   for (const p of [audio, output]) expect(await p.evaluate(() => typeof (window as unknown as { __cueTest?: unknown }).__cueTest)).toBe('undefined')
+})
+
+// ---------------------------------------------------------------- edge cases in a real browser
+
+test('audio: a fade-out arriving mid fade-in falls from the level reached, never jumping up', async () => {
+  const { control } = await launch()
+  const audio = await windowFor('audio')
+  await fire(control, 'a-fade-mid') // fade-in 2000 ms, fade-out 1000 ms
+  const id = await instanceOf(control, 'a-fade-mid')
+  const traced = trace(audio, id, 2_200)
+  await sleep(700)
+  await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), id)
+  const samples = (await traced).filter((x) => x.now !== null) as Array<{ at: number; now: number }>
+  const fadeOutAt = (await hooks(audio, (h) => h.commands())).find((c) => c.kind === 'fade-out' && c.instanceId === id)?.at as number
+  const before = samples.filter((x) => x.at < fadeOutAt && x.at > fadeOutAt - 15).map((x) => x.now)
+  const reached = Math.max(...before)
+  const after = samples.filter((x) => x.at >= fadeOutAt)
+  console.log(`mid fade-in release: reached ${reached.toFixed(4)}; after ${after.slice(0, 40).map((x) => `${(x.at - fadeOutAt).toFixed(0)}:${x.now.toFixed(4)}`).join(' ')}`)
+  expect(reached).toBeGreaterThan(0.004) // part-way in (~0.35 of full)
+  expect(reached).toBeLessThan(0.025)
+  // Never above the level reached (beyond the 10 ms window still rising for a moment), and falling.
+  for (const x of after) expect(x.now, `${(x.at - fadeOutAt).toFixed(0)} ms after the fade-out`).toBeLessThanOrEqual(reached * 1.08)
+  const half = after.filter((x) => x.at - fadeOutAt > 480 && x.at - fadeOutAt < 520).map((x) => x.now)
+  for (const v of half) expect(v / reached).toBeLessThan(0.62)
+  for (const v of half) expect(v / reached).toBeGreaterThan(0.38)
+  await expect.poll(async () => (await hooks(audio, (h) => h.events())).filter((e) => e.instanceId === id).map((e) => e.kind), { timeout: 3_000 }).toEqual(['started', 'stopped'])
+})
+
+test('audio: a streamed loop from an in point (no out point) loops at least twice and never ends (item 2)', async () => {
+  const { control } = await launch()
+  const audio = await windowFor('audio')
+  await fire(control, 'a-loop-stream') // 100 s file, loop from 98.5 s
+  const id = await instanceOf(control, 'a-loop-stream')
+  const positions: number[] = []
+  const t0 = Date.now()
+  while (Date.now() - t0 < 4_200) {
+    const v = (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id)
+    if (v?.position !== null && v?.position !== undefined && v.mode === 'stream') positions.push(v.position)
+    await sleep(40)
+  }
+  let wraps = 0
+  for (let k = 1; k < positions.length; k++) if ((positions[k] as number) < (positions[k - 1] as number) - 0.3) wraps++
+  console.log(`streamed loop positions: ${positions.map((x) => x.toFixed(2)).join(' ')}`)
+  expect(wraps).toBeGreaterThanOrEqual(2)
+  for (const x of positions) expect(x).toBeGreaterThanOrEqual(98.45)
+  const v = (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id)
+  expect(v?.loops).toBeGreaterThanOrEqual(2)
+  expect((await hooks(audio, (h) => h.levels()))[id] ?? 0).toBeGreaterThan(0.01)
+  expect((await hooks(audio, (h) => h.events())).filter((e) => e.instanceId === id).map((e) => e.kind)).toEqual(['started'])
+  expect((await status(control)).instances.map((i) => i.cueId)).toEqual(['a-loop-stream'])
+})
+
+test('audio: a late start seeks forward by lateByMs', async () => {
+  const { control } = await launch()
+  const audio = await windowFor('audio')
+  await sleep(500) // let the default output warm up
+  await fire(control, 'a-late') // pre-wait 100 ms
+  await stallMain(400) // the engine clock cannot run: the cue starts ~300 ms late
+  const id = await instanceOf(control, 'a-late')
+  await expect.poll(async () => (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id)?.startedAt ?? null, { timeout: 5_000 }).not.toBeNull()
+  const v = (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id) as Voice
+  console.log(`late start: lateByMs ${v.lateByMs}; position ${v.position?.toFixed(3)} s, ${(v.at - (v.startedAt as number)).toFixed(0)} ms after start`)
+  expect(v.lateByMs).toBeGreaterThan(200)
+  const expected = v.lateByMs / 1000 + (v.at - (v.startedAt as number)) / 1000
+  expect(Math.abs((v.position as number) - expected)).toBeLessThan(0.06)
+})
+
+test('audio: a file whose stored length is stale is streamed when it would decode past the byte budget (item 6)', async () => {
+  const { control } = await launch()
+  const audio = await windowFor('audio')
+  await fire(control, 'a-long-stale')
+  const id = await instanceOf(control, 'a-long-stale')
+  await expect.poll(async () => (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id)?.mode, { timeout: 8_000 }).toBe('stream')
+  await expect.poll(async () => (await hooks(audio, (h) => h.levels()))[id] ?? 0, { timeout: 5_000 }).toBeGreaterThan(0.01)
+  const started = (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'started')
+  expect(started?.durationMs).toBeGreaterThan(99_000) // its real length
+  expect(await hooks(audio, (h) => h.bufferedBytes())).toBeLessThan(32 * 1_048_576)
+  expect((await status(control)).errors).toEqual([])
+})
+
+test('video: a non-looping clip ends on its own; holdLastFrame keeps its last frame up until released', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  await fire(control, 'v-once') // 2 s clip, stored length 10 s: the player's end comes first
+  const once = await instanceOf(control, 'v-once')
+  await expect.poll(async () => (await layerOf(output, once))?.opacity, { timeout: 5_000 }).toBe(1)
+  await expect.poll(() => outputEvents(output, once), { timeout: 5_000 }).toEqual(['started', 'ended'])
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 3_000 }).toBe(0)
+  await expect.poll(async () => (await captureOutput()).luma, { timeout: 3_000 }).toBeLessThan(3)
+
+  await fire(control, 'v-hold')
+  const hold = await instanceOf(control, 'v-hold')
+  await expect.poll(async () => (await layerOf(output, hold))?.opacity, { timeout: 5_000 }).toBe(1)
+  await sleep(3_000) // well past the clip's 2 s
+  expect(await outputEvents(output, hold)).toEqual(['started'])
+  expect((await layerOf(output, hold))?.opacity).toBe(1)
+  const held = await captureOutput()
+  writeFileSync(join(artifacts, 'media-output-hold-last-frame.png'), held.png)
+  expect(held.luma).toBeGreaterThan(150)
+  expect((await status(control)).instances.map((i) => i.cueId)).toEqual(['v-hold'])
+  await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), hold)
+  await expect.poll(() => outputEvents(output, hold), { timeout: 3_000 }).toEqual(['started', 'stopped'])
+  await expect.poll(async () => (await captureOutput()).luma, { timeout: 3_000 }).toBeLessThan(3)
+  expect((await status(control)).errors).toEqual([])
+})
+
+test('video: a trimmed clip plays only its region, and a trimmed loop wraps inside it', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  const sample = async (id: string, ms: number) => {
+    const out: number[] = []
+    const t0 = Date.now()
+    while (Date.now() - t0 < ms) {
+      const p = (await hooks(output, (h) => h.positions()))[id]
+      const l = await layerOf(output, id)
+      if (p !== null && p !== undefined && l?.presented) out.push(p)
+      await sleep(25)
+    }
+    return out
+  }
+  await fire(control, 'v-trim') // 500..1200 ms of a 2 s clip
+  const trim = await instanceOf(control, 'v-trim')
+  const tp = await sample(trim, 1_200)
+  console.log(`trim positions: ${tp.map((x) => x.toFixed(2)).join(' ')}`)
+  expect(tp.length).toBeGreaterThan(5)
+  expect(tp[0]).toBeGreaterThanOrEqual(0.45)
+  expect(tp[0]).toBeLessThan(0.75)
+  for (const x of tp) expect(x).toBeLessThanOrEqual(1.25)
+  for (const x of tp) expect(x).toBeGreaterThanOrEqual(0.45)
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 3_000 }).toBe(0)
+
+  await fire(control, 'v-trim-loop') // loop 500..1000 ms
+  const loop = await instanceOf(control, 'v-trim-loop')
+  const lp = await sample(loop, 2_000)
+  console.log(`trim loop positions: ${lp.map((x) => x.toFixed(2)).join(' ')}`)
+  let wraps = 0
+  for (let k = 1; k < lp.length; k++) if ((lp[k] as number) < (lp[k - 1] as number) - 0.2) wraps++
+  expect(wraps).toBeGreaterThanOrEqual(2)
+  for (const x of lp) expect(x).toBeLessThanOrEqual(1.06)
+  for (const x of lp) expect(x).toBeGreaterThanOrEqual(0.45)
+  expect(await outputEvents(output, loop)).toEqual(['started'])
+  expect((await status(control)).errors).toEqual([])
+})
+
+test('video: a layer replaced before its first frame never shows, and leaves once the new one is in (item 1)', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  // Both in one go: the gray clip has no frame yet when orange (fade-in 1.5 s) replaces it.
+  await control.evaluate(() => Promise.all([window.cue.invoke('transport.fire', { cueId: 'v-gray' }), window.cue.invoke('transport.fire', { cueId: 'v-orange' })]))
+  const gray = await instanceOf(control, 'v-gray').catch(() => null)
+  const orange = await instanceOf(control, 'v-orange')
+  const samples: Array<{ t: number; b: number; gray?: Layer; orange?: Layer }> = []
+  const t0 = Date.now()
+  while (Date.now() - t0 < 2_300) {
+    const [cap, layers] = await Promise.all([captureOutput(), hooks(output, (h) => h.layers())])
+    samples.push({ t: Date.now() - t0, b: cap.b, gray: layers.find((l) => l.cueId === 'v-gray'), orange: layers.find((l) => l.instanceId === orange) })
+    await sleep(30)
+  }
+  console.log(`replaced before first frame: ${samples.map((s) => `${s.t}:b${s.b.toFixed(0)}/g${s.gray?.opacity?.toFixed(2) ?? '-'}/o${s.orange?.opacity?.toFixed(2) ?? '-'}`).join(' ')}`)
+  // Gray (0xC8C8C8: blue 200) never appears: orange's blue is 64 at most, over black.
+  for (const s of samples) expect(s.b, `blue at ${s.t} ms`).toBeLessThan(80)
+  for (const s of samples) if (s.gray) expect(s.gray.opacity, `gray opacity at ${s.t} ms`).toBe(0)
+  expect(samples.some((s) => s.gray !== undefined)).toBe(true) // it was there, frozen underneath
+  expect(samples.at(-1)?.gray).toBeUndefined() // ... and left once orange was in
+  expect(samples.at(-1)?.orange?.opacity).toBe(1)
+  if (gray) expect((await outputEvents(output, gray)).at(-1)).toBe('stopped')
+  expect((await status(control)).errors).toEqual([])
+})
+
+test('video: a cancelled handoff keeps the old layer until its own fade; a frozen layer reaching its end holds its frame', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  // 1. Cancelled: B (orange) is cut before it is in; A (gray, fade-out 800 ms) stays, then fades by its own rule.
+  await fire(control, 'v-gray-fade')
+  const a = await instanceOf(control, 'v-gray-fade')
+  await expect.poll(async () => (await layerOf(output, a))?.opacity, { timeout: 5_000 }).toBe(1)
+  await fire(control, 'v-orange') // fade-in 1.5 s, fade-out 0
+  const b = await instanceOf(control, 'v-orange')
+  await expect.poll(async () => (await layerOf(output, b))?.opacity ?? 0, { timeout: 5_000 }).toBeGreaterThan(0.2)
+  await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), b) // B leaves (a cut) before full
+  await expect.poll(() => outputEvents(output, b), { timeout: 3_000 }).toContain('stopped')
+  const right = await layerOf(output, a)
+  expect(right).toBeDefined() // not taken away by the cancelled handoff
+  expect(right?.opacity ?? 0).toBeGreaterThan(0.5)
+  const fadeSamples: number[] = []
+  for (let k = 0; k < 12; k++) {
+    const l = await layerOf(output, a)
+    if (l?.opacity !== undefined && l.opacity !== null) fadeSamples.push(l.opacity)
+    await sleep(50)
+  }
+  console.log(`cancelled handoff, A fading: ${fadeSamples.map((x) => x.toFixed(2)).join(' ')}`)
+  expect(fadeSamples.some((x) => x > 0.05 && x < 0.95)).toBe(true) // a fade, not a cut
+  for (let k = 1; k < fadeSamples.length; k++) expect(fadeSamples[k]).toBeLessThanOrEqual((fadeSamples[k - 1] as number) + 0.01)
+  await expect.poll(() => outputEvents(output, a), { timeout: 3_000 }).toEqual(['started', 'stopped'])
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 3_000 }).toBe(0)
+
+  // 2. Frozen until the end: A (a 2 s clip) is replaced at ~1.2 s by a 2 s fade-in; its media
+  //    ends while it is frozen, and it holds its last frame until B is in. No dip, no `ended`.
+  await fire(control, 'v-once')
+  const once = await instanceOf(control, 'v-once')
+  await expect.poll(async () => (await layerOf(output, once))?.opacity, { timeout: 5_000 }).toBe(1)
+  const grayLuma = (await captureOutput()).luma
+  await sleep(1_000)
+  await fire(control, 'v-orange-slow')
+  const slow = await instanceOf(control, 'v-orange-slow')
+  const lumas: Array<{ t: number; luma: number; a: boolean }> = []
+  const t0 = Date.now()
+  while (Date.now() - t0 < 2_600) {
+    const [cap, layers] = await Promise.all([captureOutput(), hooks(output, (h) => h.layers())])
+    lumas.push({ t: Date.now() - t0, luma: cap.luma, a: layers.some((l) => l.instanceId === once) })
+    await sleep(40)
+  }
+  const orangeLuma = (await captureOutput()).luma
+  console.log(`frozen to the end: ${lumas.map((x) => `${x.t}:${x.luma.toFixed(0)}${x.a ? '' : '*'}`).join(' ')}`)
+  for (const x of lumas) expect(x.luma, `luma at ${x.t} ms`).toBeGreaterThanOrEqual(Math.min(grayLuma, orangeLuma) - 6)
+  expect(await outputEvents(output, once)).toEqual(['started', 'stopped'])
+  expect((await layerOf(output, slow))?.opacity).toBe(1)
+  expect((await status(control)).errors).toEqual([])
+})
+
+test('video: a B that never shows a frame fails within the first-frame timeout, and A fades by its own rule (item 3)', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  await fire(control, 'v-gray-fade') // A: fade-out 800 ms
+  const a = await instanceOf(control, 'v-gray-fade')
+  await expect.poll(async () => (await layerOf(output, a))?.opacity, { timeout: 5_000 }).toBe(1)
+  const firedAt = Date.now()
+  await fire(control, 'v-no-frame') // an audio-only file as a video: no frame will ever come
+  const b = await instanceOf(control, 'v-no-frame')
+  // Until B fails, A stays up, frozen at full (the engine's safety stop would only come at 0.5 + 5 s).
+  await sleep(2_500)
+  expect((await layerOf(output, a))?.opacity).toBe(1)
+  expect((await captureOutput()).luma).toBeGreaterThan(150)
+  await expect.poll(async () => (await status(control)).errors.find((e) => e.instanceId === b)?.message, { timeout: 3_000 }).toMatch(/did not show a frame within 3000 ms/)
+  const failedAfter = Date.now() - firedAt
+  console.log(`B failed after ~${failedAfter} ms`)
+  expect(failedAfter).toBeLessThan(4_500)
+  // A fades out by its own rule (800 ms), not cut.
+  const seen: number[] = []
+  for (let k = 0; k < 10; k++) {
+    const l = await layerOf(output, a)
+    if (l?.opacity !== null && l?.opacity !== undefined) seen.push(l.opacity)
+    await sleep(60)
+  }
+  console.log(`A after B failed: ${seen.map((x) => x.toFixed(2)).join(' ')}`)
+  expect(seen.some((x) => x > 0.05 && x < 0.95)).toBe(true)
+  await expect.poll(() => outputEvents(output, a), { timeout: 3_000 }).toEqual(['started', 'stopped'])
+})
+
+test("video: soundtracks play on the show's audio output device and follow changes to it (item 4)", async () => {
+  const { control } = await launch(undefined, ['--use-fake-device-for-media-stream'])
+  const output = await windowFor('output')
+  const outputs = await control.evaluate(async () => (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput').map((d) => d.deviceId))
+  const target = outputs.find((d) => d !== 'default') as string
+  expect(target).toBeDefined()
+  const setDevice = (deviceId: string | null) =>
+    control.evaluate(async (d) => {
+      const { show } = await window.cue.invoke('show.get')
+      show.settings.audioOutputDeviceId = d
+      const res = await window.cue.invoke('show.replace', show)
+      if (!res.ok) throw new Error(res.error)
+      await window.cue.invoke('show.save')
+    }, deviceId)
+  await setDevice(target)
+  await fire(control, 'v-blue') // H.264 + AAC: has a soundtrack
+  const first = await instanceOf(control, 'v-blue')
+  await expect.poll(async () => (await hooks(output, (h) => h.videoSinks()))[first], { timeout: 5_000 }).toBe(target)
+  expect((await hooks(output, (h) => h.contexts())).find((c) => c.key === target)?.state).toBe('running')
+  await control.evaluate(() => window.cue.invoke('transport.stopAll'))
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
+  // Back to the system default, live: the next video uses it.
+  await setDevice(null)
+  await fire(control, 'v-blue')
+  const second = await instanceOf(control, 'v-blue')
+  await expect.poll(async () => (await hooks(output, (h) => h.videoSinks()))[second], { timeout: 5_000 }).toBe('')
+  expect((await status(control)).errors).toEqual([])
 })

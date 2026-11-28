@@ -57,19 +57,23 @@ if (testHooks) {
     value: Object.freeze({
       levels: (windowSamples?: number) => player.levels(windowSamples),
       commands: () => commands.slice(),
-      // Sample one instance every 5 ms inside the page (no IPC jitter): RMS over the last 2048 and the last 128 samples.
+      // Sample one instance every 5 ms inside the page (no IPC jitter): RMS over the analyser's whole
+      // 2048-sample window (~43 ms, lags) and over its last 480 samples (10 ms: the level "now").
       trace: (instanceId: string, ms: number) =>
         new Promise<Array<{ at: number; rms: number | null; now: number | null }>>((resolve) => {
           const out: Array<{ at: number; rms: number | null; now: number | null }> = []
           const end = performance.now() + Math.min(ms, 10_000)
           const tick = () => {
-            out.push({ at: performance.timeOrigin + performance.now(), rms: player.levels()[instanceId] ?? null, now: player.levels(128)[instanceId] ?? null })
+            out.push({ at: performance.timeOrigin + performance.now(), rms: player.levels()[instanceId] ?? null, now: player.levels(480)[instanceId] ?? null })
             if (performance.now() < end) window.setTimeout(tick, 5)
             else resolve(out)
           }
           tick()
         }),
-      voices: () => player.voicesInfo(),
+      voices: () => {
+        const at = performance.timeOrigin + performance.now()
+        return player.voicesInfo().map((v) => ({ ...v, at }))
+      },
       contexts: () => player.contextsInfo(),
       buffered: () => player.bufferedUrls(),
       bufferedBytes: () => player.bufferedBytes(),
