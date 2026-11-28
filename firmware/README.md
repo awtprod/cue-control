@@ -59,15 +59,53 @@ All pins are in [`main/board.h`](main/board.h).
 | W5500 INT (INTn) | 10 | Same |
 | W5500 RST (RSTn) | 9 | Same |
 | USB-C D+ / D- | 20 / 19 | Schematic, Type-C block: D+ → GP20, D- → GP19 through 30 Ω. This is the S3's **native USB**; there is no USB-UART bridge chip on the board. |
-| Status LED (WS2812B) | 21 | Schematic, "RGB" block: DIN from GP21 through R15 (R13 to GP4 is the alternative fit); wiki "RGB_LED" demo uses GPIO21 |
-| DMX TX | 17 | Free pin on header H1 pin 7 (schematic header H1; not used by W5500, TF card, camera or LED) |
-| RS-485 DE | 16 | Free pin on header H1 pin 9 |
-| Log console | 43 (TX) / 44 (RX) | UART0, header H1 pins 19 / 18 (U0TXD / U0RXD) |
+| Status LED (WS2812B) | 21 (Kconfig `CUE_LED_GPIO`) | Schematic, "RGB" block: DIN from GP21 through R15 ("NC/0R") **or** from GP4 through R13 ("0R/NC"), a resistor fit option; wiki "RGB_LED" demo uses GPIO21 |
+| DMX TX | 17 | Header H1 pin 7 (schematic header H1; not used by W5500, TF card or LED) |
+| RS-485 DE | 16 | Header H1 pin 9. Also a camera fit option: R29 ("NC/0R") can link GPIO16 to the camera VSYNC net (R19 "0R/NC" links VSYNC to GPIO1 instead) |
+| Log console | 43 (TX) / 44 (RX) | UART0: U0TXD is header H1 pin 20, U0RXD is H1 pin 19 |
 
-Header H1 also has 3V3 on pin 5 and GND on pins 3, 8, 12, 17. The wiki FAQ
-says GPIO33–37 are used internally (octal PSRAM); the firmware does not use
-them. GPIO4–7 go to the TF card slot and the camera connector uses 1–3, 15,
-18, 38–42 and 45–48.
+Full map of header H1 (20 pins, from the schematic's H1 symbol), to
+cross-check your wiring:
+
+| H1 pin | Signal | H1 pin | Signal |
+|---|---|---|---|
+| 1 | **VBUS (5 V from USB-C)** | 11 | CHP_UP (EN / reset) |
+| 2 | VSYS | 12 | GPIO15 |
+| 3 | GND | 13 | GND |
+| 4 | 3V3_EN | 14 | GPIO3 |
+| 5 | **3V3** (transceiver supply) | 15 | GPIO2 |
+| 6 | GPIO21 (status LED) | 16 | GPIO1 |
+| 7 | **GPIO17 (DMX TX)** | 17 | **GPIO0: BOOT strapping pin** |
+| 8 | **GND** | 18 | GND |
+| 9 | **GPIO16 (DE)** | 19 | U0RXD (GPIO44, log console RX) |
+| 10 | GPIO18 | 20 | U0TXD (GPIO43, log console TX) |
+
+> **Warning: H1-17 is GPIO0, not a ground.** If it is held low at reset the
+> ESP32-S3 boots into its download mode and never runs the firmware. The
+> grounds are H1-3, 8, 13 and 18.
+>
+> **Warning: H1-1 is VBUS, 5 V.** Never connect it to the 3.3 V transceiver:
+> 5 V is outside the operating range of 3.3 V parts like the MAX3485/SP3485,
+> and 5 V reaching any ESP32-S3 GPIO can destroy it. Power the transceiver
+> from H1-5 (3V3).
+
+**Fit options on the Waveshare board.** Two resistor options touch pins this
+firmware uses:
+
+- **GPIO16 / camera VSYNC** (R29 vs R19): if a board has R29 fitted, GPIO16
+  is wired to the camera connector's VSYNC. That is harmless with the
+  connector empty. **Do not fit a camera module**: it would drive VSYNC
+  against the DE output.
+- **Status LED on GPIO21 or GPIO4** (R15 vs R13): if the LED stays dark
+  while the UART0 log shows the firmware running, your board has the GPIO4
+  fit. Set *Cue DMX dongle → Status LED (WS2812) data GPIO* to 4 in
+  `idf.py menuconfig` (or add `CONFIG_CUE_LED_GPIO=4` to
+  `boards/waveshare_s3_eth.defaults`) and rebuild. GPIO4 is also the TF
+  card's CS, so leave the card slot empty.
+
+The wiki FAQ says GPIO33–37 are used internally (octal PSRAM); the firmware
+does not use them. GPIO4–7 go to the TF card slot and the camera connector
+uses 1–3, 15, 18, 38–42 and 45–48 (plus 16 through R29, see above).
 
 > The board's ACT and LINK Ethernet indicators are driven by the W5500
 > itself, not by the firmware.
@@ -81,7 +119,7 @@ edit `board.h`; these defaults avoid flash pins 26–32, octal-PSRAM pins
 | W5500 MOSI / MISO / SCLK / CS | 11 / 13 / 12 / 10 (FSPI IO-MUX pins) |
 | W5500 INT / RST | 4 / 5 |
 | DMX TX / RS-485 DE | 17 / 16 |
-| Status LED (WS2812) | 38 (ESP32-S3-DevKitC-1 v1.1; the first DevKitC-1 revision uses 48, per Espressif's user guide) |
+| Status LED (WS2812) | 38 (ESP32-S3-DevKitC-1 v1.1; the first DevKitC-1 revision uses 48, per Espressif's user guide: set `CONFIG_CUE_LED_GPIO=48`) |
 
 Connect the W5500 module's 3V3 and GND to the devkit's 3V3 and GND. On the
 DevKitC-1, use the port labelled **USB** (native USB, GPIO19/20) for Cue
@@ -152,7 +190,7 @@ USB-C (5 V) powers the board. On Ethernet only, any 5 V USB supply works
 | Mark after break | ≥ 20 µs | The line idles high from `TX_BRK_DONE` until the next start bit; the task busy-waits 20 µs before queueing the next packet. Scheduling can only lengthen it |
 | Packet | start code 0x00 + 512 slots, always | Short frames from any source are zero-filled to 512 slots |
 | Refresh | ≈ 44 packets/s, back to back | 513 × 44 µs = 22.57 ms data + 0.18 ms break + MAB |
-| Inter-slot time | 0 µs typical | The driver's ISR refills the 128-byte FIFO before it empties |
+| Inter-slot time | 0 µs typical | With no TX ring buffer, the DMX task itself refills the 128-byte FIFO: the ISR only signals when about 10 bytes (440 µs) are left, and the task (highest application priority, its own core) wakes and writes the next chunk. A late refill only adds idle (mark) time between two slots, which DMX512 permits |
 
 Bit timing comes from the UART alone; nothing is bit-banged. The first
 packet after reset is not preceded by a break, so receivers ignore it. Before
@@ -240,14 +278,56 @@ The parser never blocks and holds at most one frame. On a bad length or a
 missing end byte it resumes the search for `0x7E` at the byte after the
 rejected start byte, so a good frame hidden behind garbage is still found.
 
-**The log never goes to USB.** Console output is on UART0 only (GPIO43/44,
-header H1 pins 19/18 on the Waveshare board; the "UART" port on a DevKitC-1),
+**The log never goes to USB.** Console output is on UART0 only (U0TXD =
+GPIO43 on header H1-20, U0RXD = GPIO44 on H1-19 on the Waveshare board; the
+"UART" port on a DevKitC-1),
 115200 baud. Known limitation: for a few hundred milliseconds after reset,
 before the firmware runs, the ESP32-S3 ROM boot banner (and bootloader
 warnings, if any) can appear on the USB port too. The ROM banner can only be
 disabled permanently by burning an eFuse, which this project does not do. A
 host that reads replies should skip bytes until it sees `0x7E`, as an Enttec
 host must anyway.
+
+**The USB port can reset the chip.** On the ESP32-S3's USB-Serial-JTAG port
+the host's modem-control lines double as a reset and boot-mode control (this
+is how esptool flashes without buttons). Per the ESP32-S3 Technical Reference
+Manual (chapter "USB Serial/JTAG Controller", table "CDC-ACM Settings with
+RTS and DTR"):
+
+| RTS | DTR | Effect |
+|---|---|---|
+| 0 | 0 | Clear download-mode flag |
+| 0 | 1 | Set download-mode flag |
+| 1 | 0 | **Reset the ESP32-S3** |
+| 1 | 1 | No action |
+
+So a host that drops DTR while RTS is still asserted, for example when it
+closes the port, reboots the dongle. During the reboot (well under a second
+by design; not measured) DMX output stops and the held look is lost (the dongle restarts at all zeros).
+This cannot be switched off in firmware: the S3 has no register for it, only
+eFuses that disable USB-Serial-JTAG functions permanently (the TRM says the
+RTS/DTR functions "can also be disabled by programming various eFuses";
+`EFUSE_DIS_USB_SERIAL_JTAG` would disable the whole port), and
+`RTC_CNTL_USB_RESET_DISABLE` concerns the separate USB-OTG controller. The
+host software must avoid the sequence (next section). Moving the protocol to
+the S3's USB-OTG controller with TinyUSB would avoid it, at the cost of a
+managed component and button-press flashing; not done in this version.
+
+### Notes for host software (the Cue Control `enttec-pro` driver)
+
+1. **Skip bytes until `0x7E`** after opening the port and whenever a reply is
+   malformed: ROM boot text may precede the first frame after a reset.
+2. **Do not filter serial ports by FTDI vendor id.** The dongle enumerates as
+   an Espressif device, **VID 0x303A, PID 0x1001** ("USB JTAG/serial debug
+   unit"), not FTDI 0x0403.
+3. **Never produce RTS=1 with DTR=0.** Keep RTS deasserted for the whole
+   session: open the port with RTS low (with Node `serialport`, call
+   `port.set({ rts: false, dtr: true })` straight after opening and make sure
+   no hardware flow control is enabled), and before closing set
+   `{ rts: false, dtr: false }` in one call, RTS low first, so the OS's
+   hang-up on close cannot pass through the reset state. Verify on every OS
+   with the bench step below; drivers differ in the order they change the
+   lines on open and close.
 
 ## Status LED
 
@@ -262,7 +342,10 @@ host must anyway.
 
 ### Host tests (no ESP-IDF needed)
 
-Needs CMake ≥ 3.16 and a C compiler:
+Prerequisites: **CMake ≥ 3.16** (with `ctest`) and a **C compiler** (gcc or
+clang; e.g. `apt install cmake build-essential`, or Xcode command line tools
+plus `brew install cmake`). The script stops with a one-line message if
+either is missing.
 
 ```sh
 firmware/test/run.sh
@@ -311,9 +394,10 @@ If esptool cannot connect: hold **BOOT**, press and release **RESET**,
 release **BOOT**, and run the command again. Press **RESET** after flashing
 if the board stays in the bootloader.
 
-To watch the log, connect a 3.3 V USB-serial adapter to UART0 (adapter RX
-to GPIO43 / H1-19, adapter GND to GND) at 115200 baud; on a DevKitC-1 just
-open its UART port.
+To watch the log, connect a 3.3 V USB-serial adapter to UART0: adapter RX
+to U0TXD (GPIO43, **H1-20**), adapter TX to U0RXD (GPIO44, H1-19) if you
+want to type, adapter GND to a ground (H1-18). 115200 baud. Do not touch
+H1-17 (GPIO0). On a DevKitC-1 just open its UART port.
 
 ## Adding the dongle in Cue Control
 
@@ -340,40 +424,62 @@ Bench setup: the dongle, a DMX tester (or one simple fixture set to DMX
 address 1, plus a terminator), a laptop with Cue Control, and ideally a
 USB-serial adapter on UART0 to read the log.
 
-1. **Before wiring the transceiver**, flash the firmware and power the board
-   on USB only. The LED must blink **red** (no link). The log shows
-   `Cue DMX dongle firmware 0.1 on <board>`, the DMX line settings and
-   `Enttec DMX USB Pro protocol on native USB`.
-2. Check the DMX pins: GPIO16 (DE) must sit at 3.3 V. GPIO17 (DMX TX)
+1. **Inspect the board.** No camera module on the camera connector (GPIO16
+   may be wired to its VSYNC through R29). Nothing connected to H1-17
+   (GPIO0) or H1-1 (VBUS, 5 V).
+2. **Before wiring the transceiver**, flash the firmware and power the board
+   on USB only. The log shows `Cue DMX dongle firmware 0.1 on <board>, reset
+   reason …`, the DMX line settings and `Enttec DMX USB Pro protocol on
+   native USB`.
+3. **Status LED**: it must blink **red** (no link). If it stays dark while
+   the log shows the firmware running, the board has the GPIO4 LED fit (R13
+   instead of R15): set `CONFIG_CUE_LED_GPIO=4` (see
+   [fit options](#pin-map)), rebuild, reflash, and check again.
+4. Check the DMX pins: GPIO16 (DE) must sit at 3.3 V. GPIO17 (DMX TX)
    carries the packets continuously; on a scope (trigger on a low pulse
    longer than 88 µs) you should see a 176 µs break every ~22.8 ms, a short
    high mark, then the bytes. With all slots at 0 each byte is 9 bit times
    low and 2 high, so a multimeter reads well under 3.3 V on this pin.
-3. Power off, wire the transceiver and XLR as in [Wiring](#wiring), check
-   for shorts between 3V3 and GND, power on. With a DMX tester on the output:
-   it must report a valid signal at ~44 Hz, 512 slots, all at 0.
-4. **USB path**: in Cue Control, add an Enttec DMX USB Pro output on the
-   dongle's port and bring up channel 1. The LED turns **blue** and the tester
-   (or fixture) follows. Unplug the app's output (or quit the app): after
-   2.5 s the LED goes red or white and the last look stays on the tester.
-5. **Ethernet, direct cable**: cable the laptop straight to the dongle. Link
+5. Power off, wire the transceiver and XLR as in [Wiring](#wiring), check
+   for shorts between 3V3 and GND and that nothing goes to H1-1 or H1-17,
+   power on. With a DMX tester on the output: it must report a valid signal
+   at ~44 Hz, 512 slots, all at 0.
+6. **USB path**: in Cue Control, add an Enttec DMX USB Pro output on the
+   dongle's port and bring up channel 1. The LED turns **blue** and the
+   tester (or fixture) follows. Stop the app's output (or quit the app):
+   after 2.5 s the LED goes red or white and the last look stays on the
+   tester.
+7. **USB open/close must not reboot the dongle** (see
+   [the USB reset note](#usb)). On **Windows, macOS and Linux** in turn:
+   bring up a look over USB, then open and close the port from the app
+   several times (disable/enable the output, quit and restart the app,
+   switch the output to another port and back). After each close the
+   tester must keep showing the held look and must never report signal
+   loss; the LED must not go through its boot sequence; and the UART0 log
+   must show no new `Cue DMX dongle firmware` start line, with `uptime=` in
+   the 30 s status line still counting up. A reboot (reset reason `USB`)
+   means that OS's serial driver produced RTS=1/DTR=0 and the host driver
+   must be fixed.
+8. **Ethernet, direct cable**: cable the laptop straight to the dongle. Link
    up turns the LED **dim white**. Wait 20–30 s for both sides to get
    169.254.x.x addresses (the log prints the dongle's address every 30 s).
    An Art-Net discovery tool or controller should list a node named
    **Cue DMX**. Add an Art-Net output (broadcast or the dongle's IP,
    universe 0) and bring up a channel: LED **green**, tester follows.
-6. **sACN**: replace the Art-Net output with an sACN output, universe 1,
+9. **sACN**: replace the Art-Net output with an sACN output, universe 1,
    multicast. Same result. Closing the sACN output (stream terminated) or
    stopping the app keeps the last look on the tester and turns the LED
    white.
-7. **Arbitration**: with the network output running, start the USB output:
-   the LED turns blue and USB data wins. Stop USB: after 2.5 s the network
-   data comes back, LED green.
-8. **On a network with DHCP**: the log shows `DHCP address …`, and the
-   dongle answers ArtPoll on that address.
-9. **Robustness**: unplug and replug Ethernet and USB while a tester is
-   connected: DMX output must never stop (the tester never reports signal
-   loss), only the data source changes.
+10. **Arbitration**: with the network output running, start the USB output:
+    the LED turns blue and USB data wins. Stop USB: after 2.5 s the network
+    data comes back, LED green.
+11. **On a network with DHCP**: the log shows `DHCP address …`, and the
+    dongle answers ArtPoll on that address.
+12. **Robustness**: unplug and replug Ethernet, and stop and restart the
+    app's outputs, while a tester is connected: DMX output must never stop
+    (the tester never reports signal loss), only the data source changes.
+    (Unplugging the USB cable powers the board off if it is the only
+    supply; that is expected.)
 
 If anything here behaves differently, read the UART0 log first; the
 firmware prints a status line every 30 s with packet counters for every
