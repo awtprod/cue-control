@@ -20,6 +20,12 @@ export interface ShowState {
   problems: ShowProblem[]
 }
 
+/**
+ * Why `show.changed` fired: the echo of an accepted `show.replace`, New, Open, a Save that changed
+ * the file path or media paths ('save' / 'saveAs'), or the show given on the command line.
+ */
+export type ShowChangeCause = 'replace' | 'new' | 'open' | 'save' | 'saveAs' | 'launch'
+
 export type ReplaceResult = { ok: true } | { ok: false; error: string }
 export type OpenResult = { ok: true; state: ShowState } | { ok: false; canceled: true } | { ok: false; canceled: false; error: string }
 export type SaveResult = { ok: true; filePath: string } | { ok: false; canceled: true } | { ok: false; canceled: false; error: string }
@@ -149,6 +155,11 @@ export const sendPayloadSchemas = {
     requestId: z.number().int().nonnegative(),
     deviceId: z.string().min(1).max(512).nullable(),
   }),
+  /**
+   * Control window -> main: the answer to `show.flushRequest`. `unapplied` is true when the working
+   * copy holds edits main rejected (they cannot be saved).
+   */
+  'show.flushed': z.object({ requestId: z.number().int().nonnegative(), unapplied: z.boolean() }),
   /** Audio / output windows -> main: answers to `media.command`. */
   'media.event': MediaEventSchema,
   /** Audio window -> main: the answer to one `media.probe`. Unknown values are null. */
@@ -241,7 +252,9 @@ export interface MediaProbeRequest {
 }
 
 export interface EventPayloads {
-  'show.changed': ShowState
+  'show.changed': ShowState & { cause: ShowChangeCause }
+  /** Main is about to decide whether closing needs Save / Don't Save / Cancel: send pending edits, then answer `show.flushed`. */
+  'show.flushRequest': { requestId: number }
   'show.dirty': { dirty: boolean }
   'engine.status': EngineStatus
   'lighting.frame': LightingFrame

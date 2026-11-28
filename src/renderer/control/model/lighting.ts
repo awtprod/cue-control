@@ -49,8 +49,26 @@ interface Classified {
 
 const nameOf = (show: Show, fixtureId: string) => show.lighting.fixtures.find((f) => f.id === fixtureId)?.name || 'another fixture'
 
+/**
+ * A newer backend sends structured problems (`kind`, `otherFixtureId`, a `message` that already uses
+ * names, both fixtures of an overlap). Read them when present; otherwise fall back to the message.
+ */
+function classifyStructured(p: PatchProblem): Classified | null {
+  const x = p as PatchProblem & { kind?: unknown; otherFixtureId?: unknown }
+  if (typeof x.kind !== 'string') return null
+  const kind = x.kind.toLowerCase()
+  if (kind.includes('overlap') && typeof x.otherFixtureId === 'string') return { key: `overlap:${x.otherFixtureId}`, text: p.message }
+  if (kind.includes('output')) return { key: 'no-output', text: p.message }
+  if (kind.includes('profile')) return { key: 'no-profile', text: p.message }
+  if (kind.includes('past') || kind.includes('512') || kind.includes('range')) return { key: 'past-512', text: p.message }
+  if (kind.includes('channel')) return { key: 'no-channels', text: p.message }
+  return { key: `other:${kind}:${p.message}`, text: p.message }
+}
+
 /** Turn the backend's message (which names fixtures and outputs by id) into the operator's words. */
 function classifyBackend(show: Show, p: PatchProblem): Classified {
+  const structured = classifyStructured(p)
+  if (structured) return structured
   const overlap = /^Overlaps fixture "(.+)" on output/.exec(p.message)
   if (overlap) return { key: `overlap:${overlap[1]}`, text: `Shares channels with “${nameOf(show, overlap[1] as string)}”; this one wins them (it comes later in the list).` }
   if (/^Patched to output .* does not exist/.test(p.message)) return { key: 'no-output', text: 'Its output does not exist, so it is not sent.' }
@@ -93,7 +111,8 @@ export function fixturePatchProblems(show: Show, fixture: Fixture, backend: read
   for (const p of backend ?? []) {
     if (p.fixtureId !== fixture.id) continue
     const c = classifyBackend(show, p)
-    if (!found.has(c.key)) found.set(c.key, c.text)
+    // A structured backend message already uses names and is authoritative; otherwise ours is kept.
+    if (!found.has(c.key) || 'kind' in p) found.set(c.key, c.text)
   }
   return [...found.values()]
 }

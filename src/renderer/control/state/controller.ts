@@ -47,6 +47,13 @@ export class Controller {
         if (this.session.generation !== generation) this.afterReset()
       }),
       this.api.on('show.dirty', ({ dirty }) => this.session.onDirty(dirty)),
+      // Main is deciding whether closing needs Save / Don't Save: send pending edits first.
+      this.api.on('show.flushRequest', ({ requestId }) => {
+        void this.session.flush().then(
+          (inSync) => this.api.send('show.flushed', { requestId, unapplied: !inSync && this.session.store.get().blocked }),
+          () => this.api.send('show.flushed', { requestId, unapplied: this.session.store.get().blocked }),
+        )
+      }),
       this.api.on('engine.status', (s) => this.onStatus(s)),
     ]
     this.api.invoke('transport.status').then(
@@ -66,6 +73,7 @@ export class Controller {
   private onStatus(status: EngineStatus): void {
     const prev = this.status.get().status
     this.status.set(indexStatus(status))
+    this.trackFileProblems(status)
     const scene = status.playhead?.sceneId ?? null
     if (scene !== null && scene !== this.lastPlayheadScene) {
       // Follow standby into a new scene when the operator was looking where standby was, or always in Show mode.
@@ -75,6 +83,41 @@ export class Controller {
       }
     }
     this.lastPlayheadScene = scene
+  }
+
+  private seenErrors = new Set<string>()
+
+  /** Remember media cues whose file failed to play; forget once the cue plays or its file changes. */
+  private trackFileProblems(status: EngineStatus): void {
+    const show = this.session.show
+    let next: Record<string, { path: string; message: string }> | null = null
+    const current = this.ui.get().fileProblems
+    for (const e of status.errors) {
+      const key = `${e.instanceId}@${e.atMs}`
+      if (this.seenErrors.has(key)) continue
+      this.seenErrors.add(key)
+      const cue = E.findCue(show, e.cueId)
+      if (!cue || cue.type === 'light' || !cue.media) continue
+      next ??= { ...current }
+      next[e.cueId] = { path: cue.media.path, message: e.message }
+    }
+    for (const i of status.instances) {
+      if ((i.state === 'running' || i.state === 'fading-in') && i.error === null && Object.hasOwn(next ?? current, i.cueId)) {
+        next ??= { ...current }
+        delete next[i.cueId]
+      }
+    }
+    if (next !== null) {
+      const problems = next
+      this.ui.set((u) => ({ ...u, fileProblems: problems }))
+    }
+  }
+
+  /** The recorded file problem of a cue, if its file is still the one that failed. */
+  fileProblem(cue: Cue): { path: string; message: string } | null {
+    if (cue.type === 'light' || !cue.media) return null
+    const p = Object.hasOwn(this.ui.get().fileProblems, cue.id) ? this.ui.get().fileProblems[cue.id] : undefined
+    return p && p.path === cue.media.path ? p : null
   }
 
   // ---------- messages ----------
@@ -470,18 +513,39 @@ export class Controller {
 
   // ---------- cues ----------
 
-  addCue(type: CueType): void {
-    const scene = this.scene
-    if (!scene) {
+  /**
+   * Add a cue after the selection. Audio and video cues start with the native file picker: the cue
+   * is created with the picked file (its probed length and size, named after the file), and
+   * cancelling the picker adds nothing.
+   */
+  addCue(type: CueType, mediaKind?: MediaKind): void {
+    if (!this.editable) {
+      this.toast('Show mode is on: switch to Edit to change the show.')
+      return
+    }
+    if (!this.scene) {
       this.toast('Add a scene first.')
       return
     }
+    if (type === 'light') {
+      this.insertCue('light', null)
+      return
+    }
+    void this.pick(mediaKind ?? type).then((r) => {
+      if (r.ok && r.ref !== null) this.insertCue(type, r.ref)
+      else if (!r.ok) this.insertCue(type, null) // the picker failed: still add the cue, the message says why
+    })
+  }
+
+  private insertCue(type: CueType, media: MediaRef | null): void {
+    const scene = this.scene
+    if (!scene) return
     const sel = this.selectedIds()
     const lastSel = sel[sel.length - 1]
     const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) : -1
     let cue: Cue | null = null
     const ok = this.edit((s) => {
-      const r = E.addCue(s, type, { sceneId: scene.id, index: at >= 0 ? at + 1 : scene.cues.length })
+      const r = E.addCue(s, type, { sceneId: scene.id, index: at >= 0 ? at + 1 : scene.cues.length }, media)
       cue = r.cue
       return r.show
     })
@@ -489,34 +553,30 @@ export class Controller {
     if (!ok || added === null) return
     const id = added.id
     this.ui.set((u) => ({ ...u, selection: [id], anchor: id, focus: id }))
-    if (type === 'audio' || type === 'video') void this.pickMedia(id, type === 'audio' ? 'audio' : 'video', true)
   }
 
-  /** Ask main for a media file and attach it. Fails gently while no picker is available. */
-  async pickMedia(cueId: string, kind: MediaKind, justAdded = false): Promise<void> {
-    let ref: MediaRef | null
+  /** The native picker through main (media.pick), with its probe. Never throws. */
+  private async pick(kind: MediaKind): Promise<{ ok: true; ref: MediaRef | null } | { ok: false }> {
     try {
-      ref = await this.api.invoke('media.pick', { kind })
+      const ref = await this.api.invoke('media.pick', { kind })
+      if (ref !== null && ref.kind !== 'image' && ref.durationMs === null) {
+        this.toast(`Added ${ref.path.split(/[\\/]/).pop() ?? 'the file'}, but its length could not be read: the cue plays to the end of the file and then cuts.`)
+      }
+      return { ok: true, ref }
     } catch (err) {
-      const missing = /No handler registered/i.test(message(err))
-      const why = missing ? 'choosing files arrives with the media update' : `the file picker failed (${message(err)})`
-      this.toast(`${justAdded ? 'Cue added without a file: ' : 'No file chosen: '}${why}. Until then, reuse a file already in this show from the inspector.`)
-      return
+      this.error(`The file picker failed: ${message(err)}`)
+      return { ok: false }
     }
-    if (ref === null) return
-    this.setMedia(cueId, ref)
+  }
+
+  /** "Replace file…" in the inspector: the picker again, for an existing cue. Cancelling keeps the old file. */
+  async replaceMedia(cueId: string, kind: MediaKind): Promise<void> {
+    const r = await this.pick(kind)
+    if (r.ok && r.ref !== null) this.setMedia(cueId, r.ref)
   }
 
   setMedia(cueId: string, ref: MediaRef): void {
-    this.edit((s) =>
-      E.updateCue(s, cueId, (c) => {
-        if (c.type === 'light') return c
-        const fileName = ref.path.split(/[\\/]/).pop() ?? ''
-        const untitled = c.name === 'Audio cue' || c.name === 'Video cue' || c.name === ''
-        const name = untitled ? fileName.replace(/\.[^.]+$/, '') || c.name : c.name
-        return { ...c, media: ref, name }
-      }),
-    )
+    this.edit((s) => E.updateCue(s, cueId, (c) => E.withMedia(c, ref)))
   }
 
   deleteSelection(): void {

@@ -429,9 +429,12 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   `system.displays`, `system.serialPorts`, `system.networkInterfaces` (IPv4 interfaces: name,
   address, netmask, broadcast, internal; for an output's interface picker), `lighting.testOutput(outputId)`,
   `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
-- main -> control (events): `show.changed`, `show.dirty`, `engine.status`, `lighting.frame`
+- main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
+  `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
+  `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
   `ble.command`, `ble.devices` (the Web Bluetooth device chooser's scan results).
+- control -> main: `show.flushed { requestId, unapplied }`, the answer to `show.flushRequest`.
 - control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
   (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
@@ -448,6 +451,11 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - Unsaved changes: `show.new`, `show.open` and closing the control window (which quits the app)
   first ask Save / Don't Save / Cancel in a native dialog. Save on an untitled show asks where;
   cancelling that cancels the whole action.
+- Closing: before deciding, main sends `show.flushRequest` and waits for `show.flushed` (at most
+  `CLOSE_FLUSH_TIMEOUT_MS`, 1 s, `src/main/closeFlush.ts`), so the control window's pending edits
+  are applied first and an edit made just before closing still counts as unsaved. When the answer
+  says `unapplied` (main rejected the working copy), main first asks whether to close without
+  those changes. With no answer in time, main decides on what it has.
 - `show.open` reads and validates the new file first. Only if that succeeds does main `stopAll()`
   the old show and then swap; a file that fails leaves the running show untouched. `show.new`
   likewise stops the old show just before swapping.
@@ -494,7 +502,10 @@ Chromium exposes `navigator.bluetooth` only with `--enable-experimental-web-plat
 
 Editing model: the control window keeps a working copy of the show, edits it locally (with
 undo/redo), and sends `show.replace` debounced. Main validates and rejects a bad payload without
-touching the current show.
+touching the current show. Main echoes an accepted replace as `show.changed` with `cause:
+'replace'`, which the control window uses to keep its working copy and history; `new`, `open`
+and `launch` replace both; `save` / `saveAs` with re-pointed media paths are adopted into the
+working copy and its history.
 
 Media reaches renderers through a custom `cue-media://` protocol that serves only files referenced
 by the loaded show (looked up by an opaque token, never by a path taken from the URL), with HTTP

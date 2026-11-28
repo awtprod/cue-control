@@ -15,6 +15,7 @@ import { createLogger } from './logger'
 import { register as registerMedia } from './media'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
+import { createFlushRequester } from './closeFlush'
 import { createShowActions, type ShowDialogs } from './showActions'
 import { createWindowRegistry } from './windows'
 
@@ -104,10 +105,10 @@ async function main(): Promise<void> {
   }
 
   // ---- show store -> engine, protocol allowlist, renderers
-  store.on('changed', (state: ShowState) => {
+  store.on('changed', (state: ShowState, cause) => {
     engine.setShow(state.show)
     refreshMediaAllowlist()
-    ipc.broadcast('show.changed', state)
+    ipc.broadcast('show.changed', { ...state, cause })
   })
   store.on('dirty', (dirty) => ipc.broadcast('show.dirty', { dirty }))
 
@@ -199,7 +200,7 @@ async function main(): Promise<void> {
   let startupError: string | null = null
   if (startupPath !== null) {
     try {
-      await store.open(resolve(startupPath))
+      await store.open(resolve(startupPath), 'launch')
       log.info(`opened show "${store.current().name}"`)
     } catch (err) {
       startupError = `Could not open the show given on the command line.\n\n${errorMessage(err)}`
@@ -226,15 +227,44 @@ async function main(): Promise<void> {
         .catch((err: unknown) => log.error('could not show the startup error', err))
     }
   })
-  // Unsaved changes: Save / Don't Save / Cancel before the control window (and so the app) closes.
+  // Closing: first ask the control window to send its pending edits (bounded), then Save / Don't
+  // Save / Cancel if the show is unsaved, so an edit made just before closing is never missed.
+  const flusher = createFlushRequester({
+    send: (requestId) => {
+      if (control.isDestroyed() || control.webContents.isDestroyed()) return false
+      ipc.send(control.webContents, 'show.flushRequest', { requestId })
+      return true
+    },
+  })
+  ipc.on('show.flushed', ({ requestId, unapplied }, sender) => {
+    if (windows.roleOf(sender) === 'control') flusher.answer(requestId, unapplied)
+  })
   let closeConfirmed = false
   let asking = false
+  const confirmClose = async (): Promise<boolean> => {
+    const answer = await flusher.request()
+    if (answer.timedOut) log.warn('the control window did not confirm its pending edits before closing')
+    if (answer.unapplied && !control.isDestroyed()) {
+      const { response } = await dialog.showMessageBox(control, {
+        type: 'warning',
+        title: 'Cue Control',
+        message: 'Some changes were never applied to the running show.',
+        detail: 'The show rejected them (the red bar in the window says why), so they cannot be saved. Close without them?',
+        buttons: ['Close Without Them', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      })
+      if (response !== 0) return false
+    }
+    return !store.isDirty() || (await actions.confirmDiscard())
+  }
   control.on('close', (event) => {
-    if (closeConfirmed || !store.isDirty()) return
+    if (closeConfirmed) return
     event.preventDefault()
     if (asking) return
     asking = true
-    actions.confirmDiscard().then(
+    confirmClose().then(
       (ok) => {
         asking = false
         if (!ok || control.isDestroyed()) return
@@ -243,7 +273,7 @@ async function main(): Promise<void> {
       },
       (err: unknown) => {
         asking = false
-        log.error('could not confirm closing with unsaved changes', err)
+        log.error('could not confirm closing', err)
       },
     )
   })

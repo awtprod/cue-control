@@ -57,6 +57,18 @@ describe('fixture patch problems: the show checks and the backend agree, one mes
   })
 })
 
+describe('structured patch problems from a newer backend are used when present', () => {
+  it('one message per problem, the backend’s named wording winning', () => {
+    const show = withFixtures(demo(), (fs) => fs.map((f) => (f.id === 'fx-front-r' && f.kind === 'dmx' ? { ...f, address: 1 } : f)))
+    const structured = [
+      { fixtureId: 'fx-front-l', kind: 'overlap', otherFixtureId: 'fx-front-r', outputId: 'dmx-artnet', message: 'Overlaps “Front wash R” on “Art-Net universe 0”; “Front wash R” wins.' },
+      { fixtureId: 'fx-front-r', kind: 'overlap', otherFixtureId: 'fx-front-l', outputId: 'dmx-artnet', message: 'Overlaps “Front wash L” on “Art-Net universe 0”; this fixture wins.' },
+    ]
+    expect(fixturePatchProblems(show, fixture(show, 'fx-front-l'), structured)).toEqual(['Overlaps “Front wash R” on “Art-Net universe 0”; “Front wash R” wins.'])
+    expect(fixturePatchProblems(show, fixture(show, 'fx-front-r'), structured)).toEqual(['Overlaps “Front wash L” on “Art-Net universe 0”; this fixture wins.'])
+  })
+})
+
 describe('colour and white temperature follow what each fixture can show (DESIGN.md 7)', () => {
   const show = demo()
   const custom: Show = {

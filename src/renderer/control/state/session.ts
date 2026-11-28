@@ -9,11 +9,10 @@
 // `flush()` reports false and the controller refuses GO, fire, standby and Save until the working
 // copy is accepted again.
 //
-// Main echoes every accepted replace as `show.changed`. Those echoes must not reset the working
-// copy, while New / Open (a different document) must reset it and its history. The session knows
-// which file action it started, so it can tell them apart without a change to the IPC contract.
+// Main echoes every accepted replace as `show.changed` with `cause: 'replace'`. Those echoes must not
+// reset the working copy, while New / Open (a different document) must reset it and its history.
 
-import type { ReplaceResult, ShowState } from '../../../shared/ipc'
+import type { ReplaceResult, ShowChangeCause, ShowState } from '../../../shared/ipc'
 import { findProblems, type ShowProblem } from '../../../shared/problems'
 import type { Show } from '../../../shared/schema'
 import { mediaPathMap, remapMediaPaths } from '../model/edits'
@@ -205,15 +204,20 @@ export class ShowSession {
     }
   }
 
-  /** `show.changed` from main. */
-  onShowChanged(state: ShowState): void {
+  /**
+   * `show.changed` from main. Main says why (`cause`): the echo of our own replace changes only the
+   * file path and dirty flag; New, Open and launch replace the working copy and its history; a save
+   * that re-pointed media paths is adopted into the present and the history. Without a cause (an
+   * older main) the session falls back to the file action it started itself.
+   */
+  onShowChanged(state: ShowState & { cause?: ShowChangeCause }): void {
     const present = this.show
-    const otherDocument = state.show.id !== present.id
-    if (otherDocument || this.activeFileAction === 'new' || this.activeFileAction === 'open') {
+    const cause = state.cause ?? this.guessCause(state)
+    if (cause === 'new' || cause === 'open' || cause === 'launch' || state.show.id !== present.id) {
       this.reset(state)
       return
     }
-    if (this.activeFileAction === 'save' && !this.hasUnsent() && stableJson(state.show) !== stableJson(present)) {
+    if ((cause === 'save' || cause === 'saveAs') && !this.hasUnsent() && stableJson(state.show) !== stableJson(present)) {
       // Save As into another folder rewrote media paths. Adopt the new paths everywhere (the
       // present and the undo history) so undo, redo and the selection survive the save.
       const map = mediaPathMap(present, state.show)
@@ -229,6 +233,14 @@ export class ShowSession {
     }
     // The echo of our own replace (or a save that changed only the path).
     this.patch({ filePath: state.filePath, mainDirty: state.dirty })
+  }
+
+  /** Fallback for a main that does not send `cause`. */
+  private guessCause(state: ShowState): ShowChangeCause {
+    if (state.show.id !== this.show.id) return 'open'
+    if (this.activeFileAction === 'new' || this.activeFileAction === 'open') return this.activeFileAction
+    if (this.activeFileAction === 'save') return 'saveAs'
+    return 'replace'
   }
 
   onDirty(dirty: boolean): void {

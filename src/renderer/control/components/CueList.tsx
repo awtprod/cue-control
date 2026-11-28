@@ -20,6 +20,12 @@ const OVERSCAN = 8
 const STANDBY_FOLLOW_PAUSE_MS = 4_000
 const EMPTY_PROBLEMS: ShowProblem[] = []
 
+function fileProblemOf(cue: Cue, all: Readonly<Record<string, { path: string; message: string }>>) {
+  if (cue.type === 'light' || !cue.media || !Object.hasOwn(all, cue.id)) return null
+  const p = all[cue.id]
+  return p && p.path === cue.media.path ? p : null
+}
+
 export function targetText(cue: Cue, show: Show): string {
   switch (cue.type) {
     case 'audio':
@@ -64,6 +70,8 @@ interface RowProps {
   selected: boolean
   focused: boolean
   problems: ShowProblem[]
+  /** The file failed to play (stored path and the player's message). */
+  fileProblem: { path: string; message: string } | null
   target: string
   top: number
   height: number
@@ -150,6 +158,11 @@ const CueRow = memo(function CueRow(p: RowProps) {
           <span className="cue-name" data-testid="cue-name">
             {cue.name || 'Untitled'}
           </span>
+          {p.fileProblem !== null && (
+            <span className="problem-badge error file" title={`${p.fileProblem.message}\n${p.fileProblem.path}`} data-testid="cue-file-problem" aria-label={`File could not be played: ${p.fileProblem.path}`}>
+              <WarnIcon size={14} /> File
+            </span>
+          )}
           {p.problems.length > 0 && (
             <span className={`problem-badge ${errors > 0 ? 'error' : 'warning'}`} title={problemText} data-testid="cue-problem" aria-label={`Problems: ${problemText}`}>
               <WarnIcon size={14} />
@@ -236,6 +249,7 @@ export function CueList() {
   const mode = useUi((u) => u.mode)
   const selection = useUi((u) => u.selection, shallowArrayEqual)
   const focus = useUi((u) => u.focus)
+  const fileProblems = useUi((u) => u.fileProblems)
   const editable = mode === 'edit'
   const rowH = ROW_H[mode]
 
@@ -410,6 +424,7 @@ export function CueList() {
         selected={selected.has(cue.id)}
         focused={focus === cue.id}
         problems={problemsByCue.get(cue.id) ?? EMPTY_PROBLEMS}
+        fileProblem={fileProblemOf(cue, fileProblems)}
         target={targetText(cue, targetShow)}
         top={i * rowH}
         height={rowH}

@@ -19,10 +19,29 @@ async function launch(showPath: string): Promise<Page> {
     cwd: root,
     env: { ...process.env, ELECTRON_ENABLE_LOGGING: '1', XDG_CONFIG_HOME: config },
   })
-  const page = await app.firstWindow()
-  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setContentSize(1440, 900))
+  // The control window by its page: the hidden audio window and output windows open too.
+  const launched = app
+  await expect.poll(() => launched.windows().some((w) => w.url().includes('/renderer/control/')), { timeout: 15_000 }).toBe(true)
+  const page = launched.windows().find((w) => w.url().includes('/renderer/control/')) as Page
+  await sizeControl(1440, 900)
   await expect(page.getByTestId('show-name')).toBeVisible()
   return page
+}
+
+/** Size the control window (not whichever window happens to be first). */
+async function sizeControl(width: number, height: number): Promise<void> {
+  await (app as ElectronApplication).evaluate(({ BrowserWindow }, [w, h]) => {
+    BrowserWindow.getAllWindows()
+      .find((x) => x.webContents.getURL().includes('/renderer/control/'))
+      ?.setContentSize(w as number, h as number)
+  }, [width, height])
+}
+
+/** Replace main's native open dialog so media.pick picks this file (the probe stays real). */
+async function stubPicker(path: string): Promise<void> {
+  await (app as ElectronApplication).evaluate(({ dialog }, file) => {
+    dialog.showOpenDialog = (() => Promise.resolve({ canceled: false, filePaths: [file] }))
+  }, path)
 }
 
 /** Close without the unsaved-changes dialog getting in the way. */
@@ -99,21 +118,21 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   await expect(page.getByTestId('scene-title')).toHaveText('Encore')
   await expect(rows(page)).toHaveCount(0)
 
-  // ---- one cue of each type. The file picker belongs to the media slice; until it is there the
-  // cue is still added and the operator can reuse a file already in the show.
+  // ---- one cue of each type. Audio and video open the native picker (stubbed in main; the probe
+  // is real): the cue is created with the file's probed length and named after it.
+  await stubPicker(join(dir as string, 'media', 'tone.ogg'))
   await page.getByTestId('add-audio').click()
   await expect(rows(page)).toHaveCount(1)
-  await expect(rows(page).first().getByTestId('cue-problem')).toBeVisible()
-  await expect(page.getByTestId('media-file')).toContainText('No file chosen')
-  await page.getByTestId('reuse-media').selectOption({ label: 'tone.ogg' })
   await expect(page.getByTestId('media-file')).toContainText('tone.ogg')
+  await expect(page.getByTestId('media-file')).toContainText('Audio, 3.01 s')
   await expect(rows(page).first().getByTestId('cue-name')).toHaveText('tone')
   await expect(rows(page).first().getByTestId('cue-problem')).toHaveCount(0)
 
+  await stubPicker(join(dir as string, 'media', 'test-pattern.webm'))
   await page.getByTestId('add-video').click()
   await expect(rows(page)).toHaveCount(2)
-  await page.getByTestId('reuse-media').selectOption({ label: 'test-pattern.webm' })
   await expect(rows(page).nth(1).getByTestId('cue-name')).toHaveText('test-pattern')
+  await expect(page.getByTestId('media-file')).toContainText('320×180')
 
   await page.getByTestId('add-light').click()
   await expect(rows(page)).toHaveCount(3)
@@ -484,11 +503,17 @@ test('cues fire once per activation: no row double-click, no double fire, no key
   await expect(page.getByTestId('playhead')).toHaveText('12 Warm special')
   await page.getByTestId('mode-edit').click()
 
-  // A cue with no file fails at once and reports one error per fire, so errors count fires.
+  // A cue whose file is missing fails at once and reports one error per fire, so errors count fires.
+  await stubPicker(join(dir as string, 'media', 'not-there.ogg'))
   await page.getByTestId('add-audio').click()
-  const added = rows(page).filter({ has: page.getByTestId('cue-name').getByText('Audio cue', { exact: true }) })
+  const added = rows(page).filter({ has: page.getByTestId('cue-name').getByText('not-there', { exact: true }) })
+  await expect(page.getByTestId('media-length-unknown')).toBeVisible()
   await added.getByTestId('fire').dblclick()
   await expect(page.getByTestId('engine-error')).toHaveCount(1)
+  // The missing file is flagged on the row and in the inspector, with its stored path.
+  await expect(added.getByTestId('cue-file-problem')).toBeVisible()
+  await expect(page.getByTestId('media-file-problem')).toContainText('not-there.ogg')
+  await expect(page.getByTestId('media-path')).toContainText(join(dir as string, 'media', 'not-there.ogg'))
   await page.waitForTimeout(400)
   await expect(page.getByTestId('engine-error')).toHaveCount(1)
 
@@ -644,7 +669,7 @@ test('a crashing panel is contained: GO, Fade all and Panic keep working, and th
 
 test('layout and wording at 1100x700: no sideways inspector, labelled scene colours, held pictures, one-step drag undo', async () => {
   const page = await launch(tempDemo())
-  await (app as ElectronApplication).evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.setContentSize(1100, 700))
+  await sizeControl(1100, 700)
   await selectScene(page, 'Act One')
   await expect(page.getByTestId('scene-tools')).toContainText('Selected scene')
   await expect(page.getByTestId('scene-tools')).toContainText('Act One')
@@ -746,4 +771,28 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   await page.keyboard.press('Shift+Escape')
   await expect(cyc).toHaveAttribute('data-intensity', '0.000', { timeout: 3_000 })
   expect(pageErrors).toEqual([])
+})
+
+test('closing right after an edit: main collects the pending edit before asking Save / Don’t Save', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  await a.evaluate(({ dialog }) => {
+    const g = globalThis as { __asked?: string[] }
+    g.__asked = []
+    // Cancel, so the window stays open for the assertions.
+    dialog.showMessageBox = ((...args: unknown[]) => {
+      const opts = args.find((x): x is { message: string } => typeof x === 'object' && x !== null && 'message' in x)
+      g.__asked?.push(opts?.message ?? '')
+      return Promise.resolve({ response: 2, checkboxChecked: false })
+    })
+  })
+  await row(page, 'House music').click()
+  // A fader nudge is debounced: hold the key down so nothing has flushed it yet, then close at once.
+  await page.getByTestId('volume-fader').focus()
+  await page.keyboard.down('ArrowLeft')
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await expect.poll(() => a.evaluate(() => (globalThis as { __asked?: string[] }).__asked ?? [])).toEqual(['Save changes to "The Lighthouse Keeper (demo)"?'])
+  await page.keyboard.up('ArrowLeft')
+  expect(await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some((w) => w.webContents.getURL().includes('/renderer/control/') && !w.isDestroyed()))).toBe(true)
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Close again' })).toHaveCount(0)
 })

@@ -42,6 +42,11 @@ export interface UiState {
   layout: Layout
   /** Scene whose name is being edited in the sidebar. */
   renamingSceneId: string | null
+  /**
+   * Audio/video cues whose file failed to play, with the stored path at the time. Kept until the
+   * cue plays, or its file is replaced. (Main has no way to report a missing file before it plays.)
+   */
+  fileProblems: Readonly<Record<string, { path: string; message: string }>>
 }
 
 export const DEFAULT_LAYOUT: Layout = { sidebar: 200, inspector: 400, dock: 170 }
@@ -81,6 +86,7 @@ export function createUiStore() {
     confirm: null,
     layout: loadLayout(),
     renamingSceneId: null,
+    fileProblems: {},
   })
 }
 

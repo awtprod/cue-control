@@ -168,39 +168,12 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [c])
 
-  // Never lose an edit on close. Drag and nudge edits are debounced; they are sent as soon as the
-  // pointer or key is released, when the pointer leaves for the title bar, or the window loses focus.
-  // If a close still catches one in flight, hold the close once and send it: closing again then
-  // gets main's Save / Don't Save question. (A renderer-side window.close() would skip that question,
-  // so the operator closes again instead.)
+  // Drag and nudge edits are debounced; send them as soon as the pointer or key is released, when
+  // the pointer leaves the window or the window loses focus. Closing is handled by main, which asks
+  // this window to flush (show.flushRequest) before it decides on Save / Don't Save / Cancel.
   useEffect(() => {
     const flush = () => {
       if (c.session.hasUnsent()) void c.session.flush()
-    }
-    let allowCloseUnapplied = false
-    const beforeUnload = (e: BeforeUnloadEvent) => {
-      if (!c.session.hasUnsent()) return
-      if (c.session.store.get().blocked) {
-        // Edits the running show rejected cannot be kept; never trap the operator. Ask once.
-        if (allowCloseUnapplied) return
-        e.preventDefault()
-        ;(e as { returnValue: unknown }).returnValue = false
-        c.ask({
-          title: 'Close without the changes that were not applied?',
-          body: 'The running show never accepted your latest changes (see the red bar), so they cannot be saved.',
-          confirmLabel: 'Allow closing',
-          danger: true,
-          onConfirm: () => {
-            allowCloseUnapplied = true
-            c.toast('Close the window again to quit.')
-          },
-        })
-        return
-      }
-      // Electron cancels a close when beforeunload sets a return value (it shows no dialog).
-      e.preventDefault()
-      ;(e as { returnValue: unknown }).returnValue = false
-      void c.session.flush().then(() => c.toast('Your last change was still being applied, so the window stayed open. Close again to quit.'))
     }
     // One drag of a slider or an envelope corner, pointer-down to pointer-up, is one undo step.
     const startGesture = (e: PointerEvent) => {
@@ -215,7 +188,6 @@ export function App() {
     window.addEventListener('pointerup', flush)
     window.addEventListener('keyup', flush)
     window.addEventListener('blur', flush)
-    window.addEventListener('beforeunload', beforeUnload)
     return () => {
       window.removeEventListener('pointerdown', startGesture, true)
       window.removeEventListener('pointerup', endGesture, true)
@@ -224,7 +196,6 @@ export function App() {
       window.removeEventListener('pointerup', flush)
       window.removeEventListener('keyup', flush)
       window.removeEventListener('blur', flush)
-      window.removeEventListener('beforeunload', beforeUnload)
     }
   }, [c])
 

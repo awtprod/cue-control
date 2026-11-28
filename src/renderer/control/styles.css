@@ -638,3 +638,7 @@ legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 .kelvin .labelled { flex-direction: row; align-items: center; gap: 4px; }
 .kelvin-note { flex-basis: 100%; }
 .look-controls .note { flex-basis: 100%; }
+
+.file-path-full { font-size: 12.5px; color: var(--faint); word-break: break-all; }
+.note.bad { color: #ff9a94; }
+.problem-badge.file { font-size: 12px; }

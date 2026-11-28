@@ -3,7 +3,7 @@
 
 import { createAudioCue, createLightCue, createScene, createVideoCue, createVideoOutput } from '../../../shared/defaults'
 import { newId } from '../../../shared/ids'
-import type { Cue, CueRelease, CueTiming, CueTrigger, CueType, Scene, Show } from '../../../shared/schema'
+import type { Cue, CueRelease, CueTiming, CueTrigger, CueType, MediaRef, Scene, Show } from '../../../shared/schema'
 
 export interface CueLocation {
   scene: Scene
@@ -216,11 +216,27 @@ export function makeCue(show: Show, type: CueType): Cue {
   }
 }
 
-export function addCue(show: Show, type: CueType, ctx: NewCueContext): { show: Show; cue: Cue } {
+/** The file name without folder or extension, the default name of a cue made from that file. */
+export function nameFromPath(path: string): string {
+  const file = path.split(/[\\/]/).pop() ?? ''
+  return file.replace(/\.[^.]+$/, '') || file
+}
+
+const DEFAULT_NAMES = new Set(['Audio cue', 'Video cue', ''])
+
+/** Give an audio or video cue a file; a cue still carrying its default name takes the file's name. */
+export function withMedia(cue: Cue, media: MediaRef): Cue {
+  if (cue.type === 'light') return cue
+  const name = DEFAULT_NAMES.has(cue.name) ? nameFromPath(media.path) || cue.name : cue.name
+  return { ...cue, media, name }
+}
+
+export function addCue(show: Show, type: CueType, ctx: NewCueContext, media: MediaRef | null = null): { show: Show; cue: Cue } {
   const scene = show.scenes.find((s) => s.id === ctx.sceneId)
   if (!scene) return { show, cue: makeCue(show, type) }
   const index = ctx.index ?? scene.cues.length
-  const cue = { ...makeCue(show, type), number: suggestNumber(scene, index, show) }
+  const base = { ...makeCue(show, type), number: suggestNumber(scene, index, show) }
+  const cue = media !== null ? withMedia(base, media) : base
   return { show: insertCues(show, scene.id, index, [cue]), cue }
 }
 

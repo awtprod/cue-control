@@ -24,6 +24,25 @@ function setup(result: (show: Show) => ReplaceResult | Promise<ReplaceResult> = 
 
 const rename = (name: string) => (s: Show) => E.updateCue(s, 'cue-house-music', (c) => ({ ...c, name }))
 
+describe('ShowSession uses main’s change cause', () => {
+  it('a replace echo never resets, even for a show with another id; open and new always do', () => {
+    const { session } = setup()
+    session.edit(rename('Mine'))
+    const generation = session.generation
+    session.onShowChanged({ ...state(structuredClone(session.show)), cause: 'replace' })
+    expect(session.generation).toBe(generation)
+    expect(session.store.get().canUndo).toBe(true)
+    // Reopening the same file outside any file action the window started (e.g. from a menu).
+    session.onShowChanged({ ...state(demo()), cause: 'open' })
+    expect(session.generation).toBe(generation + 1)
+    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('House music')
+    session.onShowChanged({ ...state(createShow('Fresh'), null), cause: 'new' })
+    expect(session.show.name).toBe('Fresh')
+    session.onShowChanged({ ...state(demo()), cause: 'launch' })
+    expect(session.show.name).toBe('The Lighthouse Keeper (demo)')
+  })
+})
+
 describe('ShowSession', () => {
   beforeEach(() => vi.useFakeTimers())
   afterEach(() => vi.useRealTimers())

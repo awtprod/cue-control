@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { MAX_VIDEO_LAYER, VOLUME_DB_MAX, VOLUME_DB_MIN, type AudioCue, type Cue, type MediaKind, type MediaRef, type VideoCue } from '../../../shared/schema'
 import * as E from '../model/edits'
 import { basename, formatDb, formatMs, formatPan, formatPercent } from '../model/format'
-import { useController, useSession } from '../state/hooks'
+import { useController, useSession, useUi } from '../state/hooks'
 import { NumberField, Select, Slider, TimeField, Toggle } from './fields'
 import { Section } from './Section'
 
@@ -25,6 +25,8 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
         .filter(Boolean)
         .join(', ')
     : null
+  useUi((u) => u.fileProblems)
+  const problem = c.fileProblem(cue)
   return (
     <div className="media-picker">
       <div className="media-file" data-testid="media-file">
@@ -34,15 +36,33 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
               {basename(m.path)}
             </span>
             <span className="muted">{facts}</span>
+            <span className="file-path-full" data-testid="media-path">
+              {m.path}
+            </span>
+            {m.kind !== 'image' && m.durationMs === null && (
+              <span className="note" data-testid="media-length-unknown">
+                Its length could not be read: the cue plays to the end of the file and then cuts.
+              </span>
+            )}
+            {problem !== null && (
+              <span className="note bad" data-testid="media-file-problem">
+                Could not play the last time ({problem.message.replace(/\.$/, '')}). Check the file is at {problem.path}.
+              </span>
+            )}
           </>
         ) : (
           <span className="missing">No file chosen</span>
         )}
       </div>
       <div className="media-actions">
-        <button type="button" onClick={() => void c.pickMedia(cue.id, cue.type === 'audio' ? 'audio' : 'video')} data-testid="choose-file">
-          Choose file…
+        <button type="button" onClick={() => void c.replaceMedia(cue.id, cue.type === 'audio' ? 'audio' : 'video')} data-testid="choose-file">
+          {m ? 'Replace file…' : 'Choose file…'}
         </button>
+        {cue.type === 'video' && (
+          <button type="button" onClick={() => void c.replaceMedia(cue.id, 'image')} data-testid="choose-image">
+            {m ? 'Use an image…' : 'Choose an image…'}
+          </button>
+        )}
         {known.length > 0 && (
           <Select<string>
             className="reuse"
