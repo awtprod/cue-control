@@ -1,185 +1,221 @@
-// Deliberately plain placeholder operator UI that proves the wiring end to end.
-// The control-ui slice replaces this folder (except ble/).
+// The operator window: file bar, transport, scenes | cue list (+ running dock) | inspector.
 
-import { useEffect, useState } from 'react'
-import type { EngineStatus } from '../../shared/engine'
-import type { ShowState } from '../../shared/ipc'
+import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react'
+import { ActivePanel } from './components/ActivePanel'
+import { CueList } from './components/CueList'
+import { Dialog } from './components/Dialog'
+import { Inspector } from './components/Inspector'
+import { LightMonitor } from './components/Monitor'
+import { SceneSidebar } from './components/SceneSidebar'
+import { SetupDialog } from './components/Setup'
+import { FileBar, TransportBar } from './components/Transport'
+import { CloseIcon } from './components/icons'
+import { handleShortcut, SHORTCUTS } from './shortcuts'
+import { useController, useSession, useUi } from './state/hooks'
 
-function basename(path: string): string {
-  return path.split(/[\\/]/).pop() ?? path
+function Splitter({ axis, onDrag, label, value, min, max }: { axis: 'x' | 'y'; onDrag: (delta: number) => void; label: string; value: number; min: number; max: number }) {
+  const last = useRef<number | null>(null)
+  const down = (e: ReactPointerEvent) => {
+    e.currentTarget.setPointerCapture(e.pointerId)
+    last.current = axis === 'x' ? e.clientX : e.clientY
+  }
+  const move = (e: ReactPointerEvent) => {
+    if (last.current === null) return
+    const pos = axis === 'x' ? e.clientX : e.clientY
+    onDrag(pos - last.current)
+    last.current = pos
+  }
+  return (
+    <div
+      className={`splitter ${axis}`}
+      role="separator"
+      aria-orientation={axis === 'x' ? 'vertical' : 'horizontal'}
+      aria-label={label}
+      aria-valuenow={Math.round(value)}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      tabIndex={0}
+      onPointerDown={down}
+      onPointerMove={move}
+      onPointerUp={() => (last.current = null)}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 40 : 10
+        if (e.key === (axis === 'x' ? 'ArrowLeft' : 'ArrowUp')) onDrag(-step)
+        else if (e.key === (axis === 'x' ? 'ArrowRight' : 'ArrowDown')) onDrag(step)
+        else return
+        e.preventDefault()
+        e.stopPropagation()
+      }}
+    />
+  )
 }
 
-function seconds(ms: number | null): string {
-  return ms === null ? '—' : `${(ms / 1000).toFixed(1)} s`
+function Toasts() {
+  const c = useController()
+  const toasts = useUi((u) => u.toasts)
+  return (
+    <div className="toasts" aria-live="polite">
+      {toasts.map((t) => (
+        <div key={t.id} className={`toast ${t.kind}`} role={t.kind === 'error' ? 'alert' : 'status'} data-testid={`toast-${t.kind}`}>
+          <span>{t.text}</span>
+          <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => c.dismissToast(t.id)}>
+            <CloseIcon />
+          </button>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function SyncBanner() {
+  const c = useController()
+  const error = useSession((s) => s.syncError)
+  const canUndo = useSession((s) => s.canUndo)
+  if (error === null) return null
+  return (
+    <div className="sync-banner" role="alert" data-testid="sync-error">
+      <strong>The last change was not applied to the running show.</strong>
+      <span>{error}</span>
+      {canUndo && (
+        <button type="button" onClick={() => c.undo()}>
+          Undo that change
+        </button>
+      )}
+      <button type="button" onClick={() => void c.session.flush()}>
+        Try again
+      </button>
+      <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => c.session.dismissSyncError()}>
+        <CloseIcon />
+      </button>
+    </div>
+  )
+}
+
+function ConfirmDialog() {
+  const c = useController()
+  const req = useUi((u) => u.confirm)
+  if (!req) return null
+  return (
+    <Dialog
+      title={req.title}
+      onClose={() => c.closeConfirm()}
+      className="confirm"
+      testId="confirm"
+      footer={
+        <>
+          <button type="button" onClick={() => c.closeConfirm()} autoFocus>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className={req.danger ? 'danger' : 'primary-soft'}
+            data-testid="confirm-ok"
+            onClick={() => {
+              c.closeConfirm()
+              req.onConfirm()
+            }}
+          >
+            {req.confirmLabel}
+          </button>
+        </>
+      }
+    >
+      <p>{req.body}</p>
+    </Dialog>
+  )
+}
+
+function ShortcutsDialog() {
+  const c = useController()
+  return (
+    <Dialog title="Keyboard shortcuts" onClose={() => c.closeDialog()} className="shortcuts" testId="shortcuts">
+      <dl className="shortcut-list">
+        {SHORTCUTS.map(([keys, what]) => (
+          <div key={keys}>
+            <dt>
+              <kbd>{keys}</kbd>
+            </dt>
+            <dd>{what}</dd>
+          </div>
+        ))}
+      </dl>
+    </Dialog>
+  )
 }
 
 export function App() {
-  const [state, setState] = useState<ShowState | null>(null)
-  const [status, setStatus] = useState<EngineStatus | null>(null)
-  const [selectedSceneId, setSelectedSceneId] = useState<string | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
+  const c = useController()
+  const mode = useUi((u) => u.mode)
+  const dialog = useUi((u) => u.dialog)
+  const layout = useUi((u) => u.layout)
 
   useEffect(() => {
-    const offShow = window.cue.on('show.changed', setState)
-    const offDirty = window.cue.on('show.dirty', ({ dirty }) => setState((s) => (s ? { ...s, dirty } : s)))
-    const offStatus = window.cue.on('engine.status', setStatus)
-    window.cue.invoke('show.get').then(setState, (err: unknown) => setMessage(String(err)))
-    window.cue.invoke('transport.status').then(setStatus, (err: unknown) => setMessage(String(err)))
-    return () => {
-      offShow()
-      offDirty()
-      offStatus()
-    }
-  }, [])
+    const onKey = (e: KeyboardEvent) => handleShortcut(c, e)
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [c])
 
-  const playhead = status?.playhead ?? null
-  const scenes = state?.show.scenes ?? []
-  const sceneId = selectedSceneId ?? playhead?.sceneId ?? scenes[0]?.id ?? null
-  const scene = scenes.find((s) => s.id === sceneId) ?? null
-  const cueName = (id: string | null) => {
-    if (id === null) return 'end of scene'
-    for (const s of scenes) for (const c of s.cues) if (c.id === id) return `${c.number} ${c.name}`.trim()
-    return id
-  }
-  const run = (p: Promise<unknown>) => p.catch((err: unknown) => setMessage(String(err)))
+  // Never lose an edit on close: flush when the pointer heads for the title bar or the window loses
+  // focus, and hold the close once if something is still pending.
+  useEffect(() => {
+    const flush = () => void c.session.flush()
+    const beforeUnload = (e: BeforeUnloadEvent) => {
+      if (!c.session.hasUnsent()) return
+      e.preventDefault()
+      e.returnValue = ''
+      void c.session.flush().then(() => window.close())
+    }
+    document.documentElement.addEventListener('mouseleave', flush)
+    window.addEventListener('blur', flush)
+    window.addEventListener('beforeunload', beforeUnload)
+    return () => {
+      document.documentElement.removeEventListener('mouseleave', flush)
+      window.removeEventListener('blur', flush)
+      window.removeEventListener('beforeunload', beforeUnload)
+    }
+  }, [c])
+
+  const clampW = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v))
+  const sidebar = clampW(layout.sidebar, 150, 340)
+  const inspector = clampW(layout.inspector, 320, 720)
+  // The inspector gives way on narrow windows so the cue list always keeps ~470 px.
+  const inspectorCol = `max(320px, min(${inspector}px, calc(100vw - ${sidebar + 482}px)))`
+  const edit = mode === 'edit'
 
   return (
-    <div className="app">
-      <header>
-        <h1 data-testid="show-name">{state?.show.name || 'Untitled show'}</h1>
-        <span className="file">
-          {state?.filePath ? basename(state.filePath) : 'not saved'}
-          {state?.dirty ? ' • edited' : ''}
-        </span>
-        <span className="spacer" />
-        <button onClick={() => run(window.cue.invoke('show.new'))}>New</button>
-        <button onClick={() => run(window.cue.invoke('show.open').then((r) => !r.ok && !r.canceled && setMessage(r.error)))}>Open…</button>
-        <button onClick={() => run(window.cue.invoke('show.save').then((r) => !r.ok && !r.canceled && setMessage(r.error)))}>Save</button>
-      </header>
-
-      {message !== null && (
-        <div className="message" role="alert" onClick={() => setMessage(null)}>
-          {message}
-        </div>
-      )}
-
-      <section className="transport">
-        <button className="go" data-testid="go" onClick={() => run(window.cue.invoke('transport.go'))}>
-          GO
-        </button>
-        <div className="standby">
-          Standby: <strong data-testid="playhead">{playhead ? cueName(playhead.cueId) : 'nothing'}</strong>
-        </div>
-        <button data-testid="stop-all" onClick={() => run(window.cue.invoke('transport.stopAll'))}>
-          Stop all
-        </button>
-        <button data-testid="panic" className="panic" onClick={() => run(window.cue.invoke('transport.panic'))}>
-          Panic
-        </button>
-      </section>
-
-      <main>
-        <nav>
-          <h2>Scenes</h2>
-          {scenes.map((s) => (
-            <button
-              key={s.id}
-              data-testid="scene"
-              className={s.id === sceneId ? 'selected' : ''}
-              onClick={() => setSelectedSceneId(s.id)}
-            >
-              {s.name || 'Untitled scene'}
-            </button>
-          ))}
-        </nav>
-
-        <section className="cues">
-          <h2>{scene?.name ?? 'No scene'}</h2>
-          <table>
-            <thead>
-              <tr>
-                <th />
-                <th>#</th>
-                <th>Name</th>
-                <th>Type</th>
-                <th>Start</th>
-                <th>Pre-wait</th>
-                <th>Fades</th>
-                <th>Release</th>
-              </tr>
-            </thead>
-            <tbody>
-              {scene?.cues.map((c) => {
-                const standby = playhead?.cueId === c.id
-                return (
-                  <tr
-                    key={c.id}
-                    data-testid="cue-row"
-                    data-standby={standby ? 'true' : 'false'}
-                    className={`${standby ? 'standby' : ''} ${c.enabled ? '' : 'disabled'}`}
-                    onDoubleClick={() => run(window.cue.invoke('transport.fire', { cueId: c.id }))}
-                    onClick={() => run(window.cue.invoke('transport.setPlayhead', { cueId: c.id }))}
-                  >
-                    <td>{standby ? '▶' : ''}</td>
-                    <td>{c.number}</td>
-                    <td>{c.name}</td>
-                    <td>{c.type}</td>
-                    <td>{c.start.trigger}</td>
-                    <td>{seconds(c.timing.preWaitMs)}</td>
-                    <td>
-                      {seconds(c.timing.fadeInMs)} / {seconds(c.timing.fadeOutMs)}
-                    </td>
-                    <td>{c.release.on}</td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </section>
-
-        <aside>
-          <h2>Active</h2>
-          {status?.instances.length === 0 && <p className="empty">Nothing running</p>}
-          {status?.instances.map((i) => (
-            <div
-              key={i.instanceId}
-              className={`instance ${i.state}`}
-              data-testid="instance"
-              data-cue-id={i.cueId}
-              data-state={i.state}
-              data-level={i.level.toFixed(3)}
-              data-elapsed={Math.round(i.elapsedMs)}
-            >
-              <div className="row">
-                <strong>{i.name}</strong>
-                <span>{i.state}</span>
-              </div>
-              <div className="meter">
-                <div style={{ width: `${Math.round(i.level * 100)}%` }} />
-              </div>
-              <div className="row small">
-                <span>{seconds(i.elapsedMs)}</span>
-                <span data-testid="remaining">{i.remainingMs === null ? 'no end' : `${seconds(i.remainingMs)} left`}</span>
-                <button onClick={() => run(window.cue.invoke('transport.release', { instanceId: i.instanceId }))}>Release</button>
-                <button onClick={() => run(window.cue.invoke('transport.stop', { instanceId: i.instanceId }))}>Stop</button>
-              </div>
-            </div>
-          ))}
-          {(status?.errors.length ?? 0) > 0 && <h2>Errors</h2>}
-          {status?.errors.map((e) => (
-            <div key={e.instanceId} className="error" data-testid="engine-error">
-              {e.name}: {e.message}
-            </div>
-          ))}
-          {(state?.problems.length ?? 0) > 0 && <h2>Problems</h2>}
-          {state?.problems.map((p, n) => (
-            <div key={n} className="problem">
-              {p.cueId ? `${cueName(p.cueId)}: ` : ''}
-              {p.message}
-            </div>
-          ))}
-        </aside>
-      </main>
+    <div className={`app mode-${mode}`} data-mode={mode}>
+      <FileBar />
+      <TransportBar />
+      <SyncBanner />
+      <div
+        className="workspace"
+        style={{ gridTemplateColumns: edit ? `${sidebar}px 6px minmax(0, 1fr) 6px ${inspectorCol}` : `${sidebar}px 6px minmax(0, 1fr) 6px minmax(360px, 34%)` }}
+      >
+        <SceneSidebar />
+        <Splitter axis="x" label="Resize scenes" value={sidebar} min={150} max={340} onDrag={(d) => c.setLayout({ sidebar: clampW(sidebar + d, 150, 340) })} />
+        {edit ? (
+          <div className="center" style={{ gridTemplateRows: `minmax(0, 1fr) 6px ${clampW(layout.dock, 90, 480)}px` }}>
+            <CueList />
+            <Splitter axis="y" label="Resize running cues" value={layout.dock} min={90} max={480} onDrag={(d) => c.setLayout({ dock: clampW(layout.dock - d, 90, 480) })} />
+            <ActivePanel />
+          </div>
+        ) : (
+          <div className="center">
+            <CueList />
+          </div>
+        )}
+        {edit ? (
+          <Splitter axis="x" label="Resize inspector" value={inspector} min={320} max={720} onDrag={(d) => c.setLayout({ inspector: clampW(inspector - d, 320, 720) })} />
+        ) : (
+          <div className="splitter-gap" />
+        )}
+        {edit ? <Inspector /> : <ActivePanel />}
+      </div>
+      <Toasts />
+      {dialog === 'setup' && <SetupDialog />}
+      {dialog === 'monitor' && <LightMonitor />}
+      {dialog === 'shortcuts' && <ShortcutsDialog />}
+      <ConfirmDialog />
     </div>
   )
 }

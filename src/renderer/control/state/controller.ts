@@ -1,0 +1,517 @@
+// Everything the operator can do, in one place: transport, file actions, edits and selection.
+// Components call these; they never talk to window.cue or the session directly for actions.
+
+import type { EngineStatus } from '../../../shared/engine'
+import type { CueApi, ShowState } from '../../../shared/ipc'
+import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
+import { copyCues, pasteCues } from '../model/clipboard'
+import { cueLabel } from '../model/describe'
+import * as E from '../model/edits'
+import { createFrameFeed, type FrameFeed } from './frames'
+import { ShowSession } from './session'
+import type { Store } from './store'
+import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type Mode, type StatusState, type UiState } from './ui'
+
+function message(err: unknown): string {
+  return err instanceof Error ? err.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : String(err)
+}
+
+export class Controller {
+  readonly session: ShowSession
+  readonly ui: Store<UiState> = createUiStore()
+  readonly status: Store<StatusState> = createStatusStore()
+  private toastSeq = 0
+  private clipboard: string | null = null
+  private lastPlayheadScene: string | null = null
+  private masterTimer: ReturnType<typeof setTimeout> | null = null
+  private masterPending: number | null = null
+
+  readonly frames: FrameFeed
+
+  constructor(
+    readonly api: CueApi,
+    initial: ShowState,
+  ) {
+    this.frames = createFrameFeed(api)
+    this.session = new ShowSession(initial, { replace: (show) => api.invoke('show.replace', show) })
+    this.ui.set((u) => ({ ...u, sceneId: initial.show.scenes[0]?.id ?? null }))
+  }
+
+  /** Wire main's events. Returns an unsubscribe. */
+  connect(): () => void {
+    const offs = [
+      this.api.on('show.changed', (state) => {
+        const generation = this.session.generation
+        this.session.onShowChanged(state)
+        if (this.session.generation !== generation) this.afterReset()
+      }),
+      this.api.on('show.dirty', ({ dirty }) => this.session.onDirty(dirty)),
+      this.api.on('engine.status', (s) => this.onStatus(s)),
+    ]
+    this.api.invoke('transport.status').then(
+      (s) => this.onStatus(s),
+      (err: unknown) => this.error(`Could not read the engine status: ${message(err)}`),
+    )
+    return () => offs.forEach((off) => off())
+  }
+
+  private afterReset(): void {
+    const show = this.session.show
+    const playScene = this.status.get().status?.playhead?.sceneId ?? null
+    const sceneId = show.scenes.some((s) => s.id === playScene) ? playScene : (show.scenes[0]?.id ?? null)
+    this.ui.set((u) => ({ ...u, sceneId, selection: [], anchor: null, focus: null }))
+  }
+
+  private onStatus(status: EngineStatus): void {
+    const prev = this.status.get().status
+    this.status.set(indexStatus(status))
+    const scene = status.playhead?.sceneId ?? null
+    if (scene !== null && scene !== this.lastPlayheadScene) {
+      // Follow standby into a new scene when the operator was looking where standby was, or always in Show mode.
+      const u = this.ui.get()
+      if (u.mode === 'show' || u.sceneId === this.lastPlayheadScene || u.sceneId === null || prev === null) {
+        this.ui.set((x) => ({ ...x, sceneId: scene }))
+      }
+    }
+    this.lastPlayheadScene = scene
+  }
+
+  // ---------- messages ----------
+
+  /** A short message in the corner. Identical messages already showing are not repeated. */
+  toast(text: string, kind: 'info' | 'error' = 'info'): void {
+    if (this.ui.get().toasts.some((t) => t.text === text)) return
+    const id = ++this.toastSeq
+    this.ui.set((u) => ({ ...u, toasts: [...u.toasts.slice(-3), { id, kind, text }] }))
+    setTimeout(() => this.dismissToast(id), kind === 'info' ? 5_000 : 12_000)
+  }
+
+  error(text: string): void {
+    this.toast(text, 'error')
+  }
+
+  dismissToast(id: number): void {
+    this.ui.set((u) => ({ ...u, toasts: u.toasts.filter((t) => t.id !== id) }))
+  }
+
+  dismissEngineError(key: string): void {
+    this.ui.set((u) => ({ ...u, dismissedErrors: [...u.dismissedErrors.slice(-50), key] }))
+  }
+
+  ask(req: ConfirmRequest): void {
+    this.ui.set((u) => ({ ...u, confirm: req }))
+  }
+
+  closeConfirm(): void {
+    this.ui.set((u) => ({ ...u, confirm: null }))
+  }
+
+  private run(p: Promise<unknown>, what: string): Promise<void> {
+    return p.then(
+      () => undefined,
+      (err: unknown) => this.error(`${what}: ${message(err)}`),
+    )
+  }
+
+  // ---------- transport ----------
+
+  async go(): Promise<void> {
+    await this.session.flush()
+    await this.run(this.api.invoke('transport.go'), 'GO failed')
+  }
+
+  async fire(cueId: string): Promise<void> {
+    await this.session.flush()
+    await this.run(this.api.invoke('transport.fire', { cueId }), 'Could not fire the cue')
+  }
+
+  async setStandby(cueId: string | null): Promise<void> {
+    await this.session.flush()
+    await this.run(this.api.invoke('transport.setPlayhead', { cueId }), 'Could not set standby')
+  }
+
+  fadeAll(): Promise<void> {
+    return this.run(this.api.invoke('transport.stopAll'), 'Fade all out failed')
+  }
+
+  panic(): Promise<void> {
+    return this.run(this.api.invoke('transport.panic'), 'Panic cut failed')
+  }
+
+  release(instanceId: string): Promise<void> {
+    return this.run(this.api.invoke('transport.release', { instanceId }), 'Could not fade the cue out')
+  }
+
+  stop(instanceId: string): Promise<void> {
+    return this.run(this.api.invoke('transport.stop', { instanceId }), 'Could not cut the cue')
+  }
+
+  /** Light master, throttled to ~30 updates a second while a fader is dragged. */
+  setLightMaster(level: number): void {
+    this.masterPending = level
+    if (this.masterTimer !== null) return
+    const sendNow = () => {
+      const v = this.masterPending
+      this.masterPending = null
+      if (v === null) {
+        this.masterTimer = null
+        return
+      }
+      void this.run(this.api.invoke('transport.setLightMaster', { level: v }), 'Could not set the light master')
+      this.masterTimer = setTimeout(sendNow, 33)
+    }
+    sendNow()
+  }
+
+  setBlackout(on: boolean): Promise<void> {
+    return this.run(this.api.invoke('transport.setBlackout', { on }), 'Could not switch blackout')
+  }
+
+  // ---------- file ----------
+
+  async newShow(): Promise<void> {
+    await this.session.fileAction('new', () => this.api.invoke('show.new')).then(
+      () => undefined,
+      (err: unknown) => this.error(`Could not start a new show: ${message(err)}`),
+    )
+  }
+
+  async openShow(): Promise<void> {
+    try {
+      const r = await this.session.fileAction('open', () => this.api.invoke('show.open'))
+      if (!r.ok && !r.canceled) this.error(`Could not open the show: ${r.error}`)
+    } catch (err) {
+      this.error(`Could not open the show: ${message(err)}`)
+    }
+  }
+
+  async save(as = false): Promise<void> {
+    try {
+      const r = await this.session.fileAction('save', () => this.api.invoke(as ? 'show.saveAs' : 'show.save'))
+      if (r.ok) this.toast('Saved')
+      else if (!r.canceled) this.error(`Could not save: ${r.error}`)
+    } catch (err) {
+      this.error(`Could not save: ${message(err)}`)
+    }
+  }
+
+  // ---------- mode, layout ----------
+
+  setMode(mode: Mode): void {
+    this.ui.set((u) => ({ ...u, mode, dialog: mode === 'show' && u.dialog === 'setup' ? null : u.dialog, renamingSceneId: null }))
+  }
+
+  get editable(): boolean {
+    return this.ui.get().mode === 'edit'
+  }
+
+  /** Run an edit only in Edit mode. */
+  private edit(fn: (show: Show) => Show, key?: string): boolean {
+    if (!this.editable) {
+      this.toast('Show mode is on: switch to Edit to change the show.')
+      return false
+    }
+    return this.session.edit(fn, key)
+  }
+
+  /** Edits from inspector fields and setup. `key` merges quick repeats (fader drags) into one undo step. */
+  change(fn: (show: Show) => Show, key?: string): boolean {
+    return this.edit(fn, key)
+  }
+
+  setLayout(patch: Partial<Layout>): void {
+    this.ui.set((u) => ({ ...u, layout: { ...u.layout, ...patch } }))
+    saveLayout(this.ui.get().layout)
+  }
+
+  openDialog(dialog: UiState['dialog'], setupTab?: UiState['setupTab']): void {
+    if (dialog === 'setup' && !this.editable) {
+      this.toast('Show mode is on: switch to Edit to change the setup.')
+      return
+    }
+    this.ui.set((u) => ({ ...u, dialog, setupTab: setupTab ?? u.setupTab }))
+  }
+
+  closeDialog(): void {
+    this.ui.set((u) => ({ ...u, dialog: null }))
+  }
+
+  undo(): void {
+    if (!this.editable) return
+    if (this.session.undo()) this.pruneSelection()
+  }
+
+  redo(): void {
+    if (!this.editable) return
+    if (this.session.redo()) this.pruneSelection()
+  }
+
+  private pruneSelection(): void {
+    const show = this.session.show
+    const exists = new Set(show.scenes.flatMap((s) => s.cues.map((c) => c.id)))
+    this.ui.set((u) => {
+      const selection = u.selection.filter((id) => exists.has(id))
+      const sceneId = show.scenes.some((s) => s.id === u.sceneId) ? u.sceneId : (show.scenes[0]?.id ?? null)
+      return {
+        ...u,
+        sceneId,
+        selection,
+        focus: u.focus !== null && exists.has(u.focus) ? u.focus : (selection[selection.length - 1] ?? null),
+        anchor: u.anchor !== null && exists.has(u.anchor) ? u.anchor : null,
+      }
+    })
+  }
+
+  // ---------- scenes ----------
+
+  get scene(): Scene | null {
+    const id = this.ui.get().sceneId
+    return this.session.show.scenes.find((s) => s.id === id) ?? null
+  }
+
+  selectScene(sceneId: string): void {
+    this.ui.set((u) => (u.sceneId === sceneId ? u : { ...u, sceneId, selection: [], anchor: null, focus: null }))
+  }
+
+  addScene(): void {
+    const show = this.session.show
+    const at = show.scenes.findIndex((s) => s.id === this.ui.get().sceneId)
+    let created: Scene | null = null
+    if (
+      this.edit((s) => {
+        const r = E.addScene(s, at < 0 ? s.scenes.length - 1 : at)
+        created = r.scene
+        return r.show
+      })
+    ) {
+      const scene = created as Scene | null
+      if (scene) this.ui.set((u) => ({ ...u, sceneId: scene.id, selection: [], focus: null, anchor: null, renamingSceneId: scene.id }))
+    }
+  }
+
+  renameScene(sceneId: string, name: string): void {
+    this.edit((s) => E.updateScene(s, sceneId, { name }))
+    this.ui.set((u) => ({ ...u, renamingSceneId: null }))
+  }
+
+  startRename(sceneId: string | null): void {
+    if (sceneId !== null && !this.editable) return
+    this.ui.set((u) => ({ ...u, renamingSceneId: sceneId }))
+  }
+
+  setSceneColor(sceneId: string, color: string | null): void {
+    this.edit((s) => E.updateScene(s, sceneId, { color }), `scene-color:${sceneId}`)
+  }
+
+  setSceneNotes(sceneId: string, notes: string): void {
+    this.edit((s) => E.updateScene(s, sceneId, { notes }), `scene-notes:${sceneId}`)
+  }
+
+  moveScene(sceneId: string, toIndex: number): void {
+    this.edit((s) => E.moveScene(s, sceneId, toIndex))
+  }
+
+  deleteScene(sceneId: string): void {
+    if (!this.editable) return
+    const scene = this.session.show.scenes.find((s) => s.id === sceneId)
+    if (!scene) return
+    const n = scene.cues.length
+    this.ask({
+      title: `Delete scene “${scene.name || 'Untitled scene'}”?`,
+      body: n === 0 ? 'The scene is empty.' : `Its ${n} cue${n === 1 ? '' : 's'} will be deleted with it. You can undo this.`,
+      confirmLabel: 'Delete scene',
+      danger: true,
+      onConfirm: () => {
+        const idx = this.session.show.scenes.findIndex((s) => s.id === sceneId)
+        if (this.edit((s) => E.deleteScene(s, sceneId))) {
+          const scenes = this.session.show.scenes
+          const next = scenes[Math.min(idx, scenes.length - 1)]?.id ?? null
+          this.ui.set((u) => ({ ...u, sceneId: u.sceneId === sceneId ? next : u.sceneId, selection: [], focus: null, anchor: null }))
+        }
+      },
+    })
+  }
+
+  // ---------- selection ----------
+
+  select(cueId: string, opts: { extend?: boolean; toggle?: boolean } = {}): void {
+    const scene = this.scene
+    this.ui.set((u) => {
+      if (opts.toggle) {
+        const has = u.selection.includes(cueId)
+        const selection = has ? u.selection.filter((id) => id !== cueId) : [...u.selection, cueId]
+        return { ...u, selection, anchor: cueId, focus: has ? (selection[selection.length - 1] ?? null) : cueId }
+      }
+      if (opts.extend && u.anchor !== null && scene) {
+        const a = scene.cues.findIndex((c) => c.id === u.anchor)
+        const b = scene.cues.findIndex((c) => c.id === cueId)
+        if (a >= 0 && b >= 0) {
+          const [lo, hi] = a < b ? [a, b] : [b, a]
+          return { ...u, selection: scene.cues.slice(lo, hi + 1).map((c) => c.id), focus: cueId }
+        }
+      }
+      return { ...u, selection: [cueId], anchor: cueId, focus: cueId }
+    })
+  }
+
+  selectAll(): void {
+    const scene = this.scene
+    if (!scene) return
+    this.ui.set((u) => ({ ...u, selection: scene.cues.map((c) => c.id), focus: u.focus ?? scene.cues[0]?.id ?? null }))
+  }
+
+  clearSelection(): void {
+    this.ui.set((u) => ({ ...u, selection: [], focus: null, anchor: null }))
+  }
+
+  /** Arrow-key movement in the cue list. */
+  moveFocus(delta: number, extend: boolean): void {
+    const scene = this.scene
+    if (!scene || scene.cues.length === 0) return
+    const u = this.ui.get()
+    const cur = scene.cues.findIndex((c) => c.id === u.focus)
+    const next = cur < 0 ? (delta > 0 ? 0 : scene.cues.length - 1) : Math.max(0, Math.min(scene.cues.length - 1, cur + delta))
+    const id = (scene.cues[next] as Cue).id
+    this.select(id, { extend })
+  }
+
+  /** Selected ids that still exist, in show order. */
+  selectedIds(): string[] {
+    return E.inShowOrder(this.session.show, this.ui.get().selection)
+  }
+
+  // ---------- cues ----------
+
+  addCue(type: CueType): void {
+    const scene = this.scene
+    if (!scene) {
+      this.toast('Add a scene first.')
+      return
+    }
+    const sel = this.selectedIds()
+    const lastSel = sel[sel.length - 1]
+    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) : -1
+    let cue: Cue | null = null
+    const ok = this.edit((s) => {
+      const r = E.addCue(s, type, { sceneId: scene.id, index: at >= 0 ? at + 1 : scene.cues.length })
+      cue = r.cue
+      return r.show
+    })
+    const added = cue as Cue | null
+    if (!ok || added === null) return
+    const id = added.id
+    this.ui.set((u) => ({ ...u, selection: [id], anchor: id, focus: id }))
+    if (type === 'audio' || type === 'video') void this.pickMedia(id, type === 'audio' ? 'audio' : 'video', true)
+  }
+
+  /** Ask main for a media file and attach it. Fails gently while no picker is available. */
+  async pickMedia(cueId: string, kind: MediaKind, justAdded = false): Promise<void> {
+    let ref: MediaRef | null
+    try {
+      ref = await this.api.invoke('media.pick', { kind })
+    } catch (err) {
+      this.toast(
+        `${justAdded ? 'Cue added without a file: ' : ''}the file picker is not available yet (${message(err)}). Reuse a file already in this show from the inspector.`,
+      )
+      return
+    }
+    if (ref === null) return
+    this.setMedia(cueId, ref)
+  }
+
+  setMedia(cueId: string, ref: MediaRef): void {
+    this.edit((s) =>
+      E.updateCue(s, cueId, (c) => {
+        if (c.type === 'light') return c
+        const fileName = ref.path.split(/[\\/]/).pop() ?? ''
+        const untitled = c.name === 'Audio cue' || c.name === 'Video cue' || c.name === ''
+        const name = untitled ? fileName.replace(/\.[^.]+$/, '') || c.name : c.name
+        return { ...c, media: ref, name }
+      }),
+    )
+  }
+
+  deleteSelection(): void {
+    const ids = this.selectedIds()
+    if (ids.length === 0 || !this.editable) return
+    const scene = this.scene
+    const firstIdx = scene ? scene.cues.findIndex((c) => c.id === ids[0]) : -1
+    if (this.edit((s) => E.removeCues(s, ids))) {
+      const after = this.scene?.cues ?? []
+      const next = after[Math.min(Math.max(0, firstIdx), after.length - 1)]?.id ?? null
+      this.ui.set((u) => ({ ...u, selection: next ? [next] : [], focus: next, anchor: next }))
+      this.toast(`Deleted ${ids.length === 1 ? 'a cue' : `${ids.length} cues`}. Undo brings ${ids.length === 1 ? 'it' : 'them'} back.`)
+    }
+  }
+
+  duplicateSelection(): void {
+    const ids = this.selectedIds()
+    if (ids.length === 0) return
+    let created: string[] = []
+    if (
+      this.edit((s) => {
+        const r = E.duplicateCues(s, ids)
+        created = r.ids
+        return r.show
+      })
+    ) {
+      this.ui.set((u) => ({ ...u, selection: created, focus: created[created.length - 1] ?? null, anchor: created[0] ?? null }))
+    }
+  }
+
+  copySelection(cut = false): void {
+    const text = copyCues(this.session.show, this.selectedIds())
+    if (text === null) return
+    this.clipboard = text
+    navigator.clipboard?.writeText(text).catch(() => {
+      // The in-app clipboard still has it; the system clipboard is a bonus.
+      this.clipboard = text
+    })
+    if (cut) this.deleteSelection()
+    else this.toast(`Copied ${this.selectedIds().length === 1 ? 'a cue' : `${this.selectedIds().length} cues`}`)
+  }
+
+  paste(): void {
+    const scene = this.scene
+    if (!scene || this.clipboard === null) {
+      if (this.clipboard === null) this.toast('Nothing to paste: copy cues first.')
+      return
+    }
+    const sel = this.selectedIds()
+    const lastSel = sel[sel.length - 1]
+    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) + 1 : scene.cues.length
+    const text = this.clipboard
+    let ids: string[] = []
+    if (
+      this.edit((s) => {
+        const r = pasteCues(s, text, scene.id, at)
+        if (r === null) return s
+        ids = r.ids
+        return r.show
+      })
+    ) {
+      this.ui.set((u) => ({ ...u, selection: ids, focus: ids[ids.length - 1] ?? null, anchor: ids[0] ?? null }))
+    }
+  }
+
+  toggleEnabledSelection(): void {
+    const ids = this.selectedIds()
+    if (ids.length > 0) this.edit((s) => E.toggleEnabled(s, ids))
+  }
+
+  moveCues(ids: string[], sceneId: string, index: number): void {
+    if (this.edit((s) => E.moveCues(s, ids, sceneId, index))) {
+      const moved = E.inShowOrder(this.session.show, ids)
+      if (this.ui.get().sceneId !== sceneId && moved.length > 0) {
+        const scene = this.session.show.scenes.find((s) => s.id === sceneId)
+        this.toast(`Moved ${moved.length === 1 ? 'a cue' : `${moved.length} cues`} to “${scene?.name ?? ''}”`)
+        this.ui.set((u) => ({ ...u, selection: u.selection.filter((id) => !moved.includes(id)) }))
+      }
+    }
+  }
+
+  describeCue(cueId: string): string {
+    const c = E.findCue(this.session.show, cueId)
+    return c ? cueLabel(c) : 'a deleted cue'
+  }
+}

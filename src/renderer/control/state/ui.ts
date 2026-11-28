@@ -1,0 +1,134 @@
+// UI-only state: mode, which scene is shown, cue selection, dialogs, messages, panel sizes.
+
+import type { EngineStatus, InstanceStatus } from '../../../shared/engine'
+import { createStore } from './store'
+
+export type Mode = 'edit' | 'show'
+export type SetupTab = 'outputs' | 'fixtures' | 'profiles' | 'video' | 'show'
+
+export interface Toast {
+  id: number
+  kind: 'info' | 'error'
+  text: string
+}
+
+export interface ConfirmRequest {
+  title: string
+  body: string
+  confirmLabel: string
+  danger?: boolean
+  onConfirm: () => void
+}
+
+export interface Layout {
+  sidebar: number
+  inspector: number
+  dock: number
+}
+
+export interface UiState {
+  mode: Mode
+  sceneId: string | null
+  /** Selected cue ids in the order they were selected. */
+  selection: string[]
+  /** Anchor for shift-extending and the row keyboard focus sits on. */
+  anchor: string | null
+  focus: string | null
+  dialog: null | 'setup' | 'monitor' | 'shortcuts'
+  setupTab: SetupTab
+  toasts: Toast[]
+  dismissedErrors: string[]
+  confirm: ConfirmRequest | null
+  layout: Layout
+  /** Scene whose name is being edited in the sidebar. */
+  renamingSceneId: string | null
+}
+
+export const DEFAULT_LAYOUT: Layout = { sidebar: 200, inspector: 400, dock: 170 }
+
+function loadLayout(): Layout {
+  try {
+    const raw = globalThis.localStorage?.getItem('cue-control.layout')
+    if (!raw) return DEFAULT_LAYOUT
+    const v = JSON.parse(raw) as Partial<Layout>
+    const n = (x: unknown, d: number) => (typeof x === 'number' && Number.isFinite(x) ? x : d)
+    return { sidebar: n(v.sidebar, DEFAULT_LAYOUT.sidebar), inspector: n(v.inspector, DEFAULT_LAYOUT.inspector), dock: n(v.dock, DEFAULT_LAYOUT.dock) }
+  } catch {
+    return DEFAULT_LAYOUT
+  }
+}
+
+export function saveLayout(layout: Layout): void {
+  try {
+    globalThis.localStorage?.setItem('cue-control.layout', JSON.stringify(layout))
+  } catch {
+    // Storage can be unavailable; panel sizes are only a convenience.
+    return
+  }
+}
+
+export function createUiStore() {
+  return createStore<UiState>({
+    mode: 'edit',
+    sceneId: null,
+    selection: [],
+    anchor: null,
+    focus: null,
+    dialog: null,
+    setupTab: 'outputs',
+    toasts: [],
+    dismissedErrors: [],
+    confirm: null,
+    layout: loadLayout(),
+    renamingSceneId: null,
+  })
+}
+
+// ---------- engine status ----------
+
+export interface StatusState {
+  status: EngineStatus | null
+  byCue: ReadonlyMap<string, InstanceStatus[]>
+  /** Scenes with at least one live instance. */
+  liveScenes: ReadonlySet<string>
+}
+
+const EMPTY: InstanceStatus[] = []
+
+export function indexStatus(status: EngineStatus | null): StatusState {
+  const byCue = new Map<string, InstanceStatus[]>()
+  const liveScenes = new Set<string>()
+  for (const i of status?.instances ?? []) {
+    const list = byCue.get(i.cueId)
+    if (list) list.push(i)
+    else byCue.set(i.cueId, [i])
+    liveScenes.add(i.sceneId)
+  }
+  return { status, byCue, liveScenes }
+}
+
+export function instancesOf(s: StatusState, cueId: string): InstanceStatus[] {
+  return s.byCue.get(cueId) ?? EMPTY
+}
+
+/** Equal when nothing a row shows would change (state, level to 1%, remaining to 0.1 s). */
+export function sameInstances(a: InstanceStatus[], b: InstanceStatus[]): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  return a.every((x, i) => {
+    const y = b[i] as InstanceStatus
+    return (
+      x.instanceId === y.instanceId &&
+      x.state === y.state &&
+      Math.round(x.level * 100) === Math.round(y.level * 100) &&
+      Math.round(x.elapsedMs / 100) === Math.round(y.elapsedMs / 100) &&
+      (x.remainingMs === null) === (y.remainingMs === null) &&
+      Math.round((x.remainingMs ?? 0) / 100) === Math.round((y.remainingMs ?? 0) / 100) &&
+      x.error === y.error
+    )
+  })
+}
+
+export function createStatusStore() {
+  return createStore<StatusState>(indexStatus(null))
+}
