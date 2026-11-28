@@ -162,8 +162,10 @@ export class ShowStore {
         this.show = written
         this.currentJson = json
       } else if (rebase) {
-        // Edits arrived meanwhile. Keep them (they stay dirty), but re-point their media paths.
-        this.show = rebaseMediaPaths(this.show, fromPath, target)
+        // The show changed meanwhile (edits, or an earlier queued Save As that already re-pointed
+        // it). Keep it, but re-point its media paths from where they are relative to now: the
+        // store's current file, not the path captured when this save was requested.
+        this.show = rebaseMediaPaths(this.show, this.filePath, target)
         this.currentJson = serializeShow(this.show)
       }
       this.filePath = target

@@ -33,7 +33,10 @@ type Part =
 
 interface FadeOut {
   startAt: number
+  /** The instance's level when this fade-out began. */
   from: number
+  /** Light only: the weight of the instance's floors (4.5) when this fade-out began. */
+  floorFrom: number
   ms: number
   curve: Curve
 }
@@ -117,13 +120,6 @@ function isStepStart(scene: Scene, index: number): boolean {
 
 function keysOf(i: Instance): string[] {
   return i.cue.type === 'light' ? [...i.owned] : [WHOLE]
-}
-
-/** Light instances are ordered by start, then by firing order. */
-function below(a: Instance, b: Instance): boolean {
-  const sa = a.startAt as number
-  const sb = b.startAt as number
-  return sa < sb || (sa === sb && a.seq < b.seq)
 }
 
 export function createEngine(initialShow: Show, options: EngineOptions): Engine {
@@ -286,7 +282,7 @@ class CueEngine implements Engine {
         if (!this.instances.has(a.id)) continue
         if (this.hasBaseKeys(a)) {
           if (!(a.fadeOut !== null && a.fadeOut.startAt + a.fadeOut.ms <= t + ms)) {
-            a.fadeOut = { startAt: t, from: this.baseLevel(a, t), ms, curve: a.cue.timing.fadeOutCurve }
+            this.setFadeOut(a, t, ms, a.cue.timing.fadeOutCurve)
             this.sendFadeOut(a, ms, a.cue.timing.fadeOutCurve, true)
             this.releaseHoldersUnder(a, null, t)
             this.changed()
@@ -330,14 +326,10 @@ class CueEngine implements Engine {
   lightFrame(nowMs: number): Map<string, FixtureState> {
     this.tick(nowMs)
     const t = Number.isFinite(this.cursor) ? Math.max(this.cursor, nowMs) : nowMs
-    const layers = [...this.instances.values()]
-      .filter((i) => i.cue.type === 'light' && i.startAt !== null && i.startAt <= t)
-      .sort((a, b) => (a.startAt as number) - (b.startAt as number) || a.seq - b.seq)
+    const layers = this.lightLayers(t)
     const out = new Map<string, FixtureState>()
     for (const fixture of this.show.lighting.fixtures) {
-      const stack: MixLayer[] = []
-      for (const layer of layers) this.pushLayers(stack, layer, fixture.id, t)
-      out.set(fixture.id, mixLayers(stack, this.lightMaster, this.blackout))
+      out.set(fixture.id, mixLayers(this.fixtureStack(layers, fixture.id, t), this.lightMaster, this.blackout))
     }
     return out
   }
@@ -809,17 +801,15 @@ class CueEngine implements Engine {
   private takeOverLights(c: Instance, t: number): void {
     if (c.cue.type !== 'light') return
     const victims = new Set<Instance>()
-    const older = this.snapshot().filter((a) => a !== c && a.cue.type === 'light' && a.startAt !== null && below(a, c))
+    // Exactly the layers the live frame has under C (start order, then firing order).
+    const layers = this.lightLayers(t)
+    const older = layers.slice(0, layers.indexOf(c))
     for (const f of Object.keys(c.cue.look)) {
       const losing = older.filter(
         (a) => a.owned.has(f) && (a.cue.id === c.cue.id || (a.cue.release.on === 'replaced' && a.fadeOut === null)),
       )
       if (losing.length === 0) continue
-      if (c.fadeInMs > 0) {
-        const stack: MixLayer[] = []
-        for (const a of older) this.pushLayers(stack, a, f, t)
-        c.floors.set(f, mixRaw(stack))
-      }
+      if (c.fadeInMs > 0) c.floors.set(f, mixRaw(this.fixtureStack(older, f, t)))
       for (const a of losing) {
         a.owned.delete(f)
         a.floors.delete(f)
@@ -834,6 +824,31 @@ class CueEngine implements Engine {
     }
   }
 
+  /** Started light instances at `t` in stacking order: start time, then firing order (4.6). */
+  private lightLayers(t: number): Instance[] {
+    return [...this.instances.values()]
+      .filter((i) => i.cue.type === 'light' && i.startAt !== null && i.startAt <= t)
+      .sort((a, b) => (a.startAt as number) - (b.startAt as number) || a.seq - b.seq)
+  }
+
+  /**
+   * The mix stack of fixture `f` at `t` for `layers` (already in stacking order). The live frame and
+   * every floor are built by this one function, so a floor is always exactly what was on stage.
+   */
+  private fixtureStack(layers: readonly Instance[], f: string, t: number): MixLayer[] {
+    const stack: MixLayer[] = []
+    for (const layer of layers) this.pushLayers(stack, layer, f, t)
+    return stack
+  }
+
+  /**
+   * Start (or restart, e.g. stopAll shortening a longer fade) the instance's own fade-out from where
+   * it is now: its level and its floors' weight both continue from their current values.
+   */
+  private setFadeOut(a: Instance, t: number, ms: number, curve: Curve): void {
+    a.fadeOut = { startAt: t, from: this.baseLevel(a, t), floorFrom: this.floorWeight(a, t), ms, curve }
+  }
+
   /** The layers instance `i` contributes to fixture `f` at `t`, bottom first: its floor, then its own look. */
   private pushLayers(stack: MixLayer[], i: Instance, f: string, t: number): void {
     if (i.cue.type !== 'light' || i.startAt === null || i.startAt > t) return
@@ -844,10 +859,14 @@ class CueEngine implements Engine {
     if (entry !== undefined) stack.push({ entry, weight: this.baseLevel(i, t) })
   }
 
-  /** A floor is held at 1 under its cue, and fades with the cue (its time and curve) if the cue leaves. */
+  /**
+   * A floor is held at 1 under its cue, and fades with the cue (its time and curve) if the cue
+   * leaves, continuing from the weight it had when the current fade-out began.
+   */
   private floorWeight(i: Instance, t: number): number {
-    if (i.fadeOut === null || t < i.fadeOut.startAt) return 1
-    return Math.max(0, fadeOutLevel(i.fadeOut.curve, 1, t - i.fadeOut.startAt, i.fadeOut.ms))
+    if (i.fadeOut === null) return 1
+    if (t < i.fadeOut.startAt) return i.fadeOut.floorFrom
+    return Math.max(0, fadeOutLevel(i.fadeOut.curve, i.fadeOut.floorFrom, t - i.fadeOut.startAt, i.fadeOut.ms))
   }
 
   /** Release = start the fade-out now over the cue's own fade-out (or cancel a pending pre-wait). */
@@ -870,7 +889,7 @@ class CueEngine implements Engine {
     }
     const base = this.hasBaseKeys(a) && a.fadeOut === null
     if (base) {
-      a.fadeOut = { startAt: t, from: this.baseLevel(a, t), ms, curve }
+      this.setFadeOut(a, t, ms, curve)
       touched = true
     }
     if (!touched) return

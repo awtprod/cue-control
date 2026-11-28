@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAudioCue, createShow } from '../../../src/shared/defaults'
-import { serializeShow } from '../../../src/shared/load'
+import { parseShowJson, serializeShow } from '../../../src/shared/load'
 import { SaveSupersededError, ShowStore } from '../../../src/main/show'
 
 let dir: string
@@ -208,5 +208,36 @@ describe('ShowStore', () => {
     await second
     expect(writes).toEqual(['One', 'Two'])
     expect(store.isDirty()).toBe(true) // 'Three' was never saved
+  })
+
+  it('two queued Save As into different folders: file and in-memory media paths both stay right, and the show is clean', async () => {
+    const { mkdir } = await import('node:fs/promises')
+    await mkdir(join(dir, 'sub'))
+    await mkdir(join(dir, 'other'))
+    const path = join(dir, 'p.cueshow')
+    await writeFile(path, serializeShow(withMedia('sub/m.wav')))
+    const gates: Array<() => void> = []
+    const store = new ShowStore(undefined, {
+      writeFile: async (target, data) => {
+        await new Promise<void>((r) => gates.push(r))
+        await writeFile(target, data)
+      },
+    })
+    await store.open(path)
+    const first = store.saveAs(join(dir, 'sub', 'q.cueshow'))
+    const second = store.saveAs(join(dir, 'other', 'r.cueshow'))
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await first
+    await vi.waitFor(() => expect(gates).toHaveLength(1))
+    gates.shift()?.()
+    await second
+    const mediaOf = (show: { scenes: Array<{ cues: Array<{ type: string; media?: { path: string } | null }> }> }) =>
+      show.scenes[0]?.cues[0]?.media?.path
+    expect(mediaOf(parseShowJson(await readFile(join(dir, 'sub', 'q.cueshow'), 'utf8')))).toBe('m.wav')
+    expect(mediaOf(parseShowJson(await readFile(join(dir, 'other', 'r.cueshow'), 'utf8')))).toBe(join(dir, 'sub', 'm.wav'))
+    expect(store.path()).toBe(join(dir, 'other', 'r.cueshow'))
+    expect(mediaOf(store.current())).toBe(join(dir, 'sub', 'm.wav'))
+    expect(store.isDirty()).toBe(false)
   })
 })

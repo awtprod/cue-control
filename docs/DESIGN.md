@@ -292,10 +292,14 @@ cue B starts and replaces cue A:
   instance of the same cue (a restart, 4.1). Everything underneath C on f at that instant (the
   replaced instances and any other layers below C, including frozen floors) collapses into one
   frozen **floor** value for f (intensity, colour and CCT as mixed), held directly under C. The
+  floor is computed by the same stacking and mixing as the live frame (4.6: start time, then firing
+  order), so it always equals what was on stage at that instant. The
   replaced instances lose f immediately; an instance left with no fixtures finishes (an empty look
   finishes at once). The floor is dropped when C's fade-in completes. If C is released (or faded
   by stopAll, or reaches its own natural fade-out) before reaching full, the floor fades out
-  together with C, over C's fade-out time and curve; if C is cut, the floor is cut. No floor is
+  together with C, over C's fade-out time and curve; if C is cut, the floor is cut. Whenever C's
+  fade-out is restarted (stopAll shortening a longer fade), the floor continues from its current
+  weight, exactly as C's own level continues from its current level. No floor is
   made when C replaces nothing on f or when C's fade-in is 0. Fixtures an older instance sets that
   C does not set are **unaffected**: it stays live on them, and releasing it later fades only the
   fixtures it still owns. A light cue therefore fades with its own `fadeOutMs` only through its
@@ -317,7 +321,9 @@ cue B starts and replaces cue A:
 - **Video overlays (layer >= 1) and audio.** A fades out over its own `fadeOutMs` from the moment B
   starts. These are true crossfades and may overlap freely.
 - Audio and video instances of the same launch (4.1) never replace each other.
-- Only started instances whose own envelope is not already fading out are replaced. A held video
+- Only started instances whose own envelope is not already fading out are replaced. The one
+  exception is a restart (4.1): a re-fired light cue takes over its earlier instance's fixtures even
+  while that instance is fading out. A held video
   reports state `fading-out`. Video holds chain: if B is itself replaced by C while A holds under
   B, A's hold moves to C (and A appears in C's `replaces`), and both go when C reaches full.
 
@@ -435,7 +441,9 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - `show.open` reads and validates the new file first. Only if that succeeds does main `stopAll()`
   the old show and then swap; a file that fails leaves the running show untouched. `show.new`
   likewise stops the old show just before swapping.
-- A save captures the show and the document generation when it is **requested**. A save still
+- A save captures the show and the document generation when it is **requested**. After writing,
+  in-memory media paths are re-pointed from the store's file path at that moment (which an earlier
+  queued Save As may already have changed), never from the path captured at request time. A save still
   writing when New or Open swaps in another show finishes writing the old show's file, but does
   not give the new show that path and does not mark it saved. A save still queued behind another
   when New or Open happens does not write at all; it fails with "Not saved: another show was
