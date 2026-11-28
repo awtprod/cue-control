@@ -465,6 +465,12 @@ legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 .media-file .missing { color: var(--danger); }
 .media-actions { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
 .media-actions .reuse { flex: 1; min-width: 150px; }
+/* A pick or re-read waiting on main: says so where the operator pressed. */
+.busy-note { color: var(--focus); }
+button:disabled:has(.busy-note) { opacity: 0.9; }
+.busy-note::before { content: ''; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--focus); animation: busy-pulse 1s ease-in-out infinite alternate; }
+@keyframes busy-pulse { from { opacity: 0.25; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .busy-note::before { animation: none; } }
 .volume { display: flex; gap: 10px; align-items: center; }
 .volume .slider { grid-template-columns: 100px minmax(80px, 1fr); }
 .mode-show .dialog.monitor { inset: auto auto 16px calc(var(--sidebar-w, 200px) + 16px); }

@@ -10,6 +10,7 @@ export const INVOKE_CHANNELS = [
   'show.save',
   'show.saveAs',
   'media.pick',
+  'media.reprobe',
   'transport.go',
   'transport.fire',
   'transport.setPlayhead',

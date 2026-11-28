@@ -3,6 +3,7 @@ import { createAudioCue, createShow, createVideoCue } from '../../../src/shared/
 import type { MediaCommand, MediaEvent } from '../../../src/shared/engine'
 import type { AudioCue, MediaRef, Show, VideoCue } from '../../../src/shared/schema'
 import type { DisplayGeometry } from '../../../src/main/media/placement'
+import { PROBE_ATTEMPT_MS } from '../../../src/main/media/probeQueue'
 import { AUDIO_KEY, LOAD_TIMEOUT_MS, MediaRouter, RECREATE_BASE_MS, UNRESPONSIVE_LIMIT_MS, outputKey } from '../../../src/main/media/router'
 import { FakeClock, FakeWindow, silentLogger } from './fakes'
 
@@ -375,7 +376,7 @@ describe('media router: loading, crashes and recovery', () => {
 describe('media router: probing', () => {
   it('sends a probe to the audio window (once it is ready) and resolves with its answer', async () => {
     router.start()
-    const pending = router.probe('cue-media://media/x', 'video', 5_000)
+    const pending = router.probe('cue-media://media/x', 'video')
     expect(win(AUDIO_KEY).probes).toEqual([])
     win(AUDIO_KEY).events.ready()
     const req = win(AUDIO_KEY).probes[0]
@@ -386,11 +387,43 @@ describe('media router: probing', () => {
     router.onProbeResult({ requestId: req!.requestId, durationMs: 1, width: null, height: null, error: null })
   })
 
-  it('times out to nulls', async () => {
+  it('a probe asked for before the media windows are even opened is queued, not dropped (the pick-at-launch bug)', async () => {
+    const pending = router.probe('cue-media://media/x', 'audio') // before start(): no audio window yet
+    clock.advance(500)
+    router.start()
+    clock.advance(500)
+    win(AUDIO_KEY).events.ready()
+    const req = win(AUDIO_KEY).probes[0]
+    expect(req).toBeDefined()
+    router.onProbeResult({ requestId: req!.requestId, durationMs: 3007, width: null, height: null, error: null })
+    await expect(pending).resolves.toMatchObject({ durationMs: 3007, error: null })
+  })
+
+  it('a probe sent to an audio window that then dies is sent again to its replacement (the pick-after-recreate bug)', async () => {
     router.start()
     readyAll()
-    const pending = router.probe('cue-media://media/x', 'audio', 1_000)
-    clock.advance(1_000)
+    const pending = router.probe('cue-media://media/x', 'audio')
+    const first = win(AUDIO_KEY)
+    expect(first.probes).toHaveLength(1)
+    first.events.gone('was closed') // the answer never comes
+    clock.advance(RECREATE_BASE_MS)
+    const second = win(AUDIO_KEY)
+    expect(second).not.toBe(first)
+    expect(second.probes).toHaveLength(0) // not before it is ready
+    second.events.ready()
+    expect(second.probes).toHaveLength(1)
+    router.onProbeResult({ requestId: second.probes[0]!.requestId, durationMs: 3007, width: null, height: null, error: null })
+    await expect(pending).resolves.toMatchObject({ durationMs: 3007 })
+  })
+
+  it('times out to nulls after one retry, bounded', async () => {
+    router.start()
+    readyAll()
+    const pending = router.probe('cue-media://media/x', 'audio')
+    clock.advance(PROBE_ATTEMPT_MS)
+    expect(win(AUDIO_KEY).probes).toHaveLength(2) // retried with a fresh request id
+    expect(win(AUDIO_KEY).probes[1]!.requestId).not.toBe(win(AUDIO_KEY).probes[0]!.requestId)
+    clock.advance(PROBE_ATTEMPT_MS)
     await expect(pending).resolves.toMatchObject({ durationMs: null, width: null, height: null, error: expect.stringContaining('timed out') })
     expect(clock.pending()).toBe(0)
   })

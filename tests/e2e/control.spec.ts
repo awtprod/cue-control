@@ -967,6 +967,69 @@ test('while cues run, File > New Show and closing ask the running-show question;
   expect(readFileSync(showPath, 'utf8')).toBe(before)
 })
 
+/** A copy of the demo whose House music was stored without its length (as an old, failed probe left it). */
+function demoWithUnknownLength(): string {
+  const file = tempDemo()
+  const show = JSON.parse(readFileSync(file, 'utf8')) as { scenes: Array<{ cues: Array<{ id: string; media?: { durationMs: number | null } }> }> }
+  for (const sc of show.scenes) for (const q of sc.cues) if (q.id === 'cue-house-music' && q.media) q.media.durationMs = null
+  writeFileSync(file, JSON.stringify(show, null, 2))
+  return file
+}
+
+test('"Read length again" reads an unknown length through media.reprobe, as one undo step', async () => {
+  const page = await launch(demoWithUnknownLength())
+  await row(page, 'House music').click()
+  await expect(page.getByTestId('media-length-unknown')).toBeVisible()
+  await expect(page.getByTestId('media-file')).toContainText('Audio, length unknown')
+  await page.getByTestId('audio-section').screenshot({ path: join(root, 'artifacts', 'control-media-reprobe.png') })
+  await page.getByTestId('reprobe').click()
+  // The file is read again by main (from the loaded show); the length comes back and the offer goes.
+  await expect(page.getByTestId('media-file')).toContainText('Audio, 3.01 s', { timeout: 20_000 })
+  await expect(page.getByTestId('reprobe')).toHaveCount(0)
+  await expect(page.getByTestId('media-busy')).toHaveCount(0)
+  await expect(page.getByTestId('unsaved')).toBeVisible()
+  // One undo step: undo brings back the unknown length (and the offer).
+  await page.getByTestId('undo').click()
+  await expect(page.getByTestId('media-file')).toContainText('Audio, length unknown')
+  await expect(page.getByTestId('reprobe')).toBeVisible()
+})
+
+test('a pick waiting on main shows "Reading the file…", ignores a second press, and GO still works', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  // The open dialog stays open until the test answers it, as a slow pick (dialog + up to 16 s probe) would.
+  await a.evaluate(({ dialog }) => {
+    const g = globalThis as { __picks?: number; __answer?: (p: string) => void }
+    g.__picks = 0
+    dialog.showOpenDialog = (() => {
+      g.__picks = (g.__picks ?? 0) + 1
+      return new Promise((resolve) => {
+        g.__answer = (p: string) => resolve({ canceled: false, filePaths: [p] })
+      })
+    })
+  })
+  const picks = () => a.evaluate(() => (globalThis as { __picks?: number }).__picks ?? 0)
+  await row(page, 'House music').click()
+  await page.getByTestId('choose-file').click()
+  await expect(page.getByTestId('choose-file')).toHaveText('Reading the file…')
+  await expect(page.getByTestId('choose-file')).toBeDisabled()
+  await page.getByTestId('audio-section').screenshot({ path: join(root, 'artifacts', 'control-media-busy.png') })
+  // A second press does nothing while the first is out (the controller also ignores it; see
+  // tests/unit/control/mediaBusy.test.ts).
+  await page.getByTestId('choose-file').click({ force: true })
+  await page.waitForTimeout(300)
+  expect(await picks()).toBe(1)
+  // The rest of the window works: GO runs the standby step.
+  await page.getByTestId('go').click()
+  await expect(instance(page, 'cue-house-music')).toHaveAttribute('data-state', 'running')
+  // The pick settles: the file is taken, the control works again.
+  await a.evaluate((_e, p) => (globalThis as { __answer?: (p: string) => void }).__answer?.(p), join(dir as string, 'media', 'tone.ogg'))
+  await expect(page.getByTestId('media-busy')).toHaveCount(0, { timeout: 20_000 })
+  await expect(page.getByTestId('choose-file')).toBeEnabled()
+  await expect(page.getByTestId('media-file')).toContainText('Audio, 3.01 s')
+  expect(await picks()).toBe(1)
+})
+
 test('keyboard inside Setup: Space never presses a button, Enter does (item 5); Esc over the monitor still fades all (item 6)', async () => {
   const page = await launch(tempDemo())
   await page.getByTestId('open-setup').click()

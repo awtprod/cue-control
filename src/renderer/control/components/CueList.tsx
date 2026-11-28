@@ -13,6 +13,7 @@ import { instancesOf, sameInstances } from '../state/ui'
 import { CUE_DRAG_TYPE, readDraggedCues } from './drag'
 import { MiniEnvelope } from './Envelope'
 import { FireButton } from './FireButton'
+import { ReadingTheFile } from './MediaFields'
 import { PlayIcon, StandbyIcon, TypeIcon, WarnIcon } from './icons'
 
 const ROW_H = { edit: 56, show: 68 } as const
@@ -204,11 +205,21 @@ function AddCueButtons({ big }: { big?: boolean }) {
   const c = useController()
   const types: CueType[] = ['audio', 'video', 'light']
   const key: Record<CueType, string> = { audio: '1', video: '2', light: '3' }
+  // Adding an audio or video cue picks and reads a file first (up to 16 s): one at a time.
+  const picking = useUi((u) => (Object.hasOwn(u.mediaBusy, 'add') ? (u.mediaBusy['add'] ?? null) : null))
   return (
-    <div className={`add-cues ${big ? 'big' : ''}`} role="group" aria-label="Add a cue">
+    <div className={`add-cues ${big ? 'big' : ''}`} role="group" aria-label="Add a cue" aria-busy={picking !== null}>
       {types.map((t) => (
-        <button key={t} type="button" className={`add-cue t-${t}`} onClick={() => c.addCue(t)} data-testid={big ? `add-${t}-empty` : `add-${t}`} title={`Add ${t === 'audio' ? 'an' : 'a'} ${t} cue (Ctrl+${key[t]})`}>
-          <TypeIcon type={t} size={16} /> {TYPE_LABEL[t]}
+        <button
+          key={t}
+          type="button"
+          className={`add-cue t-${t}`}
+          disabled={picking !== null && t !== 'light'}
+          onClick={() => c.addCue(t)}
+          data-testid={big ? `add-${t}-empty` : `add-${t}`}
+          title={`Add ${t === 'audio' ? 'an' : 'a'} ${t} cue (Ctrl+${key[t]})`}
+        >
+          <TypeIcon type={t} size={16} /> {picking === `add-${t}` ? <ReadingTheFile testId="add-busy" /> : TYPE_LABEL[t]}
         </button>
       ))}
     </div>

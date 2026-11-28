@@ -8,6 +8,15 @@ import { useController, useSession, useUi } from '../state/hooks'
 import { NumberField, Select, Slider, TimeField, Toggle } from './fields'
 import { Section } from './Section'
 
+/** The label of a media button whose pick or re-read is waiting on main. */
+export function ReadingTheFile({ testId = 'media-busy' }: { testId?: string }) {
+  return (
+    <span className="busy-note" role="status" data-testid={testId}>
+      Reading the file…
+    </span>
+  )
+}
+
 function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
   const c = useController()
   const show = useSession((s) => s.show)
@@ -28,6 +37,11 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
   useUi((u) => u.fileProblems)
   const problem = c.fileProblem(cue)
   const missing = useUi((u) => (Object.hasOwn(u.missingMedia, cue.id) ? (u.missingMedia[cue.id] ?? null) : null))
+  // A pick or a re-read for this cue is waiting on main (up to 16 s for a slow file).
+  const busyAction = useUi((u) => (Object.hasOwn(u.mediaBusy, `cue:${cue.id}`) ? (u.mediaBusy[`cue:${cue.id}`] ?? null) : null))
+  const busy = busyAction !== null
+  const readError = useUi((u) => (Object.hasOwn(u.mediaReadErrors, cue.id) ? (u.mediaReadErrors[cue.id] ?? null) : null))
+  const lengthUnknown = m !== null && m.kind !== 'image' && m.durationMs === null
   return (
     <div className="media-picker">
       <div className="media-file" data-testid="media-file">
@@ -40,9 +54,15 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
             <span className="file-path-full" data-testid="media-path">
               {m.path}
             </span>
-            {m.kind !== 'image' && m.durationMs === null && (
+            {lengthUnknown && (
               <span className="note" data-testid="media-length-unknown">
                 Its length could not be read: the cue plays to the end of the file and then cuts.
+                {readError !== null && readError.path === m.path && (
+                  <span className="read-error" data-testid="media-read-error">
+                    {' '}
+                    Read again: still unknown ({readError.error.replace(/\.$/, '')}).
+                  </span>
+                )}
               </span>
             )}
             {missing !== null && (
@@ -60,13 +80,18 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
           <span className="missing">No file chosen</span>
         )}
       </div>
-      <div className="media-actions">
-        <button type="button" onClick={() => void c.replaceMedia(cue.id, cue.type === 'audio' ? 'audio' : 'video')} data-testid="choose-file">
-          {m ? 'Replace file…' : 'Choose file…'}
+      <div className="media-actions" aria-busy={busy}>
+        <button type="button" disabled={busy} onClick={() => void c.replaceMedia(cue.id, cue.type === 'audio' ? 'audio' : 'video')} data-testid="choose-file">
+          {busyAction === 'file' ? <ReadingTheFile /> : m ? 'Replace file…' : 'Choose file…'}
         </button>
         {cue.type === 'video' && (
-          <button type="button" onClick={() => void c.replaceMedia(cue.id, 'image')} data-testid="choose-image">
-            {m ? 'Use an image…' : 'Choose an image…'}
+          <button type="button" disabled={busy} onClick={() => void c.replaceMedia(cue.id, 'image')} data-testid="choose-image">
+            {busyAction === 'image' ? <ReadingTheFile /> : m ? 'Use an image…' : 'Choose an image…'}
+          </button>
+        )}
+        {lengthUnknown && (
+          <button type="button" disabled={busy} onClick={() => void c.reprobeMedia(cue.id)} data-testid="reprobe" title="Ask the file for its length again">
+            {busyAction === 'reprobe' ? <ReadingTheFile /> : 'Read length again'}
           </button>
         )}
         {known.length > 0 && (

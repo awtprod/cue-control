@@ -17,6 +17,9 @@ import type { MediaProbeRequest, PreloadItem, RendererMediaCommand, SendRequest 
 import type { AudioCue, Cue, MediaKind, MediaRef, Show, VideoCue, VideoOutput } from '../../shared/schema'
 import type { Logger } from '../context'
 import { placeOutput, samePlacement, type DisplayGeometry, type Placement } from './placement'
+import { ProbeQueue, type ProbeResult } from './probeQueue'
+
+export type { ProbeResult } from './probeQueue'
 
 export const AUDIO_KEY = 'audio'
 export const outputKey = (outputId: string) => `output:${outputId}`
@@ -75,7 +78,6 @@ export interface RouterDeps {
   clock: Clock
 }
 
-export type ProbeResult = Omit<SendRequest<'media.probeResult'>, 'requestId'>
 
 interface Queued {
   cmd: RendererMediaCommand
@@ -92,7 +94,6 @@ interface Entry {
   queue: Queued[]
   live: Set<string>
   lastPreload: RendererMediaCommand | null
-  pendingProbes: MediaProbeRequest[]
   failures: number
   readyAt: number | null
   loadTimer: unknown
@@ -108,15 +109,17 @@ export class MediaRouter {
   /** instanceId -> window key, for every instance a player is (or is about to be) playing. */
   private readonly live = new Map<string, string>()
   private readonly deferred = new Set<unknown>()
-  private readonly probes = new Map<string, { resolve: (r: ProbeResult) => void; timer: unknown }>()
-  private probeSeq = 0
+  /** Probes for the audio window: queued until it is ready, resent if it dies, retried once. */
+  private readonly probeQueue: ProbeQueue
   private disposed = false
   private started = false
   /** Commands that arrived before the windows were opened (start()), replayed in order. */
   private early: Array<{ cmd: MediaCommand; at: number }> = []
   private readonly warnedMissing = new Map<string, number | null>()
 
-  constructor(private readonly deps: RouterDeps) {}
+  constructor(private readonly deps: RouterDeps) {
+    this.probeQueue = new ProbeQueue(deps.clock, deps.log)
+  }
 
   /** Create the audio window and the output windows of the current show. */
   start(): void {
@@ -227,30 +230,17 @@ export class MediaRouter {
     return true
   }
 
-  /** Probe a file through the audio window's media elements. Never rejects; times out to nulls. */
-  probe(url: string, kind: MediaKind, timeoutMs: number): Promise<ProbeResult> {
-    const requestId = `probe-${++this.probeSeq}`
-    const req: MediaProbeRequest = { requestId, url, kind }
-    return new Promise<ProbeResult>((resolve) => {
-      const timer = this.deps.clock.setTimeout(() => {
-        this.probes.delete(requestId)
-        this.dropPendingProbe(requestId)
-        resolve({ durationMs: null, width: null, height: null, error: `Probing timed out after ${timeoutMs} ms` })
-      }, timeoutMs)
-      this.probes.set(requestId, { resolve, timer })
-      const audio = this.entries.get(AUDIO_KEY)
-      if (this.disposed || !audio) {
-        this.settleProbe(requestId, { durationMs: null, width: null, height: null, error: 'The audio window is not available' })
-        return
-      }
-      if (audio.state === 'ready' && audio.win) audio.win.probe(req)
-      else audio.pendingProbes.push(req)
-    })
+  /**
+   * Probe a file through the audio window's media elements. Never rejects. Queued until the audio
+   * window is ready (also before the windows are opened, and while it is being recreated); bounded
+   * by ProbeQueue's attempts.
+   */
+  probe(url: string, kind: MediaKind): Promise<ProbeResult> {
+    return this.probeQueue.probe(url, kind)
   }
 
   onProbeResult(result: SendRequest<'media.probeResult'>): void {
-    const { requestId, ...rest } = result
-    this.settleProbe(requestId, rest)
+    this.probeQueue.onResult(result)
   }
 
   /** Instance ids currently routed to `key` (tests and diagnostics). */
@@ -263,11 +253,7 @@ export class MediaRouter {
     this.disposed = true
     for (const t of this.deferred) this.deps.clock.clearTimeout(t)
     this.deferred.clear()
-    for (const [id, p] of this.probes) {
-      this.deps.clock.clearTimeout(p.timer)
-      p.resolve({ durationMs: null, width: null, height: null, error: 'Shutting down' })
-      this.probes.delete(id)
-    }
+    this.probeQueue.dispose()
     for (const e of this.entries.values()) {
       this.clearTimers(e)
       const win = e.win
@@ -367,7 +353,6 @@ export class MediaRouter {
       queue: [],
       live: new Set(),
       lastPreload: null,
-      pendingProbes: [],
       failures: 0,
       readyAt: null,
       loadTimer: null,
@@ -429,6 +414,7 @@ export class MediaRouter {
       e.loadTimer = null
       if (e.state !== 'loading' || e.win === null) return
       this.deps.log.error(`${e.label} did not load within ${LOAD_TIMEOUT_MS} ms; recreating it`)
+      if (e.key === AUDIO_KEY) this.probeQueue.windowLost()
       const win = e.win
       e.win = null
       e.state = 'down'
@@ -453,20 +439,11 @@ export class MediaRouter {
       const cmd = q.cmd.kind === 'play' ? { ...q.cmd, lateByMs: q.cmd.lateByMs + Math.max(0, now - q.at) } : q.cmd
       this.deliver(e, cmd)
     }
-    const probes = e.pendingProbes
-    e.pendingProbes = []
-    for (const p of probes) {
-      if (!this.probes.has(p.requestId)) continue
-      try {
-        win.probe(p)
-      } catch (err) {
-        this.deps.log.error('could not send a probe', err)
-        this.settleProbe(p.requestId, { durationMs: null, width: null, height: null, error: 'Could not reach the audio window' })
-      }
-    }
+    if (e.key === AUDIO_KEY) this.probeQueue.ready((req) => win.probe(req))
   }
 
   private onLost(e: Entry, reason: string): void {
+    if (e.key === AUDIO_KEY) this.probeQueue.windowLost()
     this.deps.log.warn(`${e.label} lost its page (${reason})`)
     this.failAll(e, `The ${e.label} reloaded (${reason})`)
     e.state = 'loading'
@@ -474,6 +451,7 @@ export class MediaRouter {
   }
 
   private onGone(e: Entry, reason: string): void {
+    if (e.key === AUDIO_KEY) this.probeQueue.windowLost()
     this.deps.log.error(`${e.label} is gone (${reason}); recreating it`)
     const win = e.win
     e.win = null
@@ -564,20 +542,6 @@ export class MediaRouter {
       this.deps.emit({ kind: 'error', instanceId, message })
     }, 0)
     this.deferred.add(t)
-  }
-
-  private settleProbe(requestId: string, result: ProbeResult): void {
-    const p = this.probes.get(requestId)
-    if (!p) return
-    this.probes.delete(requestId)
-    this.deps.clock.clearTimeout(p.timer)
-    this.dropPendingProbe(requestId)
-    p.resolve(result)
-  }
-
-  private dropPendingProbe(requestId: string): void {
-    const audio = this.entries.get(AUDIO_KEY)
-    if (audio) audio.pendingProbes = audio.pendingProbes.filter((p) => p.requestId !== requestId)
   }
 }
 

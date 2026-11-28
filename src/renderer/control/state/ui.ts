@@ -26,6 +26,9 @@ export interface Layout {
   dock: number
 }
 
+/** A media action waiting on main: the button that was pressed. */
+export type MediaAction = 'add-audio' | 'add-video' | 'file' | 'image' | 'reprobe'
+
 export interface UiState {
   mode: Mode
   sceneId: string | null
@@ -49,6 +52,15 @@ export interface UiState {
   fileProblems: Readonly<Record<string, { path: string; message: string }>>
   /** cueId -> stored path, for media files main found unreadable (media.check). */
   missingMedia: Readonly<Record<string, string>>
+  /**
+   * Media actions waiting on main (a pick or a re-read, up to 16 s for a slow file), by control:
+   * `add` for the add-cue buttons, `cue:<id>` for a cue's file actions in the inspector, each with
+   * the action that was pressed (that button says "Reading the file…"). One at a time per control;
+   * everything else stays usable.
+   */
+  mediaBusy: Readonly<Record<string, MediaAction>>
+  /** cueId -> why "Read length again" still could not read the length of the file at `path`. */
+  mediaReadErrors: Readonly<Record<string, { path: string; error: string }>>
 }
 
 export const DEFAULT_LAYOUT: Layout = { sidebar: 200, inspector: 400, dock: 170 }
@@ -90,6 +102,8 @@ export function createUiStore() {
     renamingSceneId: null,
     fileProblems: {},
     missingMedia: {},
+    mediaBusy: {},
+    mediaReadErrors: {},
   })
 }
 

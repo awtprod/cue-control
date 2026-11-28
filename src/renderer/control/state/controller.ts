@@ -3,17 +3,18 @@
 
 import type { EngineStatus } from '../../../shared/engine'
 import { errorMessage } from '../../../shared/errorMessage'
-import type { CueApi, MenuCommand, ShowState } from '../../../shared/ipc'
+import type { CueApi, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
 import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
 import { copyCues, pasteCues } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
+import { basename, formatMs } from '../model/format'
 import { goPlan, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
 import { createFrameFeed, type FrameFeed } from './frames'
 import { ShowSession } from './session'
 import type { Store } from './store'
-import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type Mode, type StatusState, type UiState } from './ui'
+import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type MediaAction, type Mode, type StatusState, type UiState } from './ui'
 
 /** A failed invoke in plain words: Electron's "Error invoking remote method" wrapper removed, then the shared helper. */
 function message(err: unknown): string {
@@ -644,13 +645,36 @@ export class Controller {
       this.insertCue('light', null)
       return
     }
-    void this.pick(mediaKind ?? type).then((r) => {
+    void this.whileBusy('add', type === 'audio' ? 'add-audio' : 'add-video', async () => {
+      const r = await this.pick(mediaKind ?? type)
       if (r.ok && r.ref !== null) {
         this.insertCue(type, r.ref)
         void this.checkMedia()
-      }
-      else if (!r.ok) this.insertCue(type, null) // the picker failed: still add the cue, the message says why
+      } else if (!r.ok) this.insertCue(type, null) // the picker failed: still add the cue, the message says why
     })
+  }
+
+  /** True while a media action on this control (`add`, `cue:<id>`) is waiting on main. */
+  mediaBusy(key: string): boolean {
+    return Object.hasOwn(this.ui.get().mediaBusy, key)
+  }
+
+  /**
+   * Run a media action that waits on main (a native picker and a probe of up to 16 s) with its
+   * control shown busy. A second press of the same control while it runs is ignored; nothing else
+   * waits for it (GO, Fade all and editing other cues all go on).
+   */
+  private async whileBusy(key: string, action: MediaAction, run: () => Promise<void>): Promise<void> {
+    if (this.mediaBusy(key)) return
+    this.ui.set((u) => ({ ...u, mediaBusy: { ...u.mediaBusy, [key]: action } }))
+    try {
+      await run()
+    } finally {
+      this.ui.set((u) => {
+        const { [key]: _done, ...rest } = u.mediaBusy
+        return { ...u, mediaBusy: rest }
+      })
+    }
   }
 
   private insertCue(type: CueType, media: MediaRef | null): void {
@@ -689,12 +713,75 @@ export class Controller {
 
   /** "Replace file…" in the inspector: the picker again, for an existing cue. Cancelling keeps the old file. */
   async replaceMedia(cueId: string, kind: MediaKind): Promise<void> {
-    const r = await this.pick(kind)
-    if (r.ok && r.ref !== null) this.setMedia(cueId, r.ref)
+    await this.whileBusy(`cue:${cueId}`, kind === 'image' ? 'image' : 'file', async () => {
+      const r = await this.pick(kind)
+      if (r.ok && r.ref !== null) this.setMedia(cueId, r.ref)
+    })
   }
 
   setMedia(cueId: string, ref: MediaRef): void {
-    if (this.edit((s) => E.updateCue(s, cueId, (c) => E.withMedia(c, ref)))) void this.checkMedia()
+    if (this.edit((s) => E.updateCue(s, cueId, (c) => E.withMedia(c, ref)))) {
+      this.clearReadError(cueId)
+      void this.checkMedia()
+    }
+  }
+
+  private clearReadError(cueId: string): void {
+    if (!Object.hasOwn(this.ui.get().mediaReadErrors, cueId)) return
+    this.ui.set((u) => {
+      const { [cueId]: _gone, ...rest } = u.mediaReadErrors
+      return { ...u, mediaReadErrors: rest }
+    })
+  }
+
+  /**
+   * "Read length again" (media.reprobe): main reads the cue's file from the loaded show again. A
+   * changed ref is adopted as one undo step; when the length still cannot be read the inspector
+   * says why. A result for a file the cue no longer has is dropped.
+   */
+  async reprobeMedia(cueId: string): Promise<void> {
+    await this.whileBusy(`cue:${cueId}`, 'reprobe', async () => {
+      // Main reads the loaded show: let it have this window's latest edits first.
+      await this.session.settled()
+      const asked = this.findMedia(cueId)
+      if (asked === null) return
+      let result: ReprobeResult
+      try {
+        result = await this.api.invoke('media.reprobe', { cueId })
+      } catch (err) {
+        result = { ok: false, error: message(err) }
+      }
+      const now = this.findMedia(cueId)
+      if (now === null || now.path !== asked.path || now.kind !== asked.kind) return
+      if (!result.ok) {
+        this.setReadError(cueId, now.path, result.error)
+        return
+      }
+      const ref = result.ref
+      if (ref.path !== now.path || ref.kind !== now.kind) return
+      const changed = ref.durationMs !== now.durationMs || ref.width !== now.width || ref.height !== now.height
+      if (changed) {
+        this.edit((s) => E.updateCue(s, cueId, (c) => (c.type === 'light' ? c : { ...c, media: ref })))
+        void this.checkMedia()
+      }
+      if (ref.kind !== 'image' && ref.durationMs === null) this.setReadError(cueId, ref.path, result.error ?? 'the file does not say how long it is')
+      else {
+        this.clearReadError(cueId)
+        this.toast(`Read the length of ${basename(ref.path)}: ${formatMs(ref.durationMs ?? 0)}.`)
+      }
+    })
+  }
+
+  private setReadError(cueId: string, path: string, error: string): void {
+    this.ui.set((u) => ({ ...u, mediaReadErrors: { ...u.mediaReadErrors, [cueId]: { path, error } } }))
+  }
+
+  private findMedia(cueId: string): MediaRef | null {
+    for (const sc of this.session.show.scenes) {
+      const q = sc.cues.find((c) => c.id === cueId)
+      if (q) return q.type === 'light' ? null : q.media
+    }
+    return null
   }
 
   deleteSelection(): void {

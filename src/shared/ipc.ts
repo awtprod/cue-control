@@ -20,14 +20,21 @@ export interface ShowState {
   problems: ShowProblem[]
 }
 
+/** Application menu items that run in the control window, through the same handlers as its buttons. */
+export type MenuCommand = 'new' | 'open' | 'save' | 'saveAs' | 'undo' | 'redo' | 'shortcuts'
+
 /**
  * Why `show.changed` fired: the echo of an accepted `show.replace`, New, Open, a Save that changed
  * the file path or media paths ('save' / 'saveAs'), or the show given on the command line.
  */
-/** Application menu items that run in the control window, through the same handlers as its buttons. */
-export type MenuCommand = 'new' | 'open' | 'save' | 'saveAs' | 'undo' | 'redo' | 'shortcuts'
-
 export type ShowChangeCause = 'replace' | 'new' | 'open' | 'save' | 'saveAs' | 'launch'
+
+/**
+ * `media.reprobe`: the cue's ref with its length and size read again (same path and kind). `ref`
+ * has nulls and `error` says why when they still cannot be read. `ok: false` when the cue has no
+ * media in the loaded show, or its path cannot be resolved (an untitled show with a relative path).
+ */
+export type ReprobeResult = { ok: true; ref: MediaRef; error: string | null } | { ok: false; error: string }
 
 export type ReplaceResult = { ok: true } | { ok: false; error: string }
 export type OpenResult = { ok: true; state: ShowState } | { ok: false; canceled: true } | { ok: false; canceled: false; error: string }
@@ -91,6 +98,8 @@ export const invokeRequestSchemas = {
   'show.saveAs': none,
   /** Shows a file dialog and probes the picked file. */
   'media.pick': z.object({ kind: MediaKindSchema }),
+  /** Reads the length (and size) of a cue's media again. The path is taken from the loaded show. */
+  'media.reprobe': z.object({ cueId: z.string().min(1).max(200) }),
   'transport.go': none,
   'transport.fire': cueIdPayload,
   'transport.setPlayhead': z.object({ cueId: z.string().min(1).nullable() }),
@@ -130,6 +139,7 @@ export interface InvokeResults {
   'show.saveAs': SaveResult
   /** null when the dialog was cancelled. */
   'media.pick': MediaRef | null
+  'media.reprobe': ReprobeResult
   'transport.go': void
   'transport.fire': void
   'transport.setPlayhead': void
