@@ -1,8 +1,9 @@
 // Live-path proof for lighting output: the built app, a copy of the demo show whose Art-Net output
-// points at 127.0.0.1, a UDP listener on 6454 in the test, and the engine driven over IPC.
+// points at a loopback address unique to the run, a UDP listener on 6454 there, and the engine driven over IPC.
 
 import { createSocket, type Socket } from 'node:dgram'
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomInt } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
@@ -14,6 +15,8 @@ const root = join(__dirname, '../..')
 type CueWindow = Window & { cue: CueApi; __frames: number; __lastUniverse?: number[] }
 let app: ElectronApplication | undefined
 let socket: Socket | undefined
+let noise: Socket | undefined
+let noiseTimer: NodeJS.Timeout | undefined
 let dir: string | undefined
 
 interface Packet {
@@ -33,7 +36,28 @@ function isolatedLaunchArgs(profileDir: string, ...appArgs: string[]): string[] 
   return [join(root, 'out/main/index.js'), '--no-sandbox', `--user-data-dir=${profileDir}`, ...appArgs]
 }
 
+/** Bind the listener to a random 127.x.y.z (falls back to 127.0.0.1 where only that exists). */
+async function bindUnique(port: number): Promise<string> {
+  const candidates = [`127.${1 + randomInt(254)}.${randomInt(256)}.${1 + randomInt(254)}`, '127.0.0.1']
+  for (const address of candidates) {
+    const s = createSocket({ type: 'udp4', reuseAddr: true })
+    const ok = await new Promise<boolean>((resolve) => {
+      s.once('error', () => resolve(false))
+      s.bind(port, address, () => resolve(true))
+    })
+    if (ok) {
+      socket = s
+      return address
+    }
+    await new Promise<void>((resolve) => s.close(() => resolve()))
+  }
+  throw new Error(`could not bind a UDP listener on port ${port}`)
+}
+
 test.afterEach(async () => {
+  clearInterval(noiseTimer)
+  await new Promise<void>((resolve) => (noise ? noise.close(() => resolve()) : resolve()))
+  noise = undefined
   await app?.close()
   app = undefined
   await new Promise<void>((resolve) => (socket ? socket.close(() => resolve()) : resolve()))
@@ -48,12 +72,19 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   cpSync(join(root, 'examples'), dir, { recursive: true })
   const showPath = join(dir, 'demo.cueshow')
   const show = JSON.parse(readFileSync(showPath, 'utf8')) as {
-    lighting: { outputs: Array<{ kind: string; host?: string; interfaceAddress?: string | null }> }
+    lighting: { outputs: Array<{ kind: string; host?: string; universe?: number; interfaceAddress?: string | null }> }
     scenes: Array<{ cues: Array<{ id: string; timing: { durationMs: number | null } }> }>
   }
   const output = show.lighting.outputs.find((o) => o.kind === 'artnet')
   if (!output) throw new Error('demo show has no Art-Net output')
-  output.host = '127.0.0.1'
+  // Unique to this run, so another checkout running this e2e at the same time cannot be counted:
+  // a random loopback address (Linux routes all of 127.0.0.0/8 to lo; where only 127.0.0.1
+  // exists, as on a stock macOS, it falls back to that) and a random Port-Address that every
+  // received packet is filtered on.
+  const universe = 1 + randomInt(32_767)
+  const listenOn = await bindUnique(6454)
+  output.host = listenOn
+  output.universe = universe
   output.interfaceAddress = '127.0.0.1' // sent from the chosen interface (bound to it)
   // The pre-show wash ends by itself after 2.5 s; let it live until panic instead.
   const wash = show.scenes.flatMap((s) => s.cues).find((c) => c.id === 'cue-preshow-wash')
@@ -62,15 +93,22 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   writeFileSync(showPath, JSON.stringify(show, null, 2))
 
   const packets: Packet[] = []
-  socket = createSocket({ type: 'udp4', reuseAddr: true })
-  socket.on('message', (msg) => {
+  let foreign = 0
+  socket?.on('message', (msg) => {
     if (msg.length < 18 || msg.toString('latin1', 0, 8) !== 'Art-Net\0' || msg[8] !== 0x00 || msg[9] !== 0x50) return
-    packets.push({ at: performance.now(), seq: msg[12] as number, portAddress: (msg[14] as number) | ((msg[15] as number) << 8), data: msg.subarray(18) })
+    const portAddress = (msg[14] as number) | ((msg[15] as number) << 8)
+    if (portAddress !== universe) {
+      foreign++ // another sender's universe
+      return
+    }
+    packets.push({ at: performance.now(), seq: msg[12] as number, portAddress, data: msg.subarray(18) })
   })
-  await new Promise<void>((resolve, reject) => {
-    socket?.once('error', reject)
-    socket?.bind(6454, '127.0.0.1', () => resolve())
-  })
+
+  // Another checkout running this e2e at the same time: its app sends ArtDmx for universe 0 to
+  // 127.0.0.1:6454 at 40 Hz. This run must not count those packets.
+  noise = createSocket('udp4')
+  const noisePacket = Buffer.concat([Buffer.from('Art-Net\0', 'latin1'), Buffer.from([0x00, 0x50, 0, 14, 1, 0, 0, 0, 2, 0]), Buffer.alloc(512, 0x55)])
+  noiseTimer = setInterval(() => noise?.send(noisePacket, 6454, '127.0.0.1'), 25)
 
   app = await electron.launch({
     args: isolatedLaunchArgs(join(dir, 'profile'), '--show', showPath),
@@ -121,7 +159,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   const idle = packets.slice(idleStart)
   expect(idle.length).toBeGreaterThanOrEqual(34)
   expect(idle.length).toBeLessThanOrEqual(46)
-  expect(idle.every((p) => p.portAddress === 0 && p.data.length === 512)).toBe(true)
+  expect(idle.every((p) => p.portAddress === universe && p.data.length === 512)).toBe(true)
   expect(idle.every((p) => p.data[0] === 0 && p.data[1] === 0)).toBe(true)
   // Sequence numbers count up 1..255, wrapping past 0.
   for (let i = 1; i < idle.length; i++) {
@@ -175,6 +213,6 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   mkdirSync(join(root, 'artifacts'), { recursive: true })
   writeFileSync(
     join(root, 'artifacts/lighting-e2e.json'),
-    JSON.stringify({ idlePacketsPerSecond: idle.length, riseMs, intermediateSteps: intermediate.length, panicToDarkMs: dark.at - panicAt }, null, 2),
+    JSON.stringify({ listenOn, universe, foreignPacketsIgnored: foreign, idlePacketsPerSecond: idle.length, riseMs, intermediateSteps: intermediate.length, panicToDarkMs: dark.at - panicAt }, null, 2),
   )
 })
