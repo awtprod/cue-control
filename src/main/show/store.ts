@@ -1,6 +1,6 @@
 // The show store: the single source of truth for the loaded show in main.
 
-import { readFile } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createShow } from '../../shared/defaults'
 import type { ShowState } from '../../shared/ipc'
@@ -9,6 +9,39 @@ import { findProblems } from '../../shared/problems'
 import type { Show } from '../../shared/schema'
 import { writeFileAtomic } from './atomicWrite'
 import { rebaseMediaPaths } from './paths'
+
+/** Show files are small JSON; anything larger is refused before it is read. */
+export const MAX_SHOW_FILE_BYTES = 16 * 1024 * 1024
+
+/**
+ * Read a show file's text, refusing anything that is not a regular file (a FIFO or device would block
+ * or never end) or is larger than MAX_SHOW_FILE_BYTES, checked before reading and again on the open file.
+ */
+async function readShowFileText(filePath: string): Promise<string> {
+  const check = (info: { isFile(): boolean; size: number }): void => {
+    if (!info.isFile()) throw new Error(`Not a show file: "${filePath}" is not a regular file.`)
+    if (info.size > MAX_SHOW_FILE_BYTES) {
+      throw new Error(`Not a show file: "${filePath}" is ${(info.size / 1024 / 1024).toFixed(1)} MB; show files are at most ${MAX_SHOW_FILE_BYTES / 1024 / 1024} MB.`)
+    }
+  }
+  check(await stat(filePath))
+  const handle = await open(filePath, 'r')
+  try {
+    check(await handle.stat())
+    // Bounded even if the file grows after the check.
+    const buf = Buffer.alloc(MAX_SHOW_FILE_BYTES + 1)
+    let length = 0
+    for (;;) {
+      const { bytesRead } = await handle.read(buf, length, buf.length - length, null)
+      if (bytesRead === 0) break
+      length += bytesRead
+      if (length > MAX_SHOW_FILE_BYTES) throw new Error(`Not a show file: "${filePath}" is larger than ${MAX_SHOW_FILE_BYTES / 1024 / 1024} MB.`)
+    }
+    return buf.toString('utf8', 0, length)
+  } finally {
+    await handle.close()
+  }
+}
 
 /** A save was queued for a show that New or Open has since replaced; nothing was written. */
 export class SaveSupersededError extends Error {
@@ -95,7 +128,7 @@ export class ShowStore {
   /** Read and validate a show file without touching the current show. Throws on any failure. */
   async load(path: string): Promise<LoadedShow> {
     const filePath = resolve(path)
-    const text = await readFile(filePath, 'utf8')
+    const text = await readShowFileText(filePath)
     const show = parseShowJson(text)
     return { show, filePath, json: serializeShow(show) }
   }
