@@ -20,8 +20,10 @@ export class FrameSubscribers {
     if (this.subs.has(contents.id) || contents.isDestroyed()) return
     const id = contents.id
     const end = () => this.remove(id)
-    const onNavigate = (_e: unknown, _url: string, isInPlace: boolean, isMainFrame: boolean) => {
-      if (isMainFrame && !isInPlace) end()
+    const onNavigate = (details: { isMainFrame?: boolean; isSameDocument?: boolean }, _url?: string, isInPlace?: boolean, isMainFrame?: boolean) => {
+      const main = details.isMainFrame ?? isMainFrame ?? false
+      const sameDocument = details.isSameDocument ?? isInPlace ?? false
+      if (main && !sameDocument) end()
     }
     contents.once('destroyed', end)
     contents.once('render-process-gone', end)

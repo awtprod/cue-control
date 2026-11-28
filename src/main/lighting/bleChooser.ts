@@ -35,7 +35,8 @@ export function attachBleChooser(
   let pending: Pending | null = null
   let nextRequestId = 1
 
-  const finish = (deviceId: string) => {
+  /** Answer the pending request exactly once and clear its timer. `notify`: tell the page it is done. */
+  const finish = (deviceId: string, notify = true) => {
     const p = pending
     if (p === null) return
     pending = null
@@ -45,7 +46,7 @@ export function attachBleChooser(
     } catch (err) {
       log.error('bluetooth chooser callback threw', err)
     }
-    send({ requestId: p.requestId, devices: [], done: true })
+    if (notify && !contents.isDestroyed()) send({ requestId: p.requestId, devices: [], done: true })
   }
 
   const onSelect = (event: ElectronEvent, devices: Electron.BluetoothDevice[], callback: (deviceId: string) => void) => {
@@ -68,6 +69,18 @@ export function attachBleChooser(
     send({ requestId: pending.requestId, devices: list, done: false })
   }
   contents.on('select-bluetooth-device', onSelect)
+
+  // The page that asked is going away: cancel its request, so a fresh request after a reload never
+  // inherits an old id or timer (and Electron is not left waiting on a dead callback).
+  const onNavigate = (details: { isMainFrame?: boolean; isSameDocument?: boolean }, _url?: string, isInPlace?: boolean, isMainFrame?: boolean) => {
+    const main = details.isMainFrame ?? isMainFrame ?? false
+    const sameDocument = details.isSameDocument ?? isInPlace ?? false
+    if (main && !sameDocument) finish('', false)
+  }
+  const onGone = () => finish('', false)
+  contents.on('did-start-navigation', onNavigate)
+  contents.on('render-process-gone', onGone)
+  contents.on('destroyed', onGone)
 
   const session = contents.session
   session.setBluetoothPairingHandler((details, callback) => {
@@ -102,10 +115,11 @@ export function attachBleChooser(
     },
     dispose() {
       finish('')
-      if (!contents.isDestroyed()) {
-        contents.off('select-bluetooth-device', onSelect)
-        session.setBluetoothPairingHandler(null)
-      }
+      contents.off('select-bluetooth-device', onSelect)
+      contents.off('did-start-navigation', onNavigate)
+      contents.off('render-process-gone', onGone)
+      contents.off('destroyed', onGone)
+      if (!contents.isDestroyed()) session.setBluetoothPairingHandler(null)
     },
   }
 }
