@@ -322,3 +322,52 @@ describe('sACN multicast', () => {
     expect([...(got[0] as Buffer).subarray(126)]).toEqual([...universe])
   })
 })
+
+describe('lighting.testOutput proof (UDP)', () => {
+  it('Art-Net and sACN outputs prove only "sending": nothing confirms a receiver', async () => {
+    const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
+    const rx = await receiver()
+    const manager = new OutputManager({
+      factory: (o, c) =>
+        o.kind === 'artnet'
+          ? openArtNet(o, c, { port: rx.port })
+          : o.kind === 'sacn'
+            ? openSacn(o, c, { port: rx.port, cid: new Uint8Array(16), sourceName: 't' })
+            : Promise.reject(new Error('x')),
+      timers: realTimers(() => performance.now()),
+      log: testLogger(),
+    })
+    manager.reconcile([
+      { id: 'a', name: 'a', kind: 'artnet', host: '127.0.0.1', universe: 0, interfaceAddress: null },
+      { id: 's', name: 's', kind: 'sacn', host: '127.0.0.1', universe: 1, priority: 100, interfaceAddress: null },
+    ])
+    await settle()
+    expect(await manager.test('a', universe)).toEqual({
+      ok: true,
+      proof: 'sending',
+      message: `Sending Art-Net to 127.0.0.1:${rx.port}. Nothing confirms that a receiver got it.`,
+    })
+    expect(await manager.test('s', universe)).toEqual({
+      ok: true,
+      proof: 'sending',
+      message: `Sending sACN to 127.0.0.1:${rx.port}. Nothing confirms that a receiver got it.`,
+    })
+    await rx.next(2)
+    await manager.dispose()
+  })
+
+  it('a test whose send fails reports the error, not success', async () => {
+    const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
+    const s = new FakeSocket()
+    s.failWith = netErr('EHOSTUNREACH')
+    const manager = new OutputManager({
+      factory: (o, c) => (o.kind === 'artnet' ? openArtNet(o, c, { interfaces: ifaces, createSocket: () => s }) : Promise.reject(new Error('x'))),
+      timers: realTimers(() => performance.now()),
+      log: testLogger(),
+    })
+    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', host: '10.0.0.9', universe: 0, interfaceAddress: null }])
+    await settle()
+    expect(await manager.test('a', universe)).toEqual({ ok: false, error: 'send EHOSTUNREACH 10.0.0.9:5568' })
+    await manager.dispose()
+  })
+})

@@ -159,11 +159,26 @@ export class OutputManager {
       this.open(entry)
     }
     if (entry.opening) await entry.opening
-    if (!isOpen(entry.state)) return { ok: false, error: entry.error ?? 'The output is not ready.' }
+    if (!isOpen(entry.state) || entry.driver === null) return { ok: false, error: entry.error ?? 'The output is not ready.' }
+    const driver = entry.driver
+    if (driver.probe) {
+      let timer: unknown
+      const timeout = new Promise<never>((_, reject) => {
+        timer = this.opts.timers.setTimeout(() => reject(new Error(`The output did not take the test frame within ${this.openTimeoutMs} ms`)), this.openTimeoutMs)
+      })
+      try {
+        const { proof, message } = await Promise.race([driver.probe(universe), timeout])
+        return { ok: true, proof, message }
+      } catch (err) {
+        return { ok: false, error: errorMessage(err) }
+      } finally {
+        this.opts.timers.clearTimeout(timer)
+      }
+    }
     this.send(outputId, universe)
     const after = this.entries.get(outputId)
     if (after !== entry || entry.state !== 'ok') return { ok: false, error: entry.error ?? 'The output failed.' }
-    return { ok: true }
+    return { ok: true, proof: 'sending', message: 'The frame was handed to the output. Nothing confirms that a receiver got it.' }
   }
 
   /** Close every driver (bounded) and stop all retries. Further calls do nothing. */

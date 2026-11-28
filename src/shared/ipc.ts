@@ -55,7 +55,13 @@ export interface NetworkInterfaceInfo {
   internal: boolean
 }
 
-export type TestOutputResult = { ok: true } | { ok: false; error: string }
+/**
+ * What lighting.testOutput proved. 'sending': the OS accepted the network packet (nothing confirms
+ * that a receiver got it). 'port-accepting': the serial port is open and a frame was written to it.
+ */
+export type TestOutputProof = 'sending' | 'port-accepting'
+
+export type TestOutputResult = { ok: true; proof: TestOutputProof; message: string } | { ok: false; error: string }
 
 // ---------- invoke: request schemas ----------
 

@@ -172,9 +172,9 @@ describe('OutputManager', () => {
     await flush()
     expect(await h.manager.test('bad', frame(9))).toEqual({ ok: false, error: 'cannot open bad' })
     h.behaviour.set('bad', 'ok')
-    expect(await h.manager.test('bad', frame(9))).toEqual({ ok: true })
+    expect(await h.manager.test('bad', frame(9))).toMatchObject({ ok: true, proof: 'sending' })
     expect(h.driverOf('bad')?.frames.map((f) => f[0])).toEqual([9])
-    expect(await h.manager.test('good', frame(3))).toEqual({ ok: true })
+    expect(await h.manager.test('good', frame(3))).toMatchObject({ ok: true, proof: 'sending' })
     expect(await h.manager.test('missing', frame(3))).toMatchObject({ ok: false })
     expect(h.timers.now()).toBe(0) // no waiting for the backoff
   })

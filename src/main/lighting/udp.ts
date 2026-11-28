@@ -131,6 +131,10 @@ interface UdpSender {
   send(packet: Uint8Array): void
   /** Send now, waiting for the OS to take it (used for the final terminate packets). */
   sendAndWait(packet: Uint8Array): Promise<void>
+  /** Send now; resolve when the OS took it, reject with its error (lighting.testOutput). */
+  probe(packet: Uint8Array): Promise<void>
+  /** Where packets go, for people. */
+  readonly target: string
 }
 
 /** Log the first failure, then at most once per this period while it persists. */
@@ -190,6 +194,17 @@ async function openUdp(
       inFlight++
       socket.send(packet, port, address, onSent)
     },
+    target: `${address}:${port}`,
+    probe(packet) {
+      return new Promise((resolve, reject) => {
+        inFlight++
+        socket.send(packet, port, address, (err) => {
+          onSent(err)
+          if (err) reject(err)
+          else resolve()
+        })
+      })
+    },
     sendAndWait(packet) {
       return new Promise((resolve) => {
         socket.send(packet, port, address, (err) => {
@@ -235,6 +250,12 @@ export async function openArtNet(
       if (closed) return
       sequence = nextArtNetSequence(sequence)
       sender.send(encodeArtDmx(sequence, output.universe, universe))
+    },
+    async probe(universe) {
+      if (closed) throw new Error('The output is closed')
+      sequence = nextArtNetSequence(sequence)
+      await sender.probe(encodeArtDmx(sequence, output.universe, universe))
+      return { proof: 'sending', message: `Sending Art-Net to ${sender.target}. Nothing confirms that a receiver got it.` }
     },
     async close() {
       if (closed) return
@@ -285,6 +306,13 @@ export async function openSacn(
       if (closed) return
       last = universe
       sender.send(packet(universe, 0))
+    },
+    async probe(universe) {
+      if (closed) throw new Error('The output is closed')
+      last = universe
+      await sender.probe(packet(universe, 0))
+      const where = multicast ? `multicast group ${sender.target}` : sender.target
+      return { proof: 'sending', message: `Sending sACN to ${where}. Nothing confirms that a receiver got it.` }
     },
     async close() {
       if (closed) return
