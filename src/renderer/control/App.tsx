@@ -91,7 +91,7 @@ function SyncBanner() {
           className="primary-soft"
           data-testid="sync-undo"
           onClick={() => {
-            if (!c.session.undoToAccepted()) void c.session.flush()
+            if (!c.undoToAccepted()) void c.session.flush()
           }}
         >
           Undo back to the last applied version
@@ -250,7 +250,7 @@ export function App() {
         <Splitter axis="x" label="Resize scenes" value={sidebar} min={150} max={340} onDrag={(d) => c.setLayout({ sidebar: clampW(sidebar + d, 150, 340) })} />
         {edit ? (
           <div className="center" style={{ gridTemplateRows: `minmax(0, 1fr) 6px ${clampW(layout.dock, 90, 480)}px` }}>
-            <PanelBoundary name="cue list" id="list">
+            <PanelBoundary key="list-edit" name="cue list" id="list">
               <CueList />
             </PanelBoundary>
             <Splitter axis="y" label="Resize running cues" value={layout.dock} min={90} max={480} onDrag={(d) => c.setLayout({ dock: clampW(layout.dock - d, 90, 480) })} />
@@ -260,7 +260,7 @@ export function App() {
           </div>
         ) : (
           <div className="center">
-            <PanelBoundary name="cue list" id="list">
+            <PanelBoundary key="list-show" name="cue list" id="list">
               <CueList />
             </PanelBoundary>
           </div>
@@ -271,11 +271,11 @@ export function App() {
           <div className="splitter-gap" />
         )}
         {edit ? (
-          <PanelBoundary name="inspector" id="inspector" className="inspector">
+          <PanelBoundary key="inspector" name="inspector" id="inspector" className="inspector">
             <Inspector />
           </PanelBoundary>
         ) : (
-          <PanelBoundary name="running cues" id="running">
+          <PanelBoundary key="running-side" name="running cues" id="running">
             <ActivePanel />
           </PanelBoundary>
         )}

@@ -615,7 +615,15 @@ test('a crashing panel is contained: GO, Fade all and Panic keep working, and th
   await page.keyboard.press('Space')
   await expect(page.getByTestId('playhead')).toHaveText('10 Opening clip')
   await page.keyboard.press('Shift+Escape')
-  for (const id of ['list', 'inspector', 'sidebar', 'running']) await page.getByTestId(`panel-reload-${id}`).click()
+  // A crashed panel's state never leaks into the panel that takes its place in the other mode.
+  await page.getByTestId('mode-show').click()
+  await expect(page.getByTestId('panel-crash-running')).toHaveCount(0)
+  await expect(page.getByTestId('running-count')).toBeVisible()
+  await page.getByTestId('mode-edit').click()
+  for (const id of ['list', 'inspector', 'sidebar', 'running']) {
+    const reload = page.getByTestId(`panel-reload-${id}`)
+    if ((await reload.count()) > 0) await reload.click()
+  }
   await expect(rows(page).first()).toBeVisible()
   await expect(page.getByTestId('scene')).toHaveCount(3)
   await expect(page.getByTestId('running-count')).toBeVisible()

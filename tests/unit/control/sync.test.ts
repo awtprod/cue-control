@@ -73,9 +73,9 @@ describe('a rejected show.replace (blocker 1)', () => {
 })
 
 describe('the controller refuses to act on a show main has not accepted (blocker 1b)', () => {
-  function fakeApi(replace: (show: Show) => ReplaceResult) {
+  function fakeApi(replace: (show: Show) => ReplaceResult, playhead: EngineStatus['playhead'] = { sceneId: 'scene-preshow', cueId: 'cue-house-music' }) {
     const calls: string[] = []
-    const status: EngineStatus = { playhead: { sceneId: 'scene-preshow', cueId: 'cue-house-music' }, instances: [], lightMaster: 1, blackout: false, errors: [] }
+    const status: EngineStatus = { playhead, instances: [], lightMaster: 1, blackout: false, errors: [] }
     const api = {
       platform: 'linux',
       send: () => undefined,
@@ -117,6 +117,31 @@ describe('the controller refuses to act on a show main has not accepted (blocker
     calls.length = 0
     await c.go()
     expect(calls).toContain('transport.go')
+  })
+
+  it('the red bar’s undo keeps the selection to cues that exist; automatic standby stays quiet', async () => {
+    // Standby parked in an empty scene: adding its first cue normally moves standby onto it.
+    const empty = E.updateScene(demo(), 'scene-curtain', {})
+    const withEmpty = { ...empty, scenes: empty.scenes.map((sc) => (sc.id === 'scene-curtain' ? { ...sc, cues: [] } : sc)) }
+    const store = new ShowStore(withEmpty)
+    let reject = false
+    const { api, calls } = fakeApi((show) => (reject ? { ok: false, error: 'scenes.0.name: Too small' } : store.replace(show)), { sceneId: 'scene-curtain', cueId: null })
+    const c = new Controller(api, stateOf(store.current()))
+    c.connect()
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    reject = true
+    c.selectScene('scene-curtain')
+    c.addCue('light')
+    await c.session.flush()
+    await new Promise((r) => setTimeout(r, 0))
+    await c.session.flush()
+    expect(c.ui.get().selection).toHaveLength(1)
+    reject = false
+    expect(c.undoToAccepted()).toBe(true)
+    expect(c.ui.get().selection).toEqual([])
+    expect(c.ui.get().focus).toBeNull()
+    expect(calls.filter((ch) => ch === 'transport.setPlayhead')).toEqual([])
+    expect(c.ui.get().toasts.filter((t) => t.kind === 'error' && /Set standby/.test(t.text))).toEqual([])
   })
 
   it('New and Open are refused in Show mode (item 3)', async () => {

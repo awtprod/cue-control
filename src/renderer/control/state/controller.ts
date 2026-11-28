@@ -282,7 +282,9 @@ export class Controller {
     const show = this.session.show
     const scene = sceneId === null ? show.scenes.find((s) => s.cues.length > 0) : show.scenes.find((s) => s.id === sceneId)
     const first = scene?.cues.find((c) => c.enabled) ?? scene?.cues[0]
-    if (first) void this.setStandby(first.id)
+    if (!first) return
+    // Automatic, so quiet: if the show on screen is not accepted, the red bar already says so.
+    void this.session.flush().then((ok) => (ok ? this.run(this.api.invoke('transport.setPlayhead', { cueId: first.id }), 'Could not set standby') : undefined))
   }
 
   /** Standby parked at the end of a scene: go back to its first step. */
@@ -310,6 +312,13 @@ export class Controller {
 
   closeDialog(): void {
     this.ui.set((u) => ({ ...u, dialog: null }))
+  }
+
+  /** The red bar's recovery: back to what main runs, keeping the selection to cues that still exist. */
+  undoToAccepted(): boolean {
+    const ok = this.session.undoToAccepted()
+    this.pruneSelection()
+    return ok
   }
 
   undo(): void {
