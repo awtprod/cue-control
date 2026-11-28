@@ -158,6 +158,29 @@ async function main(): Promise<void> {
       const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
       return response === 0 ? 'save' : response === 1 ? 'discard' : 'cancel'
     },
+    async confirmStopRunning({ nextName, unsavedName }) {
+      const win = controlWindow()
+      const next = nextName === null ? 'a new show' : `"${nextName}"`
+      // Cancel is the default and the Escape answer: a stray Enter must not stop a performance.
+      const buttons = unsavedName === null ? ['Stop and Open', 'Cancel'] : ['Save, Stop and Open', 'Stop and Open Without Saving', 'Cancel']
+      const cancelId = buttons.length - 1
+      const opts = {
+        type: 'warning' as const,
+        title: 'Cue Control',
+        message: `A show is running. Stop it and open ${next}?`,
+        detail:
+          unsavedName === null
+            ? 'Every running cue stops.'
+            : `Every running cue stops. "${unsavedName}" has unsaved changes; they will be lost if you don't save them.`,
+        buttons,
+        defaultId: cancelId,
+        cancelId,
+        noLink: true,
+      }
+      const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+      if (response === cancelId) return 'cancel'
+      return unsavedName !== null && response === 0 ? 'save-and-stop' : 'stop'
+    },
   }
   const actions = createShowActions({ store, engine, dialogs })
   ipc.handle('show.new', () => actions.newShow())
@@ -270,6 +293,9 @@ async function main(): Promise<void> {
   const focusControl = (): void => {
     if (control.isDestroyed()) return
     if (control.isMinimized()) control.restore()
+    control.show()
+    // A show opened from the OS may ask whether to stop the running one: the question must be seen.
+    if (process.platform === 'darwin') app.focus({ steal: true })
     control.focus()
   }
   // A show file opened from the OS while running: through the same guarded, validated path as

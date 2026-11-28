@@ -7,6 +7,8 @@ import type { Engine } from './engine'
 import type { ShowStore } from './show'
 
 export type UnsavedAnswer = 'save' | 'discard' | 'cancel'
+/** Answer to "A show is running. Stop it and open <next>?": stop (dropping unsaved changes), save then stop, or cancel. */
+export type StopRunningAnswer = 'stop' | 'save-and-stop' | 'cancel'
 
 export interface ShowDialogs {
   /** Ask for a show file to open; null when cancelled. */
@@ -15,6 +17,11 @@ export interface ShowDialogs {
   pickSavePath(defaultPath: string): Promise<string | null>
   /** "Save changes to <name>?" with Save / Don't Save / Cancel. */
   confirmUnsaved(showName: string): Promise<UnsavedAnswer>
+  /**
+   * "A show is running. Stop it and open <nextName>?" (nextName null: a new show). When the running show
+   * also has unsaved changes (unsavedName set) this is the one question for both. Default and Escape: cancel.
+   */
+  confirmStopRunning(q: { nextName: string | null; unsavedName: string | null }): Promise<StopRunningAnswer>
 }
 
 export interface ShowActions {
@@ -33,7 +40,10 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-export function createShowActions(deps: { store: ShowStore; engine: Pick<Engine, 'stopAll'>; dialogs: ShowDialogs }): ShowActions {
+/** The engine as show actions see it: whether anything is live, and stopping it all. */
+export type ShowActionsEngine = Pick<Engine, 'stopAll'> & { status(): { instances: readonly unknown[] } }
+
+export function createShowActions(deps: { store: ShowStore; engine: ShowActionsEngine; dialogs: ShowDialogs }): ShowActions {
   const { store, engine, dialogs } = deps
 
   const saveAs = async (): Promise<SaveResult> => {
@@ -65,16 +75,26 @@ export function createShowActions(deps: { store: ShowStore; engine: Pick<Engine,
     return saved.ok
   }
 
-  const loadAndAdopt = async (path: string): Promise<OpenResult> => {
-    let loaded
+  // ---- replacing the current show (New, Open, opens from the OS)
+  // A running show (live cues) is never stopped without asking, even when it is saved; one question
+  // covers both "running" and "unsaved". Idle shows keep the plain unsaved-changes guard.
+  const isRunning = (): boolean => engine.status().instances.length > 0
+  const confirmReplace = async (nextName: string | null): Promise<boolean> => {
+    if (!isRunning()) return confirmDiscard()
+    const unsavedName = store.isDirty() ? store.current().name || 'Untitled show' : null
+    const answer = await dialogs.confirmStopRunning({ nextName, unsavedName })
+    if (answer === 'cancel') return false
+    if (answer === 'save-and-stop') return (await save()).ok
+    return true
+  }
+
+  const load = async (path: string) => {
     try {
       // Parse and validate first: a file that fails leaves the running show untouched.
-      loaded = await store.load(path)
+      return { ok: true as const, loaded: await store.load(path) }
     } catch (err) {
-      return { ok: false, canceled: false, error: errorMessage(err) }
+      return { ok: false as const, canceled: false as const, error: errorMessage(err) }
     }
-    engine.stopAll()
-    return { ok: true, state: store.adopt(loaded) }
   }
 
   return {
@@ -82,19 +102,28 @@ export function createShowActions(deps: { store: ShowStore; engine: Pick<Engine,
     saveAs,
     confirmDiscard,
     async newShow() {
-      if (!(await confirmDiscard())) return store.get()
+      if (!(await confirmReplace(null))) return store.get()
       engine.stopAll()
       return store.newShow()
     },
     async open() {
-      if (!(await confirmDiscard())) return { ok: false, canceled: true }
+      // Idle: the unsaved-changes question comes before the file dialog, as always. Running: the file
+      // is picked and validated first, so the question can name it and a bad file stops nothing.
+      if (!isRunning() && !(await confirmDiscard())) return { ok: false, canceled: true }
       const path = await dialogs.pickOpenPath()
       if (path === null) return { ok: false, canceled: true }
-      return loadAndAdopt(path)
+      const result = await load(path)
+      if (!result.ok) return result
+      if (isRunning() && !(await confirmReplace(result.loaded.show.name))) return { ok: false, canceled: true }
+      engine.stopAll()
+      return { ok: true, state: store.adopt(result.loaded) }
     },
     async openPath(path) {
-      if (!(await confirmDiscard())) return { ok: false, canceled: true }
-      return loadAndAdopt(path)
+      const result = await load(path)
+      if (!result.ok) return result
+      if (!(await confirmReplace(result.loaded.show.name))) return { ok: false, canceled: true }
+      engine.stopAll()
+      return { ok: true, state: store.adopt(result.loaded) }
     },
   }
 }

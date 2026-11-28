@@ -54,7 +54,7 @@ describe('openPath', () => {
     const log: string[] = []
     const actions = createShowActions({
       store,
-      engine: { stopAll: () => log.push('stopAll') },
+      engine: { stopAll: () => log.push('stopAll'), status: () => ({ instances: [] }) },
       dialogs: {
         pickOpenPath: () => Promise.reject(new Error('openPath must not show the open dialog')),
         pickSavePath: () => Promise.resolve(null),
@@ -62,6 +62,7 @@ describe('openPath', () => {
           log.push('asked')
           return Promise.resolve(unsaved)
         },
+        confirmStopRunning: () => Promise.reject(new Error('nothing is running in these tests')),
       },
     })
     return { store, log, actions }
