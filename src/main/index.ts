@@ -16,6 +16,7 @@ import { register as registerMedia } from './media'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
 import { createShowActions, type ShowDialogs } from './showActions'
+import { runDisposers, shutdownExitCode, type NamedDisposer } from './shutdown'
 import { createWindowRegistry } from './windows'
 
 const TICK_MS = 10 // ~100 Hz engine tick
@@ -216,7 +217,7 @@ async function main(): Promise<void> {
   // forwards an event only from the window its instance plays in.
 
   // ---- slices
-  const disposers: Array<() => void | Promise<void>> = []
+  const disposers: NamedDisposer[] = []
   const slices: Array<[string, SliceRegister]> = [
     ['lighting', registerLighting],
     ['media', registerMedia],
@@ -224,7 +225,7 @@ async function main(): Promise<void> {
   for (const [name, register] of slices) {
     try {
       const dispose = register(ctx)
-      if (typeof dispose === 'function') disposers.push(dispose)
+      if (typeof dispose === 'function') disposers.push({ name, dispose })
     } catch (err) {
       log.error(`slice ${name} failed to register`, err)
     }
@@ -338,20 +339,14 @@ async function main(): Promise<void> {
     shuttingDown = true
     clearInterval(tickTimer)
     clearInterval(statusTimer)
-    const all = Promise.allSettled(disposers.map(async (d) => d())).then((results) => {
-      for (const r of results) if (r.status === 'rejected') log.error('slice disposer failed', r.reason)
-    })
-    let budget: NodeJS.Timeout | undefined
-    const timeout = new Promise<void>((done) => {
-      budget = setTimeout(() => {
-        log.warn(`slice disposers took longer than ${SHUTDOWN_BUDGET_MS} ms; quitting anyway`)
-        done()
-      }, SHUTDOWN_BUDGET_MS)
-    })
-    void Promise.race([all, timeout]).finally(() => {
-      clearTimeout(budget)
-      app.exit(0)
-    })
+    // Exit non-zero when a slice failed to shut down or overran its budget (runDisposers logs which).
+    runDisposers(disposers, SHUTDOWN_BUDGET_MS, log).then(
+      (outcome) => app.exit(shutdownExitCode(outcome)),
+      (err: unknown) => {
+        log.error('shutdown failed', err)
+        app.exit(1)
+      },
+    )
   })
 }
 
