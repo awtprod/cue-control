@@ -66,12 +66,6 @@ jobs:
             sudo apt-get install -y xvfb
           fi
 
-      # The e2e probes sample levels on timers inside the app's hidden audio window; keep macOS from
-      # putting the app to sleep (App Nap) while it runs on the runner's desktop.
-      - name: Disable App Nap
-        if: runner.os == 'macOS'
-        run: defaults write NSGlobalDomain NSAppSleepDisabled -bool YES
-
       # Linux: under xvfb-run. Windows and macOS: against the runner's desktop session.
       - name: End-to-end tests (Electron)
         run: npm run e2e
