@@ -19,6 +19,9 @@ them in the same change; do not let them drift.
 - Zod validates every show file and every IPC payload that crosses into the main process.
 - Native modules: only `serialport` (N-API prebuilds for all three platforms). Nothing else native.
 - Targets: Windows, macOS, Linux. No platform-specific code paths without a fallback.
+- Pinned (foundation): electron 45.5.0 (Node 24), electron-vite 6.0.0, vite 8.4.0, react 19.3.1,
+  typescript 6.0.3 (typescript-eslint does not support 7.x yet), zod 4.6.7, vitest 5.1.2,
+  @playwright/test 1.65.1. Node for tooling: `.nvmrc` (24).
 
 ## 2. Processes
 
@@ -160,10 +163,31 @@ Validation rules beyond types: ids unique across the show; `cue-start` and `outp
 `fixtureId` references may dangle (the file must still load) but are reported as cue problems;
 numeric fields are clamped to their ranges on load, never rejected for being slightly out.
 
+Load details (`src/shared/load.ts`, `src/shared/problems.ts`):
+
+- Duplicate ids anywhere in the show (scenes, cues, outputs, fixtures, custom profiles, the show id)
+  are refused with the list of offending ids. A custom profile whose id equals a built-in id is refused.
+- Fields a hand-written file may leave out get defaults (`notes`, `color`, `enabled`, settings,
+  empty lists, ...), so the Zod *input* type is looser than the stored type. The *output* type is
+  exactly the interfaces above, and saved files are always written in full.
+- Ranges (clamped, integers rounded): times 0..86 400 000 ms; `goDebounceMs` 0..5000; `panicFadeMs`
+  0..60 000; `volumeDb` -60..12; `pan` -1..1; `opacity`, intensities and colour components 0..1;
+  `cctK` 1000..20 000; `layer` 0..99; DMX `address` 1..512; Art-Net universe 0..32 767; sACN
+  universe 1..63 999, priority 0..200 (default 100); `{ fixed }` 0..255.
+- `findProblems(show)` is pure and returns `{ severity, cueId, sceneId, fixtureId, message }[]`:
+  dangling `cue-start`, `outputId` and look fixture ids, audio/video cues with no media or the wrong
+  media kind, empty trims, light cues with an empty look (they finish as soon as they start), and
+  (with `cueId: null`) fixtures patched to a missing output, with an unknown profile, or running
+  past channel 512.
+- Id-keyed records (`look`, and any other record keyed by an id) are only ever read by own
+  property (`Object.hasOwn`), so ids such as `constructor` or `toString` are ordinary ids.
+- `VideoOutput.fullscreen` defaults to false. Audio and video fades default to `linear`.
+
 ## 4. Engine semantics
 
 The engine is pure TypeScript with no Electron imports. Time comes from an injected monotonic clock
-and the engine advances only through `tick(nowMs)`, so tests drive it with a fake clock.
+and the engine advances only through `tick(nowMs)`, `lightFrame(nowMs)` (which ticks first) and the
+commands (stamped with the clock), so tests drive it with a fake clock.
 
 ### 4.1 Steps and the playhead
 
@@ -183,6 +207,23 @@ A **step** is a cue whose trigger is `go` plus every following cue up to the nex
   release rules.
 - Firing a cue that already has a live instance restarts it (the old instance is cut).
 - A second GO inside `goDebounceMs` is ignored.
+- The first cue of a scene always starts a step, whatever its trigger ("previous" never reaches
+  into another scene). A step whose GO cue is disabled is skipped by GO; `fire()` still runs it.
+- GO honours `enabled` at the moment it is pressed: if the standby cue is disabled (a live edit,
+  or `setPlayhead` onto a disabled cue), GO runs the next enabled step instead.
+- Live edits (`setShow`) re-validate standby. A standby cue that moved follows its cue, even into
+  another scene. One that was disabled moves to the next enabled step of its scene. One that was
+  deleted moves to the next surviving step after where it was, in the same scene. With no such step,
+  standby parks at the end of that scene. It goes back to the start of the show only when the scene
+  itself was deleted or a different show was loaded.
+- A **launch** is one GO or one `fire()` together with every follower it chains (with-previous,
+  after-previous, and their pre-waits). Audio and video instances of the same launch never replace
+  each other (4.5); light takeover is not limited by launches.
+- Restarting a live cue does not count as it finishing: the cut instance does not trigger its
+  `after-previous` follower (the new instance will, when it finishes).
+- Every command (`go`, `fire`, `release`, ...) is stamped with the injected clock and first brings
+  the engine up to that time. Transitions are processed at their exact due time in time order, so
+  chains and fades do not depend on the tick rate.
 
 ### 4.2 Instance lifecycle
 
@@ -205,6 +246,10 @@ reached, not from 1.
 - If `fadeInMs + fadeOutMs` exceeds the live time, both are scaled down proportionally.
 - If the media duration was never probed, the engine relies on the player's `ended` event and the
   cue ends with a cut.
+- `durationMs` wins over everything, including images, looping media and `holdLastFrame`.
+  `holdLastFrame` video ignores the player's `ended` event.
+- An audio or video cue with `media: null` fails when it starts ("No media file"), like a media
+  error: it finishes at once and its followers chain.
 
 ### 4.4 Release
 
@@ -216,8 +261,17 @@ the natural end or the release.
 - `scene-change`: a cue from a different scene than this instance's scene starts.
 - `cue-start`: the named cue starts.
 - Manual, from the active-cues panel: `release(instanceId)` (fade out) and `stop(instanceId)` (cut).
-- `stopAll()` fades every instance over `panicFadeMs`. `panic()` cuts everything at once and sends
-  a blackout frame. Neither triggers `after-previous` followers; pending pre-waits are cancelled.
+- `stopAll()` fades every instance over `panicFadeMs` (with each cue's own fade-out curve; a fade
+  already due to end sooner is left alone). `panic()` cuts everything at once and sends a blackout
+  frame (the engine emits `stop-all` and calls `onPanic`; with no instances the mixer outputs
+  intensity 0). Neither triggers `after-previous` followers; pending pre-waits are cancelled.
+- A release or stop while the instance is still in `prewait` cancels it: it never starts and it
+  does **not** trigger its `after-previous` follower (the operator moved on). Disabled cues still
+  chain as before. A release while already fading out is ignored.
+- `stopAll()` first turns every held fixture or layer (4.5) into the panic fade from its held
+  level, then fades the instances' own envelopes, so processing order can never turn a hold into a
+  cut.
+- When a release fade would end after the cue's natural end, the natural end still cuts it.
 
 "Starts" in these rules means the moment the cue leaves `prewait`.
 
@@ -228,26 +282,49 @@ cue B starts and replaces cue A:
 
 - **Slots.** Audio: one slot for all audio cues with `release: replaced`. Video: one slot per
   `outputId + layer`. Light: per fixture.
-- **Light.** For each fixture both cues set, A holds its level until B's fade-in completes, then A
-  drops that fixture. Fixtures only A sets fade out over A's own `fadeOutMs` starting when B starts.
-  If B is released or stopped before it reaches full, A's held fixtures start A's own fade-out at
-  that moment (no jump).
-- **Video, layer 0.** A holds until B's fade-in completes, then A is cut. Same early-exit rule.
+- **Light: per-fixture takeover (tracking).** When light cue B starts, every older live light
+  instance A with `release: replaced` hands over exactly the fixtures B sets: on each such fixture
+  A holds its level until B's fade-in completes, then drops it. If B is released or stopped before
+  it reaches full, A's held fixtures start A's own fade-out from the held level at that moment (no
+  jump). Fixtures A sets that B does not set are **unaffected**: A stays live on them. A light
+  instance finishes when it has no fixtures left, so a cue whose every fixture was taken over ends,
+  and an empty look ends at once. A light cue therefore fades with its own `fadeOutMs` only through
+  its other endings: duration, next-go, scene-change, cue-start, manual release, stopAll. Takeover
+  applies between any two light instances, including two from the same GO: the later-started one
+  wins the shared fixtures and the earlier one keeps the rest.
+- **Video, layer 0.** A holds underneath B. B's `play` lists A in `replaces`; the output window
+  owns the handoff (section 5): it freezes A at its current opacity, keeps it under B, and removes
+  it once B's fade-in has completed and B's first frame has been presented, then reports `stopped`
+  for A. The engine does not cut A when B reaches full. It waits for that `stopped`, and only
+  sends `stop` for A if none arrives within B's `fadeInMs` + 5000 ms. If B is released or stopped
+  before reaching full, the engine sends A a `fade-out` with A's own fade and the player cancels
+  the pending handoff. A 0 ms cut is therefore `play B` (with `replaces`) alone, never `play B`
+  followed by `stop A` in the same flush.
 - **Video overlays (layer >= 1) and audio.** A fades out over its own `fadeOutMs` from the moment B
   starts. These are true crossfades and may overlap freely.
+- Audio and video instances of the same launch (4.1) never replace each other.
+- Only started instances whose own envelope is not already fading out are replaced. An instance
+  with nothing of its own left (all fixtures held, or a held video) reports state `fading-out`.
+  Holds chain: if B is itself replaced by C while A holds under B, A's holds move to C (and appear
+  in C's `replaces`), and both drop when C reaches full.
 
 ### 4.6 Light mixing
 
 Each live light cue is a layer, ordered by start time (latest on top). For each fixture, composite
 bottom to top: `value = value + (layerValue - value) * weight`, where weight is the layer's level
 (or its held level under 4.5), applied to intensity and to colour separately. The floor under all
-layers is intensity 0. Two global controls apply after mixing: `lightMaster` (0..1) and `blackout`.
+layers is intensity 0 with no colour: the lowest contributing layer's colour is taken as-is (so a
+red look fading in from black stays red), and colour blends by weight from there. A `null` colour
+is white. Two global controls apply after mixing: `lightMaster` (0..1) and `blackout`.
 `cctK` entries are converted to RGB for RGB fixtures; a Bluetooth light is driven in CCT mode when
-the topmost contributing entry is a CCT entry.
+the topmost contributing entry (weight > 0) is a CCT entry, and `cctK` blends between two CCT
+entries by weight. Fixtures in no look are `{ intensity: 0, r: 1, g: 1, b: 1, cctK: null }`.
 
 The mixer output is `Map<fixtureId, FixtureState>` with
-`FixtureState = { intensity, r, g, b, cctK | null }`, computed on demand for whatever time the
-lighting loop asks for. It must be deterministic for a given time.
+`FixtureState = { intensity, r, g, b, cctK | null }`. `lightFrame(nowMs)` first advances the engine
+to `nowMs` exactly like `tick(nowMs)`, then mixes, so a 40 Hz loop that stalled never emits a stale
+frame. Time never goes backwards: a `nowMs` behind the engine's time is evaluated at the engine's
+time. For a given engine state and time the result is deterministic.
 
 ## 5. Ports between engine and the rest of main
 
@@ -264,27 +341,36 @@ interface Engine {
   panic(): void
   setLightMaster(level: number): void
   setBlackout(on: boolean): void
-  lightFrame(nowMs: number): Map<string, FixtureState>
+  lightFrame(nowMs: number): Map<string, FixtureState>   // advances to nowMs first (4.6)
   status(): EngineStatus
   handleMediaEvent(e: MediaEvent): void
+  activeCues(): readonly Cue[]                    // frozen cues of live instances (media allowlist)
 }
+
+// createEngine(show, { clock, onMediaCommand?, onChange?, onPanic?, log? }).
+// Callbacks run after the engine state has settled, never mid-update; a callback may call back
+// into the engine. A throwing callback is logged and does not stop the engine.
 
 // engine -> media players. fades are declarative, executed by the renderer
 type MediaCommand =
   | { kind: 'preload'; cueIds: string[] }                                   // warm the standby step
-  | { kind: 'play'; instanceId: string; cue: AudioCue | VideoCue; fadeInMs: number; fadeInCurve: Curve }
+  | { kind: 'play'; instanceId: string; cue: AudioCue | VideoCue; fadeInMs: number; fadeInCurve: Curve
+      lateByMs: number      // >= 0: how far into the cue the engine already is when it issues this.
+                            // Over 50 ms, the player seeks forward and shortens the fade-in by it.
+      replaces: string[] }  // layer-0 video: instances this cue takes over (handoff, 4.5). else []
   | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve } // then stop and report 'stopped'
   | { kind: 'stop'; instanceId: string }                                    // cut now
   | { kind: 'stop-all' }
 
 type MediaEvent =
-  | { kind: 'started'; instanceId: string; durationMs: number | null }
+  | { kind: 'started'; instanceId: string; durationMs: number | null }  // if the cue's media was never
+                                                // probed, the engine adopts this to schedule the natural end
   | { kind: 'ended'; instanceId: string }       // media reached its natural end
   | { kind: 'stopped'; instanceId: string }     // after a fade-out or stop
   | { kind: 'error'; instanceId: string; message: string }
 
 interface EngineStatus {
-  playhead: { sceneId: string; cueId: string } | null
+  playhead: { sceneId: string; cueId: string | null } | null   // cueId null = parked at end of scene
   instances: Array<{
     instanceId: string; cueId: string; sceneId: string; type: Cue['type']; name: string
     state: 'prewait' | 'fading-in' | 'running' | 'fading-out'
@@ -292,8 +378,14 @@ interface EngineStatus {
   }>
   lightMaster: number
   blackout: boolean
+  errors: Array<{ instanceId: string; cueId: string; sceneId: string; name: string; message: string; atMs: number }>
 }
 ```
+
+`elapsedMs` is time since the trigger while in `prewait`, else time since the cue started;
+`remainingMs` is the pre-wait left, else the time until the instance is done (null if unknown).
+`level` of a light cue part-way through a replacement is its highest fixture level. Failed
+instances are finished at once, so their failures surface in `errors` (newest last, at most 20).
 
 Status is pushed to the control window on every state change and at 10 Hz while anything is live.
 A media `error` marks the instance failed, surfaces in status, and finishes the instance so the show
@@ -305,12 +397,38 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 `window.cue`. `contextIsolation` on, `nodeIntegration` off, no remote module.
 
 - control -> main (invoke): `show.get`, `show.replace(show)`, `show.new`, `show.open`, `show.save`,
-  `show.saveAs`, `media.pick(kind)`, `transport.*` (the Engine verbs above), `system.displays`,
-  `system.serialPorts`, `lighting.testOutput(outputId)`, `lighting.identify(fixtureId)`.
+  `show.saveAs`, `media.pick(kind)`, `transport.*` (the Engine verbs above plus `transport.status`),
+  `system.displays`, `system.serialPorts`, `lighting.testOutput(outputId)`,
+  `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
 - main -> control (events): `show.changed`, `show.dirty`, `engine.status`, `lighting.frame`
-  (fixture states + per-output universe bytes, 10 Hz, only while subscribed), `ble.command`.
+  (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
+  `ble.command`.
 - control -> main (BLE bridge): `ble.state` (connection status per fixture).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
+
+Exact payloads and results are in `src/shared/ipc.ts` (`invokeRequestSchemas`, `InvokeResults`,
+`sendPayloadSchemas`, `EventPayloads`). `window.cue` is `{ invoke(channel, payload?), send(channel,
+payload), on(channel, listener) -> unsubscribe, platform }`; the preload only allows the listed
+channels. Main accepts an invoke/send only from the **main frame** of one of its registered
+windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are refused.
+
+- `show.open` and `show.saveAs` show a file dialog; they never take a path from a renderer. A show
+  can be opened at launch with `--show <path>` or `CUE_SHOW`. `show.save` on an untitled show
+  behaves like `show.saveAs`.
+- Unsaved changes: `show.new`, `show.open` and closing the control window (which quits the app)
+  first ask Save / Don't Save / Cancel in a native dialog. Save on an untitled show asks where;
+  cancelling that cancels the whole action.
+- `show.open` reads and validates the new file first. Only if that succeeds does main `stopAll()`
+  the old show and then swap; a file that fails leaves the running show untouched. `show.new`
+  likewise stops the old show just before swapping.
+- A save still writing when New or Open swaps in another show finishes writing the old show's file,
+  but does not give the new show that path and does not mark it saved.
+- One instance only: a second launch exits and focuses the running control window.
+- `media.command` to renderers is the engine's `MediaCommand` except that `play` also carries
+  `url: string | null` (the `cue-media://` URL of the file).
+- `system.displays` is implemented by the foundation; `system.serialPorts` by lighting-io (it needs
+  `serialport`); `media.pick` by the media slice. `media.event` is wired to the engine by the
+  bootstrap.
 
 Editing model: the control window keeps a working copy of the show, edits it locally (with
 undo/redo), and sends `show.replace` debounced. Main validates and rejects a bad payload without
@@ -318,7 +436,19 @@ touching the current show.
 
 Media reaches renderers through a custom `cue-media://` protocol that serves only files referenced
 by the loaded show (looked up by an opaque token, never by a path taken from the URL), with HTTP
-range support so video can seek.
+range support so video can seek. URLs look like `cue-media://media/<token>`; the token is an HMAC
+of the absolute path with a per-run secret. Files of still-live instances stay allowed after an
+edit removes their cue, so a playing video can keep seeking. Only files whose extension is a known
+media type consistent with the ref's `kind` are ever served: audio (`.mp3 .wav .wave .m4a .aac .ogg
+.oga .opus .flac .aif .aiff`, plus the video containers for their soundtrack), video (`.mp4 .m4v
+.mov .webm .mkv .ogv`), image (`.png .jpg .jpeg .gif .webp .bmp .avif`). Anything else is 404,
+even when a show references it.
+
+Every renderer page carries a strict Content-Security-Policy in its HTML: `default-src 'self';
+script-src 'self'; style-src 'self'; img-src 'self' cue-media: data:; media-src cue-media:;
+connect-src 'self' cue-media:; font-src 'self' data:; object-src 'none'; base-uri 'none';
+form-action 'none'`. Only the dev server relaxes it, adding `'unsafe-inline'` to script and style
+and the localhost websocket to `connect-src`, for the Vite client.
 
 ## 7. Lighting output
 
@@ -341,6 +471,7 @@ never throws into the loop and never stops the other outputs.
 ```
 src/shared/**                 model, zod schema, defaults, curves, ipc contract        foundation
 src/main/index.ts             bootstrap and wiring                                      foundation
+src/main/{context,ipc,ipcSender,windows,logger,args,showActions}.ts  context, IPC, windows, show actions  foundation
 src/main/show/**              show store, file IO                                       foundation
 src/main/engine/**            cue engine and light mixer                                foundation
 src/main/mediaProtocol.ts     cue-media:// handler                                      foundation
@@ -348,15 +479,26 @@ src/preload/**                contextBridge                                     
 src/main/lighting/**          output loop, DMX encode, drivers                          lighting-io
 src/renderer/control/ble/**   Web Bluetooth bridge                                      lighting-io
 src/main/media/**             window management, command routing, probing               media
+                              (holds a simulated player until the media slice replaces it)
 src/renderer/audio/**         audio player window                                       media
 src/renderer/output/**        video output window                                       media
 src/renderer/control/**       operator UI (everything but ble/)                         control-ui
+src/renderer/global.d.ts      types window.cue for every renderer                       foundation
+tests/unit/<area>/**          Vitest unit tests                                          each slice adds its own folder
 tests/e2e/**                  Playwright Electron tests                                  each slice adds its own file
+examples/**                   demo show and its media                                    foundation
 ```
 
 The foundation leaves a stub module with a `register(ctx)` entry point for each later slice and
 calls it from `src/main/index.ts`, so later slices fill in their own folders and do not edit the
 bootstrap. A slice that needs a contract change edits `src/shared` and says so in its report.
+
+`register(ctx: MainContext)` (types in `src/main/context.ts`) may return a disposer, awaited for at
+most 3 s on quit. `ctx` holds `engine`, `show` (the store), `ipc` (`handle` / `on` with Zod
+validation, `send`, `broadcast`), `windows` (`create(role, page, opts)` with the secure defaults,
+`get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `onCommand(listener)`), `engineEvents`
+(`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`) and `log`. Renderer pages are
+`src/renderer/{control,audio,output}/index.html`; they are already in the build config.
 
 ## 9. Not in v1
 

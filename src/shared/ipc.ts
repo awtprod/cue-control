@@ -1,0 +1,184 @@
+// The typed IPC contract (DESIGN.md section 6). Every payload that crosses into main has a Zod
+// schema here and is validated by main before use. Results and events are typed only (main is trusted).
+
+import { z } from 'zod'
+import type { EngineStatus, FixtureState, MediaCommand } from './engine'
+import { MediaEventSchema } from './engine'
+import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
+import type { ShowProblem } from './problems'
+import { MediaKindSchema, ShowSchema, type MediaRef, type Show } from './schema'
+
+export * from './ipcChannels'
+
+// ---------- shared result shapes ----------
+
+export interface ShowState {
+  show: Show
+  /** Absolute path of the show file, null while untitled. */
+  filePath: string | null
+  dirty: boolean
+  problems: ShowProblem[]
+}
+
+export type ReplaceResult = { ok: true } | { ok: false; error: string }
+export type OpenResult = { ok: true; state: ShowState } | { ok: false; canceled: true } | { ok: false; canceled: false; error: string }
+export type SaveResult = { ok: true; filePath: string } | { ok: false; canceled: true } | { ok: false; canceled: false; error: string }
+
+export interface DisplayInfo {
+  id: number
+  label: string
+  primary: boolean
+  bounds: { x: number; y: number; width: number; height: number }
+  scaleFactor: number
+}
+
+export interface SerialPortInfo {
+  path: string
+  manufacturer: string | null
+  serialNumber: string | null
+  vendorId: string | null
+  productId: string | null
+}
+
+export type TestOutputResult = { ok: true } | { ok: false; error: string }
+
+// ---------- invoke: request schemas ----------
+
+const none = z.undefined()
+const cueIdPayload = z.object({ cueId: z.string().min(1) })
+const instanceIdPayload = z.object({ instanceId: z.string().min(1) })
+
+export const invokeRequestSchemas = {
+  'show.get': none,
+  /** The control window's working copy. Validated and normalised; a bad payload leaves the current show untouched. */
+  'show.replace': ShowSchema,
+  'show.new': none,
+  /** Shows a file dialog. Paths are never taken from a renderer. */
+  'show.open': none,
+  /** Saves to the current file, or behaves like saveAs when untitled. */
+  'show.save': none,
+  /** Shows a save dialog. */
+  'show.saveAs': none,
+  /** Shows a file dialog and probes the picked file. */
+  'media.pick': z.object({ kind: MediaKindSchema }),
+  'transport.go': none,
+  'transport.fire': cueIdPayload,
+  'transport.setPlayhead': z.object({ cueId: z.string().min(1).nullable() }),
+  'transport.release': instanceIdPayload,
+  'transport.stop': instanceIdPayload,
+  'transport.stopAll': none,
+  'transport.panic': none,
+  'transport.setLightMaster': z.object({ level: z.number().min(0).max(1) }),
+  'transport.setBlackout': z.object({ on: z.boolean() }),
+  'transport.status': none,
+  'system.displays': none,
+  'system.serialPorts': none,
+  'lighting.testOutput': z.object({ outputId: z.string().min(1) }),
+  'lighting.identify': z.object({ fixtureId: z.string().min(1) }),
+  /** Start or stop the 10 Hz `lighting.frame` event for the sending window. */
+  'lighting.subscribeFrames': z.object({ on: z.boolean() }),
+} as const satisfies Record<InvokeChannel, z.ZodType>
+
+export interface InvokeResults {
+  'show.get': ShowState
+  'show.replace': ReplaceResult
+  'show.new': ShowState
+  'show.open': OpenResult
+  'show.save': SaveResult
+  'show.saveAs': SaveResult
+  /** null when the dialog was cancelled. */
+  'media.pick': MediaRef | null
+  'transport.go': void
+  'transport.fire': void
+  'transport.setPlayhead': void
+  'transport.release': void
+  'transport.stop': void
+  'transport.stopAll': void
+  'transport.panic': void
+  'transport.setLightMaster': void
+  'transport.setBlackout': void
+  'transport.status': EngineStatus
+  'system.displays': DisplayInfo[]
+  'system.serialPorts': SerialPortInfo[]
+  'lighting.testOutput': TestOutputResult
+  'lighting.identify': void
+  'lighting.subscribeFrames': void
+}
+
+/** The validated payload main receives. */
+export type InvokeRequest<C extends InvokeChannel> = z.output<(typeof invokeRequestSchemas)[C]>
+/** What a renderer may pass (before defaults and clamping). */
+export type InvokeInput<C extends InvokeChannel> = z.input<(typeof invokeRequestSchemas)[C]>
+export type InvokeArgs<C extends InvokeChannel> = InvokeInput<C> extends undefined ? [] : [payload: InvokeInput<C>]
+export type InvokeResult<C extends InvokeChannel> = InvokeResults[C]
+
+// ---------- send: renderer -> main ----------
+
+export const BleConnectionSchema = z.enum(['disconnected', 'connecting', 'connected', 'error'])
+export type BleConnection = z.infer<typeof BleConnectionSchema>
+
+export const sendPayloadSchemas = {
+  /** BLE bridge -> main: connection status of one Bluetooth fixture. */
+  'ble.state': z.object({
+    fixtureId: z.string().min(1),
+    connection: BleConnectionSchema,
+    message: z.string().max(2_000).nullable(),
+  }),
+  /** Audio / output windows -> main: answers to `media.command`. */
+  'media.event': MediaEventSchema,
+} as const satisfies Record<SendChannel, z.ZodType>
+
+export type SendPayload<C extends SendChannel> = z.input<(typeof sendPayloadSchemas)[C]>
+export type SendRequest<C extends SendChannel> = z.output<(typeof sendPayloadSchemas)[C]>
+
+// ---------- events: main -> renderer ----------
+
+export interface OutputHealth {
+  ok: boolean
+  error: string | null
+}
+
+export interface LightingFrame {
+  /** Engine clock time the frame was computed for. */
+  timeMs: number
+  fixtures: Record<string, FixtureState>
+  /** Per DMX output id, the 512 channel values last sent. */
+  universes: Record<string, Uint8Array>
+  outputs: Record<string, OutputHealth>
+}
+
+export interface BleCommand {
+  fixtureId: string
+  driver: 'neewer'
+  deviceName: string | null
+  variant: string | null
+  state: FixtureState
+}
+
+/**
+ * What the audio and output windows receive. Identical to the engine's MediaCommand except that
+ * `play` carries the `cue-media://` URL for the cue's file (null when the file cannot be served).
+ */
+export type RendererMediaCommand =
+  | Exclude<MediaCommand, { kind: 'play' }>
+  | (Extract<MediaCommand, { kind: 'play' }> & { url: string | null })
+
+export interface EventPayloads {
+  'show.changed': ShowState
+  'show.dirty': { dirty: boolean }
+  'engine.status': EngineStatus
+  'lighting.frame': LightingFrame
+  'ble.command': BleCommand
+  'media.command': RendererMediaCommand
+}
+export type EventPayload<C extends EventChannel> = EventPayloads[C]
+
+// ---------- the API exposed to renderers as window.cue ----------
+
+export interface CueApi {
+  invoke<C extends InvokeChannel>(channel: C, ...args: InvokeArgs<C>): Promise<InvokeResult<C>>
+  send<C extends SendChannel>(channel: C, payload: SendPayload<C>): void
+  /** Subscribe to a main -> renderer event. Returns an unsubscribe function. */
+  on<C extends EventChannel>(channel: C, listener: (payload: EventPayload<C>) => void): () => void
+  readonly platform: string
+}

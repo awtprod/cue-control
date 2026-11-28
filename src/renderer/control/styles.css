@@ -1,0 +1,38 @@
+:root { color-scheme: dark; font-family: system-ui, sans-serif; font-size: 14px; background: #15171a; color: #e6e6e6; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+button { font: inherit; color: inherit; background: #2a2e34; border: 1px solid #3a3f47; border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+button:hover { background: #343941; }
+.app { display: flex; flex-direction: column; height: 100vh; }
+header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #2a2e34; }
+header h1 { font-size: 16px; margin: 0; }
+.file { color: #8a9099; }
+.spacer { flex: 1; }
+.message { background: #5a1f1f; padding: 6px 12px; cursor: pointer; white-space: pre-wrap; }
+.transport { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid #2a2e34; }
+.transport .go { font-size: 22px; font-weight: 700; padding: 10px 36px; background: #1f6f3a; border-color: #2b8d4c; }
+.transport .panic { background: #6f1f1f; border-color: #8d2b2b; }
+.standby { flex: 1; }
+main { flex: 1; display: grid; grid-template-columns: 180px 1fr 300px; min-height: 0; }
+nav, .cues, aside { overflow: auto; padding: 8px 12px; }
+nav { border-right: 1px solid #2a2e34; display: flex; flex-direction: column; gap: 4px; }
+nav button { text-align: left; }
+nav button.selected { background: #2f4b6e; border-color: #3d6290; }
+h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #8a9099; margin: 8px 0; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #23272c; white-space: nowrap; }
+tr.standby { background: #2b3b2b; }
+tr.disabled { opacity: 0.45; }
+tbody tr { cursor: default; }
+aside { border-left: 1px solid #2a2e34; }
+.instance { border: 1px solid #2a2e34; border-radius: 4px; padding: 6px; margin-bottom: 6px; }
+.instance .row { display: flex; justify-content: space-between; gap: 6px; align-items: center; }
+.instance .small { font-size: 12px; color: #a0a6ae; margin-top: 4px; }
+.instance .small button { padding: 1px 6px; font-size: 12px; }
+.meter { height: 6px; background: #23272c; border-radius: 3px; margin-top: 4px; overflow: hidden; }
+.meter div { height: 100%; background: #4c9be8; }
+.instance.fading-out .meter div { background: #e8a04c; }
+.instance.prewait .meter div { background: #666; }
+.empty { color: #8a9099; }
+.error { color: #ff8a8a; font-size: 12px; margin-bottom: 4px; }
+.problem { color: #e8c84c; font-size: 12px; margin-bottom: 4px; }
