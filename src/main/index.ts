@@ -26,7 +26,7 @@ const log = createLogger('main')
 
 // Must happen before 'ready'.
 protocol.registerSchemesAsPrivileged([
-  { scheme: MEDIA_SCHEME, privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true } },
+  { scheme: MEDIA_SCHEME, privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } },
 ])
 
 function errorMessage(err: unknown): string {
@@ -87,6 +87,7 @@ async function main(): Promise<void> {
     windows,
     media: {
       urlFor: (ref) => registry.urlFor(ref, store.path()),
+      temporaryUrl: (absPath, kind) => registry.temporaryUrl(absPath, kind),
       onCommand: (l) => mediaCommands.on(l),
     },
     engineEvents: {

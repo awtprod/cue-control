@@ -28,7 +28,7 @@ export const INVOKE_CHANNELS = [
 ] as const
 
 /** Renderer -> main, fire and forget (ipcRenderer.send). */
-export const SEND_CHANNELS = ['ble.state', 'media.event'] as const
+export const SEND_CHANNELS = ['ble.state', 'media.event', 'media.probeResult'] as const
 
 /** Main -> renderer events (webContents.send). */
 export const EVENT_CHANNELS = [
@@ -38,6 +38,7 @@ export const EVENT_CHANNELS = [
   'lighting.frame',
   'ble.command',
   'media.command',
+  'media.probe',
 ] as const
 
 export type InvokeChannel = (typeof INVOKE_CHANNELS)[number]

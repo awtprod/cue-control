@@ -70,6 +70,8 @@ interface Entry {
 export class MediaRegistry {
   private readonly secret: Buffer
   private entries = new Map<string, Entry>()
+  /** Files allowed outside the show for a short while (probing a file the operator just picked). Refcounted. */
+  private readonly temporary = new Map<string, Entry & { count: number }>()
 
   constructor(secret: Buffer = randomBytes(32)) {
     this.secret = secret
@@ -100,8 +102,31 @@ export class MediaRegistry {
     return this.entries.has(token) ? `${MEDIA_SCHEME}://${HOST}/${token}` : null
   }
 
+  /**
+   * Serve one file that is not (yet) in the show until `release` is called, e.g. to probe a file
+   * the operator just picked. Null when the extension is not servable for `kind`.
+   */
+  temporaryUrl(absPath: string, kind: MediaKind): { url: string; release: () => void } | null {
+    if (!isServable(absPath, kind)) return null
+    const token = this.tokenForPath(absPath)
+    const held = this.temporary.get(token)
+    if (held && held.kind === kind) held.count++
+    else if (held) return null // the same file is already being probed as another kind
+    else this.temporary.set(token, { absPath, kind, count: 1 })
+    let released = false
+    return {
+      url: `${MEDIA_SCHEME}://${HOST}/${token}`,
+      release: () => {
+        if (released) return
+        released = true
+        const e = this.temporary.get(token)
+        if (e && --e.count <= 0) this.temporary.delete(token)
+      },
+    }
+  }
+
   lookup(token: string): Entry | null {
-    return this.entries.get(token) ?? null
+    return this.entries.get(token) ?? this.temporary.get(token) ?? null
   }
 
   size(): number {
@@ -163,6 +188,9 @@ export async function handleMediaRequest(request: Request, registry: MediaRegist
     'accept-ranges': 'bytes',
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
+    // Players fetch and decode audio, and route <video>/<audio> through Web Audio, which needs CORS
+    // (the pages are file:// or the dev server; tokens are unguessable and only our pages exist).
+    'access-control-allow-origin': '*',
   }
   const range = parseRange(request.headers.get('range'), size)
   if (range === 'unsatisfiable') return plain(416, 'Range not satisfiable', { 'content-range': `bytes */${size}` })

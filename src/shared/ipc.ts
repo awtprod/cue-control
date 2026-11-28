@@ -6,7 +6,7 @@ import type { EngineStatus, FixtureState, MediaCommand } from './engine'
 import { MediaEventSchema } from './engine'
 import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
 import type { ShowProblem } from './problems'
-import { MediaKindSchema, ShowSchema, type MediaRef, type Show } from './schema'
+import { MediaKindSchema, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
 
 export * from './ipcChannels'
 
@@ -126,6 +126,14 @@ export const sendPayloadSchemas = {
   }),
   /** Audio / output windows -> main: answers to `media.command`. */
   'media.event': MediaEventSchema,
+  /** Audio window -> main: the answer to one `media.probe`. Unknown values are null. */
+  'media.probeResult': z.object({
+    requestId: z.string().min(1).max(100),
+    durationMs: z.number().nonnegative().nullable(),
+    width: z.number().int().positive().max(100_000).nullable(),
+    height: z.number().int().positive().max(100_000).nullable(),
+    error: z.string().max(2_000).nullable(),
+  }),
 } as const satisfies Record<SendChannel, z.ZodType>
 
 export type SendPayload<C extends SendChannel> = z.input<(typeof sendPayloadSchemas)[C]>
@@ -160,8 +168,27 @@ export interface BleCommand {
  * `play` carries the `cue-media://` URL for the cue's file (null when the file cannot be served).
  */
 export type RendererMediaCommand =
-  | Exclude<MediaCommand, { kind: 'play' }>
+  | Exclude<MediaCommand, { kind: 'play' | 'preload' }>
   | (Extract<MediaCommand, { kind: 'play' }> & { url: string | null })
+  | (Extract<MediaCommand, { kind: 'preload' }> & { items: PreloadItem[] })
+
+/**
+ * One standby cue a player should warm, resolved by main (a renderer cannot map cue ids to files).
+ * A `preload` lists the items for the receiving window only; anything warmed earlier and not listed
+ * again may be released.
+ */
+export interface PreloadItem {
+  cueId: string
+  cue: AudioCue | VideoCue
+  url: string
+}
+
+/** Main -> audio window: read the duration (and size) of a file the operator just picked. */
+export interface MediaProbeRequest {
+  requestId: string
+  url: string
+  kind: MediaKind
+}
 
 export interface EventPayloads {
   'show.changed': ShowState
@@ -170,6 +197,7 @@ export interface EventPayloads {
   'lighting.frame': LightingFrame
   'ble.command': BleCommand
   'media.command': RendererMediaCommand
+  'media.probe': MediaProbeRequest
 }
 export type EventPayload<C extends EventChannel> = EventPayloads[C]
 

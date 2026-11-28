@@ -11,7 +11,7 @@ import type {
   SendChannel,
   SendRequest,
 } from '../shared/ipc'
-import type { MediaRef } from '../shared/schema'
+import type { MediaKind, MediaRef } from '../shared/schema'
 import type { Engine } from './engine'
 import type { ShowStore } from './show'
 
@@ -68,6 +68,11 @@ export interface WindowRegistry {
 export interface MediaBridge {
   /** cue-media:// URL for a media ref of the loaded show (or of a live instance); null when it cannot be served. */
   urlFor(ref: MediaRef): string | null
+  /**
+   * Serve a file outside the show until `release()` (e.g. probing a freshly picked file). Null when
+   * its extension is not servable for `kind`.
+   */
+  temporaryUrl(absPath: string, kind: MediaKind): { url: string; release: () => void } | null
   /** Media commands from the engine, in order. Returns an unsubscribe function. */
   onCommand(listener: (cmd: MediaCommand) => void): () => void
 }

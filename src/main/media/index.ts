@@ -1,16 +1,255 @@
-// Media playback (DESIGN.md sections 2 and 6) — owned by the media slice.
-// Expected here eventually: audio/output window management (ctx.windows.create('audio', 'audio', ...)),
-// routing ctx.media.onCommand to those windows as `media.command` (with ctx.media.urlFor for the URL),
-// probing, and the media.pick handler. `media.event` from renderers is already wired to the engine
-// by the bootstrap. Until then a simulated player keeps the engine fully exercisable.
+// Media playback, main side (DESIGN.md 2, 5, 6). Electron wiring for the router in router.ts:
+// the hidden audio window, one output window per video output, media.pick, probing, and the
+// session permission policy. Set CUE_MEDIA=simulated to run the old simulated player instead
+// (no windows, no sound), e.g. on a machine without a display.
 
+import { app, dialog, screen, session, type BrowserWindow, type Session } from 'electron'
+import type { RendererMediaCommand } from '../../shared/ipc'
 import type { MainContext, SliceRegister } from '../context'
+import { allowDevice, allowPermission } from './permissions'
+import { pickMedia } from './pick'
+import type { DisplayGeometry, Placement } from './placement'
+import { AUDIO_KEY, MediaRouter, outputTitle, type PlayerWindow, type PlayerWindowEvents, type WindowSpec } from './router'
 import { startSimulatedPlayer } from './simulatedPlayer'
 
-export const register: SliceRegister = (ctx: MainContext) =>
-  startSimulatedPlayer({
-    onCommand: (l) => ctx.media.onCommand(l),
+/** Output and audio windows are created once the control window has loaded (it must be the app's first window). */
+const CONTROL_WAIT_MS = 10_000
+
+export const register: SliceRegister = (ctx: MainContext) => {
+  if (process.env['CUE_MEDIA'] === 'simulated') {
+    return startSimulatedPlayer({
+      onCommand: (l) => ctx.media.onCommand(l),
+      emit: (e) => ctx.engine.handleMediaEvent(e),
+      paths: ctx.mediaPaths,
+      log: ctx.log.child('media-sim'),
+    })
+  }
+  const log = ctx.log.child('media')
+  const testHooks = process.env['CUE_TEST_HOOKS'] === '1'
+  const disposers: Array<() => void> = []
+  let quitting = false
+
+  // ---- permissions: our windows may pick speakers and read audio device labels; nothing else.
+  const fromOurs = (contents: Electron.WebContents | null) => contents !== null && !contents.isDestroyed() && ctx.windows.roleOf(contents) !== null
+  const secure = (s: Session) => {
+    s.setPermissionRequestHandler((contents, permission, callback, details) => {
+      const mediaTypes = 'mediaTypes' in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : []
+      const ok = allowPermission({ permission, mediaTypes, fromOurWindow: fromOurs(contents), kind: 'request' })
+      if (!ok) log.warn(`denied permission request "${permission}"`)
+      callback(ok)
+    })
+    s.setPermissionCheckHandler((contents, permission, _origin, details) => {
+      const mediaTypes = typeof details.mediaType === 'string' ? [details.mediaType] : []
+      return allowPermission({ permission, mediaTypes, fromOurWindow: fromOurs(contents), kind: 'check' })
+    })
+    s.setDevicePermissionHandler(() => allowDevice())
+  }
+  secure(session.defaultSession)
+  const onSession = (s: Session) => secure(s)
+  app.on('session-created', onSession)
+  disposers.push(() => app.removeListener('session-created', onSession))
+
+  // ---- windows
+  const displays = (): DisplayGeometry[] => {
+    const primary = screen.getPrimaryDisplay().id
+    return screen.getAllDisplays().map((d) => ({ id: d.id, bounds: { ...d.bounds }, workArea: { ...d.workArea }, primary: d.id === primary }))
+  }
+
+  const createWindow = (spec: WindowSpec, events: PlayerWindowEvents): PlayerWindow => {
+    const query: Record<string, string> = testHooks ? { testHooks: '1' } : {}
+    let win: BrowserWindow
+    if (spec.kind === 'audio') {
+      win = ctx.windows.create(AUDIO_KEY, 'audio', {
+        query,
+        window: { show: false, width: 320, height: 200, skipTaskbar: true, title: 'Cue Control audio', backgroundColor: '#000000' },
+      })
+    } else {
+      const p = spec.placement
+      win = ctx.windows.create(spec.key, 'output', {
+        query: { ...query, outputId: spec.output.id },
+        window: {
+          show: false,
+          title: outputTitle(spec.output),
+          backgroundColor: '#000000',
+          frame: p.mode === 'windowed',
+          resizable: true,
+          autoHideMenuBar: true,
+          ...p.bounds,
+          ...(p.mode === 'windowed' ? { minWidth: 160, minHeight: 90 } : {}),
+        },
+      })
+      win.setMenuBarVisibility(false)
+      win.once('ready-to-show', () => {
+        if (win.isDestroyed()) return
+        // Never steal focus from the control window.
+        win.showInactive()
+        if (p.mode === 'fullscreen') win.setFullScreen(true)
+      })
+    }
+    win.webContents.setBackgroundThrottling(false)
+    let closedByUs = false
+    let loaded = false
+    const contents = win.webContents
+    contents.on('did-finish-load', () => {
+      loaded = true
+      events.ready()
+    })
+    contents.on('did-start-loading', () => {
+      if (!loaded) return
+      loaded = false
+      events.lost('page reloaded')
+    })
+    contents.on('render-process-gone', (_e, details) => events.gone(`crashed (${details.reason})`))
+    contents.on('unresponsive', () => log.warn(`${spec.key} renderer is unresponsive`))
+    win.on('closed', () => {
+      if (!closedByUs && !quitting) events.gone('was closed')
+    })
+    return {
+      send(cmd: RendererMediaCommand) {
+        if (!contents.isDestroyed()) ctx.ipc.send(contents, 'media.command', cmd)
+      },
+      probe(req) {
+        if (!contents.isDestroyed()) ctx.ipc.send(contents, 'media.probe', req)
+      },
+      place(placement: Placement) {
+        if (win.isDestroyed()) return
+        if (placement.mode === 'fullscreen') {
+          if (win.isFullScreen()) win.setFullScreen(false)
+          win.setBounds(placement.bounds)
+          win.setFullScreen(true)
+        } else {
+          if (win.isFullScreen()) win.setFullScreen(false)
+          win.setBounds(placement.bounds)
+        }
+      },
+      setTitle(title) {
+        if (!win.isDestroyed()) win.setTitle(title)
+      },
+      close() {
+        closedByUs = true
+        if (win.isDestroyed()) return
+        // A crashed or hung renderer may never answer `close`; destroy is immediate and final.
+        win.destroy()
+      },
+    }
+  }
+
+  const router = new MediaRouter({
+    createWindow,
+    displays,
+    show: () => ctx.show.current(),
+    urlFor: (ref) => ctx.media.urlFor(ref),
     emit: (e) => ctx.engine.handleMediaEvent(e),
-    paths: ctx.mediaPaths,
-    log: ctx.log.child('media-sim'),
+    log,
+    clock: { now: () => performance.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) },
   })
+
+  disposers.push(ctx.media.onCommand((cmd) => router.handle(cmd)))
+  // The bootstrap forwards media.event to the engine; the router only watches which instances end.
+  disposers.push(ctx.ipc.on('media.event', (e) => router.observe(e)))
+  disposers.push(
+    ctx.ipc.on('media.probeResult', (result, sender) => {
+      if (ctx.windows.roleOf(sender) !== AUDIO_KEY) {
+        log.warn('ignored a probe result that did not come from the audio window')
+        return
+      }
+      router.onProbeResult(result)
+    }),
+  )
+  disposers.push(ctx.show.on('changed', () => router.reconcile()))
+  const onDisplays = () => router.reconcile()
+  for (const ev of ['display-added', 'display-removed', 'display-metrics-changed'] as const) {
+    screen.on(ev as 'display-added', onDisplays)
+    disposers.push(() => screen.removeListener(ev as 'display-added', onDisplays))
+  }
+  const onQuit = () => {
+    quitting = true
+  }
+  app.on('before-quit', onQuit)
+  disposers.push(() => app.removeListener('before-quit', onQuit))
+
+  // ---- media.pick
+  const offPick = ctx.ipc.handle('media.pick', async ({ kind }, sender) => {
+    const parent = ctx.windows.get('control')
+    return pickMedia(kind, {
+      async showOpenDialog({ title, filters }) {
+        const opts = { title, properties: ['openFile' as const], filters }
+        const owner = parent && parent.webContents === sender ? parent : null
+        const picked = owner ? await dialog.showOpenDialog(owner, opts) : await dialog.showOpenDialog(opts)
+        return picked.canceled ? null : (picked.filePaths[0] ?? null)
+      },
+      async probe(absPath, k, timeoutMs) {
+        const temp = ctx.media.temporaryUrl(absPath, k)
+        if (temp === null) return { durationMs: null, width: null, height: null, error: 'Not a supported file type' }
+        try {
+          return await router.probe(temp.url, k, timeoutMs)
+        } finally {
+          temp.release()
+        }
+      },
+      toStored: (abs) => ctx.mediaPaths.toStored(abs),
+      log,
+    })
+  })
+  disposers.push(offPick)
+
+  // ---- start once the control window has loaded, painted and gone idle. It stays the app's
+  // first window (the OS, and test tools, treat the first window as the main one), and the
+  // operator UI is never competing with our windows while it boots. Commands that arrive before
+  // the players are up are queued by the router (with lateByMs adjusted), so nothing is lost.
+  let started = false
+  let watching = false
+  const startNow = () => {
+    if (started || quitting) return
+    started = true
+    app.removeListener('browser-window-created', onWindow)
+    clearTimeout(fallback)
+    router.start()
+  }
+  const watchControl = () => {
+    const control = ctx.windows.get('control')
+    if (control === null || watching) return
+    watching = true
+    const contents = control.webContents
+    const loaded = new Promise<void>((resolve) => {
+      if (!contents.isLoading() && contents.getURL() !== '') resolve()
+      else contents.once('did-finish-load', () => resolve())
+    })
+    const painted = new Promise<void>((resolve) => {
+      if (control.isVisible()) resolve()
+      else control.once('ready-to-show', () => resolve())
+    })
+    Promise.all([loaded, painted])
+      // One round trip through the control renderer's main thread: it has finished booting.
+      .then(() => (contents.isDestroyed() ? undefined : contents.executeJavaScript('0', false)))
+      .then(
+        () => setTimeout(startNow, 200),
+        (err: unknown) => {
+          log.warn('could not wait for the control window; opening media windows now', err)
+          startNow()
+        },
+      )
+  }
+  // `browser-window-created` fires inside the BrowserWindow constructor, before the registry knows its role.
+  const onWindow = () => setImmediate(watchControl)
+  app.on('browser-window-created', onWindow)
+  const fallback = setTimeout(() => {
+    log.warn(`the control window was not ready within ${CONTROL_WAIT_MS} ms; opening media windows anyway`)
+    startNow()
+  }, CONTROL_WAIT_MS)
+  watchControl()
+
+  return () => {
+    quitting = true
+    clearTimeout(fallback)
+    app.removeListener('browser-window-created', onWindow)
+    for (const d of disposers.reverse()) {
+      try {
+        d()
+      } catch (err) {
+        log.error('media disposer failed', err)
+      }
+    }
+    router.dispose()
+  }
+}
