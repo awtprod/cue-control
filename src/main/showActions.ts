@@ -25,6 +25,8 @@ export interface ShowActions {
   /** Returns the (possibly unchanged, if cancelled) state. */
   newShow(): Promise<ShowState>
   open(): Promise<OpenResult>
+  /** Open a given show file (from the OS: a double-clicked show file), with the same guard and validation as open(). */
+  openPath(path: string): Promise<OpenResult>
 }
 
 function errorMessage(err: unknown): string {
@@ -63,6 +65,18 @@ export function createShowActions(deps: { store: ShowStore; engine: Pick<Engine,
     return saved.ok
   }
 
+  const loadAndAdopt = async (path: string): Promise<OpenResult> => {
+    let loaded
+    try {
+      // Parse and validate first: a file that fails leaves the running show untouched.
+      loaded = await store.load(path)
+    } catch (err) {
+      return { ok: false, canceled: false, error: errorMessage(err) }
+    }
+    engine.stopAll()
+    return { ok: true, state: store.adopt(loaded) }
+  }
+
   return {
     save,
     saveAs,
@@ -76,15 +90,11 @@ export function createShowActions(deps: { store: ShowStore; engine: Pick<Engine,
       if (!(await confirmDiscard())) return { ok: false, canceled: true }
       const path = await dialogs.pickOpenPath()
       if (path === null) return { ok: false, canceled: true }
-      let loaded
-      try {
-        // Parse and validate first: a file that fails leaves the running show untouched.
-        loaded = await store.load(path)
-      } catch (err) {
-        return { ok: false, canceled: false, error: errorMessage(err) }
-      }
-      engine.stopAll()
-      return { ok: true, state: store.adopt(loaded) }
+      return loadAndAdopt(path)
+    },
+    async openPath(path) {
+      if (!(await confirmDiscard())) return { ok: false, canceled: true }
+      return loadAndAdopt(path)
     },
   }
 }

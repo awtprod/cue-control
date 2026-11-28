@@ -1,0 +1,166 @@
+name: Build installers
+
+# Builds the installers on each OS's own runner, smoke-tests the packaged app there
+# (scripts/smoke-packaged.mts), and uploads the installers. A v* tag also gets a DRAFT release with
+# the installers attached; publishing it stays a manual step. Unsigned builds: no secrets needed.
+
+on:
+  push:
+    branches: [dev, main]
+    tags: ['v*']
+  # Pull requests that touch packaging are built and smoke-tested too (never released).
+  pull_request:
+    paths:
+      - electron-builder.yml
+      - build/**
+      - scripts/**
+      - examples/**
+      - src/main/**
+      - package.json
+      - package-lock.json
+      - tests/e2e/packaged.spec.ts
+      - .github/workflows/build.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            target: --win --x64
+            slug: win-x64
+          - name: macOS arm64
+            os: macos-latest
+            target: --mac --arm64
+            slug: mac-arm64
+          # Built and smoke-tested on an Intel Mac, so the x64 app runs natively (no Rosetta).
+          - name: macOS x64
+            os: macos-15-intel
+            target: --mac --x64
+            slug: mac-x64
+          - name: Linux x64
+            os: ubuntu-latest
+            target: --linux --x64
+            slug: linux-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # Unsigned builds: never look for a signing identity in the keychain.
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      # Electron and electron-builder's own downloads (Electron zips, NSIS, AppImage and fpm tools).
+      - name: Cache the Electron and electron-builder downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-builder-${{ matrix.slug }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Install
+        run: npm ci
+
+      - name: Download the Electron binary
+        run: node -e "console.log(require('electron'))"
+
+      - name: Install xvfb
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v xvfb-run >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb
+          fi
+
+      - name: Build the app
+        run: npm run build
+
+      - name: Build the installers
+        run: npx electron-builder ${{ matrix.target }} --publish never
+
+      - name: Smoke-test the packaged app
+        run: npm run smoke:packaged
+
+      - name: Upload the installers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CueControl-${{ matrix.slug }}
+          path: |
+            dist/CueControl-*
+            !dist/*.blockmap
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload smoke-test screenshots and traces
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-${{ matrix.slug }}
+          path: |
+            artifacts/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The tag matches package.json
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match package.json version ${version}"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: CueControl-*
+          path: release
+          merge-multiple: true
+
+      - name: Create or update the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l release
+          notes="Unsigned builds. See the README section \"Download and install\" for the first-launch steps on Windows and macOS."
+          existing="$(gh release list --limit 100 --json tagName,isDraft --jq ".[] | select(.tagName == \"${GITHUB_REF_NAME}\") | .isDraft")"
+          if [ "${existing}" = "true" ]; then
+            gh release upload "${GITHUB_REF_NAME}" release/* --clobber
+          elif [ -n "${existing}" ]; then
+            echo "::error::a published release for ${GITHUB_REF_NAME} already exists; not touching it"
+            exit 1
+          else
+            gh release create "${GITHUB_REF_NAME}" release/* --draft --verify-tag --title "Cue Control ${GITHUB_REF_NAME}" --notes "${notes}"
+          fi

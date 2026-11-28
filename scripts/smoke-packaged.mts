@@ -1,0 +1,347 @@
+// Packaged-app smoke test driver: `npm run smoke:packaged [-- --dist dist --target nsis,zip]`.
+//
+// For each installer built for this OS it installs or unpacks it the way a user would, checks what
+// the installer registered, then runs tests/e2e/packaged.spec.ts (Playwright) against the installed
+// executable with its own profile, then uninstalls / unmounts and checks nothing is left running.
+//
+//   Windows  nsis      silent per-user install (/S /D=...), .cueshow registered under HKCU, uninstall
+//            zip       the portable zip, unpacked
+//   macOS    dmg       mounted read-only; ad-hoc signature valid, .cueshow document type in Info.plist
+//   Linux    appimage  run with APPIMAGE_EXTRACT_AND_RUN=1 (no FUSE needed) under xvfb-run
+//            deb       unpacked with dpkg-deb; file modes, desktop entry and MIME type checked
+//
+// Every step is bounded; on timeout or failure the whole process tree is killed, and temp
+// directories, mounts and installs are removed on every path.
+
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+
+const root = resolve(import.meta.dirname, '..')
+const require = createRequire(import.meta.url)
+const playwrightCli = require.resolve('@playwright/test/cli')
+
+const STEP_TIMEOUT_MS = 180_000
+const TEST_TIMEOUT_MS = 420_000
+const UNINSTALL_TIMEOUT_MS = 120_000
+
+type Target = 'nsis' | 'zip' | 'dmg' | 'appimage' | 'deb'
+const DEFAULT_TARGETS: Record<string, Target[]> = { win32: ['nsis', 'zip'], darwin: ['dmg'], linux: ['appimage', 'deb'] }
+
+function argValue(name: string): string | undefined {
+  const i = process.argv.indexOf(name)
+  return i >= 0 ? process.argv[i + 1] : undefined
+}
+const dist = resolve(root, argValue('--dist') ?? 'dist')
+const targets = (argValue('--target')?.split(',') as Target[] | undefined) ?? DEFAULT_TARGETS[process.platform] ?? []
+if (targets.length === 0) throw new Error(`no smoke targets for ${process.platform}`)
+
+// ------------------------------------------------------------------ processes
+
+const live = new Set<ChildProcess>()
+
+function killTree(child: ChildProcess): void {
+  if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', timeout: 30_000 })
+  } else {
+    try {
+      process.kill(-child.pid, 'SIGKILL') // the child leads its own process group (detached)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err
+    }
+  }
+}
+
+/** Run a command to completion within `timeoutMs`; reject on a non-zero exit, kill its tree on timeout. */
+function run(cmd: string, args: string[], opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv; capture?: boolean } = {}): Promise<string> {
+  const timeoutMs = opts.timeoutMs ?? STEP_TIMEOUT_MS
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn(cmd, args, {
+      env: opts.env ?? process.env,
+      stdio: opts.capture === false ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    })
+    live.add(child)
+    let out = ''
+    child.stdout?.on('data', (d: Buffer) => (out += d.toString()))
+    child.stderr?.on('data', (d: Buffer) => (out += d.toString()))
+    const timer = setTimeout(() => {
+      killTree(child)
+      rejectRun(new Error(`${cmd} ${args.join(' ')}: no exit after ${timeoutMs} ms (killed)\n${out}`))
+    }, timeoutMs)
+    child.on('error', (err) => {
+      clearTimeout(timer)
+      live.delete(child)
+      rejectRun(new Error(`${cmd}: ${err.message}`))
+    })
+    child.on('exit', (code, signal) => {
+      clearTimeout(timer)
+      live.delete(child)
+      if (code === 0) resolveRun(out)
+      else rejectRun(new Error(`${cmd} ${args.join(' ')} exited with ${code ?? signal}\n${out}`))
+    })
+  })
+}
+
+/** Processes (other than this one) whose command line contains `needle`. */
+function processesMatching(needle: string): Array<{ pid: number; command: string }> {
+  if (process.platform === 'win32') {
+    const ps = spawnSync(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ExecutablePath) $($_.CommandLine)" }'],
+      { encoding: 'utf8', timeout: 60_000, windowsHide: true },
+    )
+    if (ps.status !== 0) throw new Error(`could not list processes: ${ps.stderr}`)
+    return ps.stdout
+      .split(/\r?\n/)
+      .map((l) => ({ pid: Number(l.split('\t')[0]), command: l.slice(l.indexOf('\t') + 1) }))
+      .filter((p) => p.pid !== process.pid && p.command.toLowerCase().includes(needle.toLowerCase()))
+  }
+  const ps = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8', timeout: 30_000 })
+  if (ps.status !== 0) throw new Error(`could not list processes: ${ps.stderr}`)
+  return ps.stdout
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '')
+    .map((l) => ({ pid: Number(l.split(/\s+/)[0]), command: l.slice(l.search(/\s/) + 1) }))
+    .filter((p) => p.pid !== process.pid && p.command.includes(needle))
+}
+
+function killPids(pids: number[]): void {
+  for (const pid of pids) {
+    if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 30_000 })
+    else {
+      try {
+        process.kill(pid, 'SIGKILL')
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err
+      }
+    }
+  }
+}
+
+/** Fails if anything started from `needle` (a profile or install dir) is still running after `graceMs`. */
+async function expectNothingRunning(needle: string, graceMs = 10_000): Promise<void> {
+  const until = Date.now() + graceMs
+  let left = processesMatching(needle)
+  while (left.length > 0 && Date.now() < until) {
+    await sleep(500)
+    left = processesMatching(needle)
+  }
+  if (left.length > 0) {
+    killPids(left.map((p) => p.pid))
+    throw new Error(`still running after quit (now killed):\n${left.map((p) => `  ${p.pid} ${p.command}`).join('\n')}`)
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function waitFor(what: string, ok: () => boolean, timeoutMs: number): Promise<void> {
+  const until = Date.now() + timeoutMs
+  while (!ok()) {
+    if (Date.now() > until) throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`)
+    await sleep(500)
+  }
+}
+
+// ------------------------------------------------------------------ targets
+
+interface Prepared {
+  exe: string
+  env?: Record<string, string>
+  /** Undo the install / mount. Runs on every path. */
+  cleanup: Array<() => Promise<void>>
+}
+
+function artifact(suffix: string): string {
+  const files = existsSync(dist) ? readdirSync(dist).filter((f) => f.startsWith('CueControl-') && f.endsWith(suffix)) : []
+  if (files.length !== 1) throw new Error(`expected exactly one CueControl-*${suffix} in ${dist}, found ${files.length ? files.join(', ') : 'none'}`)
+  return join(dist, files[0] as string)
+}
+
+function check(ok: boolean, what: string): void {
+  if (!ok) throw new Error(`check failed: ${what}`)
+  console.log(`  ok: ${what}`)
+}
+
+async function prepare(target: Target, work: string): Promise<Prepared> {
+  const cleanup: Prepared['cleanup'] = []
+  switch (target) {
+    case 'nsis': {
+      const installer = artifact('-win-x64.exe')
+      const dir = join(work, 'install')
+      // NSIS wants /D= last and unquoted, so the path must not contain spaces.
+      if (/\s/.test(dir)) throw new Error(`install dir must not contain spaces: ${dir}`)
+      await run(installer, ['/S', `/D=${dir}`])
+      const exe = join(dir, 'Cue Control.exe')
+      const uninstaller = join(dir, 'Uninstall Cue Control.exe')
+      cleanup.push(async () => {
+        if (!existsSync(uninstaller)) return
+        await run(uninstaller, ['/S'], { timeoutMs: UNINSTALL_TIMEOUT_MS })
+        // The uninstaller hands over to a copy of itself in %TEMP% and returns at once.
+        await waitFor('the uninstaller to remove the app', () => !existsSync(exe), UNINSTALL_TIMEOUT_MS)
+        check(spawnSync('reg', ['query', 'HKCU\\Software\\Classes\\.cueshow'], { windowsHide: true }).status !== 0, 'uninstall removed the .cueshow association')
+        console.log('  ok: uninstalled')
+      })
+      check(existsSync(exe), 'installed per-user without elevation')
+      check(existsSync(uninstaller), 'uninstaller present')
+      check(existsSync(join(dir, 'resources', 'examples', 'demo.cueshow')), 'demo show installed')
+      const assoc = spawnSync('reg', ['query', 'HKCU\\Software\\Classes\\.cueshow', '/ve'], { encoding: 'utf8', windowsHide: true })
+      check(assoc.status === 0, `.cueshow registered for the current user (${assoc.stdout.trim().split(/\r?\n/).pop() ?? ''})`)
+      // The one-click installer may start the app after installing; stop that copy (default profile).
+      await sleep(3_000)
+      const started = processesMatching(dir)
+      if (started.length > 0) {
+        console.log(`  note: the installer started the app (${started.length} process(es)); stopping it`)
+        killPids(started.map((p) => p.pid))
+      }
+      return { exe, cleanup }
+    }
+    case 'zip': {
+      const zip = artifact('-win-x64-portable.zip')
+      const dir = join(work, 'portable')
+      mkdirSync(dir)
+      // Windows' own bsdtar (System32, Windows 10 1803+) reads zip; a GNU tar earlier on PATH would not.
+      await run(join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', zip, '-C', dir])
+      const exe = join(dir, 'Cue Control.exe')
+      check(existsSync(exe), 'portable zip contains Cue Control.exe')
+      return { exe, cleanup }
+    }
+    case 'dmg': {
+      const dmg = artifact(`-mac-${process.arch}.dmg`)
+      const mnt = join(work, 'mnt')
+      mkdirSync(mnt)
+      await run('hdiutil', ['attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mnt, dmg])
+      cleanup.push(async () => {
+        await run('hdiutil', ['detach', mnt, '-force'])
+      })
+      const app = join(mnt, 'Cue Control.app')
+      const exe = join(app, 'Contents', 'MacOS', 'Cue Control')
+      check(existsSync(exe), 'dmg contains Cue Control.app')
+      check(existsSync(join(mnt, 'Applications')), 'dmg has the Applications drop link')
+      await run('codesign', ['--verify', '--deep', '--strict', app])
+      console.log('  ok: code signature (ad-hoc) is valid')
+      const plist = join(app, 'Contents', 'Info.plist')
+      const ext = (await run('plutil', ['-extract', 'CFBundleDocumentTypes.0.CFBundleTypeExtensions.0', 'raw', '-o', '-', plist])).trim()
+      check(ext === 'cueshow', `Info.plist declares the .cueshow document type (${ext})`)
+      const archs = (await run('lipo', ['-archs', exe])).trim()
+      check(archs.split(/\s+/).includes(process.arch === 'arm64' ? 'arm64' : 'x86_64'), `executable architecture ${archs}`)
+      check(existsSync(join(app, 'Contents', 'Resources', 'examples', 'demo.cueshow')), 'demo show in Contents/Resources')
+      return { exe, cleanup }
+    }
+    case 'appimage': {
+      const image = artifact('-linux-x64.AppImage')
+      chmodSync(image, 0o755)
+      const tmp = join(work, 'appimage-tmp')
+      mkdirSync(tmp)
+      // The AppImage runtime normally mounts itself with FUSE; extract-and-run needs no FUSE and is
+      // cleaned up by the runtime on exit (and with `work` here in any case).
+      return { exe: image, env: { APPIMAGE_EXTRACT_AND_RUN: '1', TMPDIR: tmp }, cleanup }
+    }
+    case 'deb': {
+      const deb = artifact('-linux-x64.deb')
+      const fields = await run('dpkg-deb', ['-f', deb, 'Package', 'Architecture', 'Depends'])
+      console.log(fields.trim().replace(/^/gm, '  '))
+      check(/Architecture: amd64/.test(fields), 'deb architecture amd64')
+      const listing = await run('dpkg-deb', ['-c', deb])
+      const entries = listing.split('\n').filter((l) => l.includes('./opt/') || l.includes('./usr/'))
+      const badDirs = entries.filter((l) => l.startsWith('d') && !l.startsWith('drwxr-xr-x'))
+      check(badDirs.length === 0, `deb directories are world-readable (0755)${badDirs.length ? `: ${badDirs.slice(0, 3).join(' | ')}` : ''}`)
+      const exeLine = entries.find((l) => l.endsWith('./opt/Cue Control/cue-control'))
+      check(exeLine?.startsWith('-rwxr-xr-x') === true, 'deb executable is 0755')
+      const dir = join(work, 'deb')
+      mkdirSync(dir)
+      await run('dpkg-deb', ['-x', deb, dir])
+      const desktop = readFileSync(join(dir, 'usr', 'share', 'applications', 'cue-control.desktop'), 'utf8')
+      check(/^MimeType=application\/x-cue-control-show;/m.test(desktop), 'desktop entry declares the show MIME type')
+      check(/^Exec=.*%U$/m.test(desktop), 'desktop entry passes opened files (%U)')
+      const mime = readFileSync(join(dir, 'usr', 'share', 'mime', 'packages', 'cue-control.xml'), 'utf8')
+      check(mime.includes('<glob pattern="*.cueshow"/>'), 'MIME package maps *.cueshow')
+      const exe = join(dir, 'opt', 'Cue Control', 'cue-control')
+      check(existsSync(join(dir, 'opt', 'Cue Control', 'resources', 'examples', 'demo.cueshow')), 'demo show in resources')
+      return { exe, cleanup }
+    }
+  }
+}
+
+async function smoke(target: Target): Promise<void> {
+  const work = mkdtempSync(join(process.env['RUNNER_TEMP'] ?? tmpdir(), `cue-smoke-${target}-`))
+  const profile = join(work, 'profile')
+  let prepared: Prepared | undefined
+  let failure: Error | null = null
+  try {
+    console.log(`\n== ${target}`)
+    prepared = await prepare(target, work)
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...prepared.env,
+      CUE_PACKAGED_EXE: prepared.exe,
+      CUE_PACKAGED_LABEL: `${process.platform}-${process.arch}-${target}`,
+      CUE_SMOKE_PROFILE: profile,
+    }
+    const args = [playwrightCli, 'test', 'tests/e2e/packaged.spec.ts']
+    const useXvfb = process.platform === 'linux'
+    await run(useXvfb ? 'xvfb-run' : process.execPath, useXvfb ? ['-a', process.execPath, ...args] : args, { env, timeoutMs: TEST_TIMEOUT_MS, capture: false })
+    await expectNothingRunning(profile)
+    console.log(`  ok: quit cleanly, nothing left running`)
+  } catch (err) {
+    failure = err instanceof Error ? err : new Error(String(err))
+  }
+  // Cleanup on every path; its own failures are reported, never hidden behind the test's.
+  const errors: unknown[] = []
+  for (const step of prepared?.cleanup.reverse() ?? []) {
+    try {
+      await step()
+    } catch (err) {
+      errors.push(err)
+    }
+  }
+  try {
+    // Whatever still runs from this target's work dir (an installed copy, an extracted AppImage).
+    const stray = processesMatching(work)
+    if (stray.length > 0) killPids(stray.map((p) => p.pid))
+    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 1_000 })
+  } catch (err) {
+    errors.push(err)
+  }
+  if (failure !== null && errors.length === 0) throw failure
+  if (failure !== null || errors.length > 0) throw new AggregateError(failure !== null ? [failure, ...errors] : errors, `${target}: ${failure !== null ? 'smoke test and cleanup' : 'cleanup'} failed`)
+}
+
+const onSignal = (signal: NodeJS.Signals) => {
+  for (const child of live) killTree(child)
+  process.exit(signal === 'SIGINT' ? 130 : 143)
+}
+process.on('SIGINT', onSignal)
+process.on('SIGTERM', onSignal)
+
+const results: Array<{ target: Target; ok: boolean; error?: string }> = []
+for (const target of targets) {
+  try {
+    await smoke(target)
+    results.push({ target, ok: true })
+  } catch (err) {
+    const message = err instanceof Error ? `${err.message}${err instanceof AggregateError ? `\n${err.errors.map(String).join('\n')}` : ''}` : String(err)
+    console.error(`\n!! ${target} failed: ${message}`)
+    results.push({ target, ok: false, error: message })
+  }
+}
+
+console.log('\nPackaged smoke test summary')
+for (const r of results) {
+  const file = (() => {
+    try {
+      const suffix = { nsis: '-win-x64.exe', zip: '-win-x64-portable.zip', dmg: `-mac-${process.arch}.dmg`, appimage: '-linux-x64.AppImage', deb: '-linux-x64.deb' }[r.target]
+      const f = artifact(suffix)
+      return `${f.slice(dist.length + 1)} (${(statSync(f).size / 1024 / 1024).toFixed(1)} MB)`
+    } catch {
+      return '(no installer)'
+    }
+  })()
+  console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.target.padEnd(8)} ${file}`)
+}
+process.exit(results.every((r) => r.ok) ? 0 : 1)

@@ -4,5 +4,5 @@
     "lib": ["ES2023"],
     "types": ["node"]
   },
-  "include": ["electron.vite.config.mts", "vitest.config.mts", "playwright.config.ts"]
+  "include": ["electron.vite.config.mts", "vitest.config.mts", "playwright.config.ts", "scripts/**/*.mts"]
 }

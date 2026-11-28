@@ -1,0 +1,110 @@
+// Show files handed over by the OS (file association): argument parsing and the guarded open path.
+
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { absoluteShowPath, isShowFileName, showFileFromOsArgs, showPathFromArgs } from '../../../src/main/args'
+import { ShowStore } from '../../../src/main/show'
+import { createShowActions, type UnsavedAnswer } from '../../../src/main/showActions'
+import { createShow } from '../../../src/shared/defaults'
+import { serializeShow } from '../../../src/shared/load'
+
+describe('show files from the OS', () => {
+  it('takes a .cueshow argument (Windows file association), ignoring switches and argv[0]', () => {
+    const win = String.raw`C:\Users\me\Shows\Opening night.cueshow`
+    expect(showFileFromOsArgs([String.raw`C:\Program\Cue Control.exe`, win])).toBe(win)
+    expect(showFileFromOsArgs(['/opt/Cue Control/cue-control', '--no-sandbox', '--user-data-dir=/x', '/home/me/a.CUESHOW'])).toBe('/home/me/a.CUESHOW')
+    expect(showFileFromOsArgs(['x.cueshow'])).toBeNull() // the executable itself
+    expect(showFileFromOsArgs(['app', 'notes.txt', '--flag=a.cueshow', '-x.cueshow'])).toBeNull()
+  })
+
+  it('takes a file:// URL (Linux desktop entries pass %U) and refuses other URLs', () => {
+    const p = resolve('/tmp/my show.cueshow')
+    expect(showFileFromOsArgs(['app', pathToFileURL(p).href])).toBe(p)
+    expect(showFileFromOsArgs(['app', 'https://example.com/a.cueshow'])).toBeNull()
+    expect(showFileFromOsArgs(['app', 'smb://host/share/a.cueshow'])).toBeNull()
+  })
+
+  it('--show wins over an OS argument, which wins over CUE_SHOW', () => {
+    expect(showPathFromArgs(['app', 'a.cueshow', '--show', 'b.cueshow'], { CUE_SHOW: 'c.cueshow' })).toBe('b.cueshow')
+    expect(showPathFromArgs(['app', 'a.cueshow'], { CUE_SHOW: 'c.cueshow' })).toBe('a.cueshow')
+  })
+
+  it('only .cueshow names count; relative paths resolve against the launching directory', () => {
+    expect(isShowFileName('/a/b.cueshow')).toBe(true)
+    expect(isShowFileName('/a/b.cueshow.exe')).toBe(false)
+    expect(absoluteShowPath('s/a.cueshow', resolve('/work'))).toBe(resolve('/work', 's/a.cueshow'))
+    expect(absoluteShowPath(resolve('/abs/a.cueshow'), resolve('/work'))).toBe(resolve('/abs/a.cueshow'))
+  })
+})
+
+describe('openPath', () => {
+  let dir: string
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'cue-os-open-'))
+  })
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  function setup(unsaved: UnsavedAnswer) {
+    const store = new ShowStore(createShow('Running show'))
+    const log: string[] = []
+    const actions = createShowActions({
+      store,
+      engine: { stopAll: () => log.push('stopAll') },
+      dialogs: {
+        pickOpenPath: () => Promise.reject(new Error('openPath must not show the open dialog')),
+        pickSavePath: () => Promise.resolve(null),
+        confirmUnsaved: () => {
+          log.push('asked')
+          return Promise.resolve(unsaved)
+        },
+      },
+    })
+    return { store, log, actions }
+  }
+
+  it('validates the file before replacing anything; a bad file leaves the running show alone', async () => {
+    const bad = join(dir, 'bad.cueshow')
+    await writeFile(bad, '{"not": "a show"}')
+    const { store, log, actions } = setup('cancel')
+    const before = store.get()
+    const result = await actions.openPath(bad)
+    expect(result.ok).toBe(false)
+    expect(store.get()).toEqual(before)
+    expect(log).toEqual([])
+  })
+
+  it('opens a valid show without a dialog when nothing is unsaved', async () => {
+    const good = join(dir, 'good.cueshow')
+    await writeFile(good, serializeShow(createShow('From the OS')))
+    const { store, log, actions } = setup('cancel')
+    const result = await actions.openPath(good)
+    expect(result.ok).toBe(true)
+    expect(store.current().name).toBe('From the OS')
+    expect(store.path()).toBe(good)
+    expect(log).toEqual(['stopAll'])
+  })
+
+  it('asks about unsaved changes first; Cancel keeps the running show', async () => {
+    const good = join(dir, 'good.cueshow')
+    await writeFile(good, serializeShow(createShow('From the OS')))
+    const { store, log, actions } = setup('cancel')
+    const edited = { ...store.current(), name: 'Edited' }
+    expect(store.replace(edited).ok).toBe(true)
+    expect(await actions.openPath(good)).toEqual({ ok: false, canceled: true })
+    expect(store.current().name).toBe('Edited')
+    expect(log).toEqual(['asked'])
+  })
+})
+
+describe('--demo', () => {
+  it('opens the bundled demo unless --show names another show', () => {
+    expect(showPathFromArgs(['app', '--demo'], { CUE_SHOW: 'c.cueshow' }, '/res/examples/demo.cueshow')).toBe('/res/examples/demo.cueshow')
+    expect(showPathFromArgs(['app', '--demo', '--show', 'b.cueshow'], {}, '/res/examples/demo.cueshow')).toBe('b.cueshow')
+    expect(showPathFromArgs(['app', '--demo'], {})).toBeNull()
+  })
+})
