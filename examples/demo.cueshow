@@ -1,0 +1,571 @@
+{
+  "version": 1,
+  "id": "demo-show",
+  "name": "The Lighthouse Keeper (demo)",
+  "settings": {
+    "goDebounceMs": 250,
+    "panicFadeMs": 1500,
+    "audioOutputDeviceId": null,
+    "autoAdvanceScenes": true
+  },
+  "videoOutputs": [
+    {
+      "id": "out-main",
+      "name": "Main screen",
+      "displayId": null,
+      "fullscreen": false
+    }
+  ],
+  "lighting": {
+    "outputs": [
+      {
+        "id": "dmx-artnet",
+        "name": "Art-Net universe 0",
+        "kind": "artnet",
+        "host": "255.255.255.255",
+        "universe": 0
+      }
+    ],
+    "fixtures": [
+      {
+        "id": "fx-front-l",
+        "name": "Front wash L",
+        "kind": "dmx",
+        "outputId": "dmx-artnet",
+        "address": 1,
+        "profileId": "dimmer"
+      },
+      {
+        "id": "fx-front-r",
+        "name": "Front wash R",
+        "kind": "dmx",
+        "outputId": "dmx-artnet",
+        "address": 2,
+        "profileId": "dimmer"
+      },
+      {
+        "id": "fx-back",
+        "name": "Backlight",
+        "kind": "dmx",
+        "outputId": "dmx-artnet",
+        "address": 10,
+        "profileId": "dimmer-rgb"
+      },
+      {
+        "id": "fx-cyc",
+        "name": "Cyc",
+        "kind": "dmx",
+        "outputId": "dmx-artnet",
+        "address": 20,
+        "profileId": "rgbw"
+      },
+      {
+        "id": "fx-key",
+        "name": "Key light (Bluetooth)",
+        "kind": "ble",
+        "driver": "neewer",
+        "deviceName": null,
+        "variant": null
+      }
+    ],
+    "customProfiles": []
+  },
+  "scenes": [
+    {
+      "id": "scene-preshow",
+      "name": "Pre-show",
+      "color": null,
+      "notes": "Audience walk-in.",
+      "cues": [
+        {
+          "id": "cue-house-music",
+          "number": "1",
+          "name": "House music",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "go"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 500,
+            "fadeInCurve": "linear",
+            "fadeOutMs": 1000,
+            "fadeOutCurve": "linear",
+            "durationMs": null
+          },
+          "release": {
+            "on": "next-go"
+          },
+          "type": "audio",
+          "media": {
+            "path": "media/tone.ogg",
+            "kind": "audio",
+            "durationMs": 3006,
+            "width": null,
+            "height": null
+          },
+          "volumeDb": 0,
+          "pan": 0,
+          "loop": false,
+          "inMs": 0,
+          "outMs": null,
+          "outputDeviceId": null
+        },
+        {
+          "id": "cue-preshow-wash",
+          "number": "1.1",
+          "name": "Pre-show wash",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "with-previous"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 1000,
+            "fadeInCurve": "s-curve",
+            "fadeOutMs": 1000,
+            "fadeOutCurve": "s-curve",
+            "durationMs": 2500
+          },
+          "release": {
+            "on": "replaced"
+          },
+          "type": "light",
+          "look": {
+            "fx-front-l": {
+              "intensity": 0.6,
+              "color": null,
+              "cctK": null
+            },
+            "fx-front-r": {
+              "intensity": 0.6,
+              "color": null,
+              "cctK": null
+            },
+            "fx-cyc": {
+              "intensity": 0.8,
+              "color": {
+                "r": 0.1,
+                "g": 0.25,
+                "b": 1
+              },
+              "cctK": null
+            }
+          }
+        },
+        {
+          "id": "cue-logo",
+          "number": "1.2",
+          "name": "Logo",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "after-previous"
+          },
+          "timing": {
+            "preWaitMs": 200,
+            "fadeInMs": 300,
+            "fadeInCurve": "linear",
+            "fadeOutMs": 300,
+            "fadeOutCurve": "linear",
+            "durationMs": 1500
+          },
+          "release": {
+            "on": "replaced"
+          },
+          "type": "video",
+          "media": {
+            "path": "media/logo.png",
+            "kind": "image",
+            "durationMs": null,
+            "width": 320,
+            "height": 180
+          },
+          "outputId": "out-main",
+          "layer": 1,
+          "fit": "contain",
+          "opacity": 1,
+          "volumeDb": 0,
+          "loop": false,
+          "inMs": 0,
+          "outMs": null,
+          "holdLastFrame": false
+        }
+      ]
+    },
+    {
+      "id": "scene-act1",
+      "name": "Act One",
+      "color": "#2f4b6e",
+      "notes": "",
+      "cues": [
+        {
+          "id": "cue-opening-clip",
+          "number": "10",
+          "name": "Opening clip",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "go"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 500,
+            "fadeInCurve": "linear",
+            "fadeOutMs": 500,
+            "fadeOutCurve": "linear",
+            "durationMs": null
+          },
+          "release": {
+            "on": "replaced"
+          },
+          "type": "video",
+          "media": {
+            "path": "media/test-pattern.webm",
+            "kind": "video",
+            "durationMs": 3000,
+            "width": 320,
+            "height": 180
+          },
+          "outputId": "out-main",
+          "layer": 0,
+          "fit": "contain",
+          "opacity": 1,
+          "volumeDb": 0,
+          "loop": false,
+          "inMs": 0,
+          "outMs": null,
+          "holdLastFrame": false
+        },
+        {
+          "id": "cue-opening-look",
+          "number": "10.1",
+          "name": "Opening look",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "with-previous"
+          },
+          "timing": {
+            "preWaitMs": 1000,
+            "fadeInMs": 2000,
+            "fadeInCurve": "s-curve",
+            "fadeOutMs": 2000,
+            "fadeOutCurve": "s-curve",
+            "durationMs": null
+          },
+          "release": {
+            "on": "scene-change"
+          },
+          "type": "light",
+          "look": {
+            "fx-front-l": {
+              "intensity": 1,
+              "color": null,
+              "cctK": null
+            },
+            "fx-front-r": {
+              "intensity": 1,
+              "color": null,
+              "cctK": null
+            },
+            "fx-back": {
+              "intensity": 0.7,
+              "color": {
+                "r": 1,
+                "g": 0.55,
+                "b": 0.1
+              },
+              "cctK": null
+            },
+            "fx-cyc": {
+              "intensity": 0.5,
+              "color": {
+                "r": 0.1,
+                "g": 0.25,
+                "b": 1
+              },
+              "cctK": null
+            },
+            "fx-key": {
+              "intensity": 0.8,
+              "color": null,
+              "cctK": 4300
+            }
+          }
+        },
+        {
+          "id": "cue-door-chime",
+          "number": "11",
+          "name": "Door chime",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "go"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 0,
+            "fadeInCurve": "linear",
+            "fadeOutMs": 0,
+            "fadeOutCurve": "linear",
+            "durationMs": null
+          },
+          "release": {
+            "on": "none"
+          },
+          "type": "audio",
+          "media": {
+            "path": "media/tone.ogg",
+            "kind": "audio",
+            "durationMs": 3006,
+            "width": null,
+            "height": null
+          },
+          "volumeDb": -6,
+          "pan": 0,
+          "loop": false,
+          "inMs": 0,
+          "outMs": 1500,
+          "outputDeviceId": null
+        },
+        {
+          "id": "cue-warm-special",
+          "number": "12",
+          "name": "Warm special",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "go"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 1500,
+            "fadeInCurve": "s-curve",
+            "fadeOutMs": 1500,
+            "fadeOutCurve": "s-curve",
+            "durationMs": null
+          },
+          "release": {
+            "on": "cue-start",
+            "cueId": "cue-blackout"
+          },
+          "type": "light",
+          "look": {
+            "fx-back": {
+              "intensity": 1,
+              "color": null,
+              "cctK": 3200
+            },
+            "fx-key": {
+              "intensity": 1,
+              "color": null,
+              "cctK": 3200
+            }
+          }
+        },
+        {
+          "id": "cue-blackout",
+          "number": "13",
+          "name": "Blackout",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "go"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 0,
+            "fadeInCurve": "linear",
+            "fadeOutMs": 1500,
+            "fadeOutCurve": "linear",
+            "durationMs": null
+          },
+          "release": {
+            "on": "replaced"
+          },
+          "type": "light",
+          "look": {
+            "fx-front-l": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            },
+            "fx-front-r": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            },
+            "fx-cyc": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "scene-curtain",
+      "name": "Curtain call",
+      "color": null,
+      "notes": "",
+      "cues": [
+        {
+          "id": "cue-bows",
+          "number": "20",
+          "name": "Bows",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "go"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 1000,
+            "fadeInCurve": "s-curve",
+            "fadeOutMs": 2000,
+            "fadeOutCurve": "s-curve",
+            "durationMs": null
+          },
+          "release": {
+            "on": "replaced"
+          },
+          "type": "light",
+          "look": {
+            "fx-front-l": {
+              "intensity": 1,
+              "color": null,
+              "cctK": null
+            },
+            "fx-front-r": {
+              "intensity": 1,
+              "color": null,
+              "cctK": null
+            },
+            "fx-back": {
+              "intensity": 1,
+              "color": {
+                "r": 1,
+                "g": 0.55,
+                "b": 0.1
+              },
+              "cctK": null
+            },
+            "fx-cyc": {
+              "intensity": 1,
+              "color": {
+                "r": 0.1,
+                "g": 0.25,
+                "b": 1
+              },
+              "cctK": null
+            },
+            "fx-key": {
+              "intensity": 1,
+              "color": null,
+              "cctK": 5600
+            }
+          }
+        },
+        {
+          "id": "cue-walkout-music",
+          "number": "20.1",
+          "name": "Walk-out music",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "with-previous"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 2000,
+            "fadeInCurve": "linear",
+            "fadeOutMs": 3000,
+            "fadeOutCurve": "s-curve",
+            "durationMs": null
+          },
+          "release": {
+            "on": "next-go"
+          },
+          "type": "audio",
+          "media": {
+            "path": "media/tone.ogg",
+            "kind": "audio",
+            "durationMs": 3006,
+            "width": null,
+            "height": null
+          },
+          "volumeDb": 0,
+          "pan": 0,
+          "loop": true,
+          "inMs": 0,
+          "outMs": null,
+          "outputDeviceId": null
+        },
+        {
+          "id": "cue-fade-to-black",
+          "number": "21",
+          "name": "Fade to black",
+          "notes": "",
+          "color": null,
+          "enabled": true,
+          "start": {
+            "trigger": "go"
+          },
+          "timing": {
+            "preWaitMs": 0,
+            "fadeInMs": 4000,
+            "fadeInCurve": "s-curve",
+            "fadeOutMs": 0,
+            "fadeOutCurve": "linear",
+            "durationMs": null
+          },
+          "release": {
+            "on": "replaced"
+          },
+          "type": "light",
+          "look": {
+            "fx-front-l": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            },
+            "fx-front-r": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            },
+            "fx-back": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            },
+            "fx-cyc": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            },
+            "fx-key": {
+              "intensity": 0,
+              "color": null,
+              "cctK": null
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

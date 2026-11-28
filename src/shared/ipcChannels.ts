@@ -1,0 +1,45 @@
+// Channel names only, no runtime dependencies, so the sandboxed preload can import it cheaply.
+// The payload and result types live in ipc.ts.
+
+/** Renderer -> main, request/response (ipcRenderer.invoke). */
+export const INVOKE_CHANNELS = [
+  'show.get',
+  'show.replace',
+  'show.new',
+  'show.open',
+  'show.save',
+  'show.saveAs',
+  'media.pick',
+  'transport.go',
+  'transport.fire',
+  'transport.setPlayhead',
+  'transport.release',
+  'transport.stop',
+  'transport.stopAll',
+  'transport.panic',
+  'transport.setLightMaster',
+  'transport.setBlackout',
+  'transport.status',
+  'system.displays',
+  'system.serialPorts',
+  'lighting.testOutput',
+  'lighting.identify',
+  'lighting.subscribeFrames',
+] as const
+
+/** Renderer -> main, fire and forget (ipcRenderer.send). */
+export const SEND_CHANNELS = ['ble.state', 'media.event'] as const
+
+/** Main -> renderer events (webContents.send). */
+export const EVENT_CHANNELS = [
+  'show.changed',
+  'show.dirty',
+  'engine.status',
+  'lighting.frame',
+  'ble.command',
+  'media.command',
+] as const
+
+export type InvokeChannel = (typeof INVOKE_CHANNELS)[number]
+export type SendChannel = (typeof SEND_CHANNELS)[number]
+export type EventChannel = (typeof EVENT_CHANNELS)[number]

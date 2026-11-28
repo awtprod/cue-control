@@ -1,0 +1,73 @@
+// Engine-facing types shared with renderers (DESIGN.md section 5).
+
+import { z } from 'zod'
+import type { AudioCue, Cue, Curve, VideoCue } from './schema'
+
+/** Engine -> media players. Fades are declarative; the renderer executes them. */
+export type MediaCommand =
+  | { kind: 'preload'; cueIds: string[] }
+  | { kind: 'play'; instanceId: string; cue: AudioCue | VideoCue; fadeInMs: number; fadeInCurve: Curve }
+  /** Fade from the current level to silence/transparent, then stop and report 'stopped'. */
+  | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve }
+  /** Cut now. */
+  | { kind: 'stop'; instanceId: string }
+  | { kind: 'stop-all' }
+
+export const MediaEventSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('started'), instanceId: z.string(), durationMs: z.number().nonnegative().nullable() }),
+  /** The media reached its natural end. */
+  z.object({ kind: z.literal('ended'), instanceId: z.string() }),
+  /** After a fade-out or stop. */
+  z.object({ kind: z.literal('stopped'), instanceId: z.string() }),
+  z.object({ kind: z.literal('error'), instanceId: z.string(), message: z.string().max(2_000) }),
+])
+export type MediaEvent = z.infer<typeof MediaEventSchema>
+
+export type InstanceState = 'prewait' | 'fading-in' | 'running' | 'fading-out'
+
+export interface InstanceStatus {
+  instanceId: string
+  cueId: string
+  sceneId: string
+  type: Cue['type']
+  name: string
+  state: InstanceState
+  /** Envelope value 0..1. For a light cue part-way through a dipless replacement, the highest fixture level. */
+  level: number
+  /** In prewait: time since the trigger. Afterwards: time since the cue started (left prewait). */
+  elapsedMs: number
+  /** In prewait: time until the cue starts. Afterwards: time until it is done, null if unknown. */
+  remainingMs: number | null
+  error: string | null
+}
+
+export interface EngineError {
+  instanceId: string
+  cueId: string
+  sceneId: string
+  name: string
+  message: string
+  /** Engine clock time of the failure. */
+  atMs: number
+}
+
+export interface EngineStatus {
+  /** null = the show has no cues to stand by on. cueId null = parked at the end of `sceneId`. */
+  playhead: { sceneId: string; cueId: string | null } | null
+  /** Live instances in the order they were fired. */
+  instances: InstanceStatus[]
+  lightMaster: number
+  blackout: boolean
+  /** The most recent instance failures (newest last, at most 20). Failed instances are already finished. */
+  errors: EngineError[]
+}
+
+/** Mixed output for one fixture (DESIGN.md 4.6). All values 0..1 except cctK. */
+export interface FixtureState {
+  intensity: number
+  r: number
+  g: number
+  b: number
+  /** Set when the topmost contributing look entry is a CCT entry. */
+  cctK: number | null
+}

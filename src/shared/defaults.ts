@@ -1,0 +1,124 @@
+// Factories for new shows, scenes and cues. Defaults follow DESIGN.md section 3:
+// audio: release none, fades 0/0. video: release replaced, fades 0/0, layer 0, fit contain.
+// light: release replaced, fades 2000/2000 s-curve, duration null.
+
+import { newId } from './ids'
+import {
+  SHOW_FILE_VERSION,
+  type AudioCue,
+  type CueTiming,
+  type LightCue,
+  type Scene,
+  type Show,
+  type ShowSettings,
+  type VideoCue,
+  type VideoOutput,
+} from './schema'
+
+export const DEFAULT_SETTINGS: Readonly<ShowSettings> = Object.freeze({
+  goDebounceMs: 250,
+  panicFadeMs: 1_500,
+  audioOutputDeviceId: null,
+  autoAdvanceScenes: true,
+})
+
+function timing(overrides: Partial<CueTiming> = {}): CueTiming {
+  return {
+    preWaitMs: 0,
+    fadeInMs: 0,
+    fadeInCurve: 'linear',
+    fadeOutMs: 0,
+    fadeOutCurve: 'linear',
+    durationMs: null,
+    ...overrides,
+  }
+}
+
+export function createVideoOutput(name = 'Output 1'): VideoOutput {
+  return { id: newId(), name, displayId: null, fullscreen: false }
+}
+
+export function createScene(name = 'Scene 1'): Scene {
+  return { id: newId(), name, color: null, notes: '', cues: [] }
+}
+
+export function createShow(name = 'Untitled show'): Show {
+  return {
+    version: SHOW_FILE_VERSION,
+    id: newId(),
+    name,
+    settings: { ...DEFAULT_SETTINGS },
+    videoOutputs: [createVideoOutput()],
+    lighting: { outputs: [], fixtures: [], customProfiles: [] },
+    scenes: [createScene()],
+  }
+}
+
+export function createAudioCue(overrides: Partial<Omit<AudioCue, 'type'>> = {}): AudioCue {
+  return {
+    id: newId(),
+    number: '',
+    name: 'Audio cue',
+    notes: '',
+    color: null,
+    enabled: true,
+    start: { trigger: 'go' },
+    timing: timing(),
+    release: { on: 'none' },
+    media: null,
+    volumeDb: 0,
+    pan: 0,
+    loop: false,
+    inMs: 0,
+    outMs: null,
+    outputDeviceId: null,
+    ...overrides,
+    type: 'audio',
+  }
+}
+
+export function createVideoCue(
+  outputId: string,
+  overrides: Partial<Omit<VideoCue, 'type' | 'outputId'>> = {},
+): VideoCue {
+  return {
+    id: newId(),
+    number: '',
+    name: 'Video cue',
+    notes: '',
+    color: null,
+    enabled: true,
+    start: { trigger: 'go' },
+    timing: timing(),
+    release: { on: 'replaced' },
+    media: null,
+    layer: 0,
+    fit: 'contain',
+    opacity: 1,
+    volumeDb: 0,
+    loop: false,
+    inMs: 0,
+    outMs: null,
+    holdLastFrame: false,
+    ...overrides,
+    outputId,
+    type: 'video',
+  }
+}
+
+export function createLightCue(overrides: Partial<Omit<LightCue, 'type'>> = {}): LightCue {
+  return {
+    id: newId(),
+    number: '',
+    name: 'Light cue',
+    notes: '',
+    color: null,
+    enabled: true,
+    start: { trigger: 'go' },
+    timing: timing({ fadeInMs: 2_000, fadeInCurve: 's-curve', fadeOutMs: 2_000, fadeOutCurve: 's-curve' }),
+    release: { on: 'replaced' },
+    look: {},
+    ...overrides,
+    type: 'light',
+  }
+}

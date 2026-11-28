@@ -1,0 +1,68 @@
+// Pure checks for things that load fine but will not work as the operator expects.
+
+import { findProfile } from './fixtures'
+import { DMX_UNIVERSE_SIZE, type Show } from './schema'
+
+export type ProblemSeverity = 'error' | 'warning'
+
+export interface ShowProblem {
+  severity: ProblemSeverity
+  /** The cue the problem belongs to, null for show-level problems (fixtures, outputs). */
+  cueId: string | null
+  sceneId: string | null
+  fixtureId: string | null
+  message: string
+}
+
+export function findProblems(show: Show): ShowProblem[] {
+  const problems: ShowProblem[] = []
+  const cueIds = new Set(show.scenes.flatMap((s) => s.cues.map((c) => c.id)))
+  const videoOutputIds = new Set(show.videoOutputs.map((o) => o.id))
+  const dmxOutputIds = new Set(show.lighting.outputs.map((o) => o.id))
+  const fixtureIds = new Set(show.lighting.fixtures.map((f) => f.id))
+
+  for (const scene of show.scenes) {
+    for (const cue of scene.cues) {
+      const add = (severity: ProblemSeverity, message: string, fixtureId: string | null = null) =>
+        problems.push({ severity, cueId: cue.id, sceneId: scene.id, fixtureId, message })
+
+      if (cue.release.on === 'cue-start') {
+        if (!cueIds.has(cue.release.cueId)) add('error', 'Released by a cue that does not exist.')
+        else if (cue.release.cueId === cue.id) add('warning', 'Released by its own start, so the release never happens.')
+      }
+      switch (cue.type) {
+        case 'audio':
+          if (cue.media === null) add('error', 'No media file.')
+          else if (cue.media.kind === 'image') add('error', 'An audio cue cannot play an image.')
+          if (cue.outMs !== null && cue.outMs <= cue.inMs) add('warning', 'Trim out is not after trim in: nothing will play.')
+          break
+        case 'video':
+          if (cue.media === null) add('error', 'No media file.')
+          else if (cue.media.kind === 'audio') add('error', 'A video cue cannot show an audio file.')
+          if (!videoOutputIds.has(cue.outputId)) add('error', 'Its video output does not exist.')
+          if (cue.outMs !== null && cue.outMs <= cue.inMs) add('warning', 'Trim out is not after trim in: nothing will play.')
+          break
+        case 'light':
+          for (const fixtureId of Object.keys(cue.look)) {
+            if (!fixtureIds.has(fixtureId)) add('error', 'The look sets a fixture that does not exist.', fixtureId)
+          }
+          break
+      }
+    }
+  }
+
+  // DMX footprint overlap is legal (two fixtures on one address are sometimes intended), so only
+  // missing references and out-of-universe footprints are reported.
+  for (const fixture of show.lighting.fixtures) {
+    if (fixture.kind !== 'dmx') continue
+    const add = (severity: ProblemSeverity, message: string) =>
+      problems.push({ severity, cueId: null, sceneId: null, fixtureId: fixture.id, message })
+    if (!dmxOutputIds.has(fixture.outputId)) add('error', `Fixture "${fixture.name}" is patched to a DMX output that does not exist.`)
+    const profile = findProfile(show, fixture.profileId)
+    if (profile === null) add('error', `Fixture "${fixture.name}" uses an unknown profile "${fixture.profileId}".`)
+    else if (fixture.address + profile.channels.length - 1 > DMX_UNIVERSE_SIZE) {
+      add('error', `Fixture "${fixture.name}" runs past channel ${DMX_UNIVERSE_SIZE}.`)
+    }
+  }
+  return problems
+}
