@@ -236,7 +236,7 @@ export function App() {
   const edit = mode === 'edit'
 
   return (
-    <div className={`app mode-${mode}`} data-mode={mode} style={{ ['--sidebar-w' as string]: `${sidebar}px` }}>
+    <div className={`app mode-${mode}`} data-mode={mode} style={{ ['--sidebar-w' as string]: `${sidebar}px`, ['--inspector-w' as string]: inspectorCol }}>
       <FileBar />
       <TransportBar />
       <SyncBanner />

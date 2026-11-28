@@ -7,7 +7,7 @@ import { createEngine } from '../../../src/main/engine'
 import { copyCues, pasteCues } from '../../../src/renderer/control/model/clipboard'
 import { describeInstance } from '../../../src/renderer/control/model/describe'
 import * as E from '../../../src/renderer/control/model/edits'
-import { dmxOutputOfKind, enttecOutput, newBleFixture, newDmxFixture, newProfile } from '../../../src/renderer/control/model/setup'
+import { dmxOutputOfKind, enttecOutput, newBleFixture, newDmxFixture, newProfile, setBleField } from '../../../src/renderer/control/model/setup'
 import { goPlan, goTarget } from '../../../src/renderer/control/model/steps'
 import { stableJson } from '../../../src/renderer/control/state/session'
 import { isTyping, togglesWithEnter } from '../../../src/renderer/control/shortcuts'
@@ -40,6 +40,13 @@ describe('every add, convert, duplicate and paste helper makes a show main accep
       const converted = enttecOutput(' /dev/ttyUSB0 ', { id: 'conv-3', name: 'Was Art-Net' })
       if (converted) acceptedAsIs(withOutput(base, converted))
     }
+    // Network outputs carry the adapter; switching kind keeps it.
+    const pinned = { ...dmxOutputOfKind('artnet'), interfaceAddress: '127.0.0.1' }
+    acceptedAsIs(withOutput(demo(), pinned))
+    const switched = dmxOutputOfKind('sacn', pinned)
+    expect(switched.kind === 'sacn' && switched.interfaceAddress).toBe('127.0.0.1')
+    acceptedAsIs(withOutput(demo(), switched))
+    expect(dmxOutputOfKind('artnet').kind === 'artnet' && dmxOutputOfKind('artnet')).toMatchObject({ interfaceAddress: null })
     // No port, no Enttec output: the UI cannot construct what main would reject.
     expect(enttecOutput('')).toBeNull()
     expect(enttecOutput('   ')).toBeNull()
@@ -49,7 +56,13 @@ describe('every add, convert, duplicate and paste helper makes a show main accep
     for (const base of [demo(), createShow()]) {
       acceptedAsIs(withFixture(base, newDmxFixture(base)))
       acceptedAsIs(withFixture(base, newDmxFixture(base, 'dimmer-rgbw')))
-      acceptedAsIs(withFixture(base, newBleFixture(base)))
+      const ble = newBleFixture(base)
+      acceptedAsIs(withFixture(base, ble))
+      // The Bluetooth slot's edits: chosen device and model.
+      const named = setBleField(withFixture(base, ble), ble.id, 'deviceName', 'NEEWER-RGB660 PRO')
+      acceptedAsIs(named)
+      acceptedAsIs(setBleField(named, ble.id, 'variant', 'RGB660 PRO'))
+      expect(setBleField(named, ble.id, 'deviceName', 'NEEWER-RGB660 PRO')).toBe(named) // same value: no undo step
       acceptedAsIs({ ...base, lighting: { ...base.lighting, customProfiles: [...base.lighting.customProfiles, newProfile()] } })
       acceptedAsIs(E.addVideoOutput(base))
       acceptedAsIs(E.addScene(base).show)

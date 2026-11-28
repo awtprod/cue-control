@@ -7,6 +7,7 @@ import { cctToRgb } from '../../../shared/color'
 import { own } from '../../../shared/own'
 import { DMX_UNIVERSE_SIZE } from '../../../shared/schema'
 import { formatPercent } from '../model/format'
+import { describeHealth } from '../model/lighting'
 import { useLightingFrame } from '../state/frames'
 import { useController, useSession } from '../state/hooks'
 import { Dialog } from './Dialog'
@@ -19,6 +20,8 @@ function stateColor(s: FixtureState): string {
 }
 
 const COLS = 32
+
+const BLE_WORDS = { disconnected: 'Bluetooth: not connected', connecting: 'Bluetooth: connecting…', connected: 'Bluetooth: connected', error: 'Bluetooth: problem' } as const
 
 function ChannelGrid({ values, name }: { values: Uint8Array | undefined; name: string }) {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -41,7 +44,7 @@ function ChannelGrid({ values, name }: { values: Uint8Array | undefined; name: s
     el.height = Math.round(cell * rows * dpr)
     ctx.scale(dpr, dpr)
     ctx.clearRect(0, 0, w, cell * rows)
-    ctx.font = `${Math.max(8, Math.floor(cell * 0.38))}px system-ui, sans-serif`
+    ctx.font = `600 ${Math.max(10, Math.floor(cell * 0.42))}px system-ui, sans-serif`
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     for (let i = 0; i < DMX_UNIVERSE_SIZE; i++) {
@@ -79,23 +82,32 @@ export function LightMonitor() {
       <ul className="fixture-swatches">
         {fixtures.map((f) => {
           const s = frame ? own(frame.fixtures, f.id) : undefined
+          const link = f.kind === 'ble' && frame ? own(frame.ble, f.id) : undefined
           return (
-            <li key={f.id} data-testid="monitor-fixture">
+            <li key={f.id} data-testid="monitor-fixture" data-fixture-id={f.id} data-intensity={s ? s.intensity.toFixed(3) : ''}>
               <span className="big-swatch" style={{ background: s ? stateColor(s) : '#000' }} aria-hidden="true" />
               <span className="fx-name">{f.name}</span>
               <span className="muted">{s ? `${formatPercent(s.intensity)}${s.cctK !== null ? `, ${Math.round(s.cctK)} K` : ''}` : '—'}</span>
+              {f.kind === 'ble' && (
+                <span className={`ble-link ${link?.connection ?? 'disconnected'}`} data-testid="monitor-ble" title={link?.message ?? undefined}>
+                  {BLE_WORDS[link?.connection ?? 'disconnected']}
+                  {link?.message ? `: ${link.message}` : ''}
+                </span>
+              )}
             </li>
           )
         })}
       </ul>
       {fixtures.length === 0 && <p className="empty">No fixtures patched.</p>}
       {outputs.map((o) => {
-        const health = frame?.outputs[o.id]
+        const health = describeHealth(frame?.outputs[o.id])
         return (
-          <section key={o.id} className="universe">
+          <section key={o.id} className="universe" data-testid="monitor-output">
             <h3>
               {o.name || o.kind}{' '}
-              <span className={`health ${health ? (health.ok ? 'ok' : 'bad') : 'unknown'}`}>{health ? (health.ok ? 'Sending' : `Problem: ${health.error ?? ''}`) : 'No status'}</span>
+              <span className={`health ${health.tone}`} data-testid="monitor-health">
+                {health.text}
+              </span>
             </h3>
             <ChannelGrid values={frame?.universes[o.id]} name={o.name} />
           </section>

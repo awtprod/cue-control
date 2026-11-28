@@ -4,11 +4,12 @@
 import { cctToRgb, WHITE } from '../../../shared/color'
 import { findProfile, hasColourChannels } from '../../../shared/fixtures'
 import { own } from '../../../shared/own'
-import { CCT_MAX_K, CCT_MIN_K, type Fixture, type LightCue, type LookEntry, type Rgb, type Show } from '../../../shared/schema'
+import { type Fixture, type LightCue, type LookEntry, type Rgb, type Show } from '../../../shared/schema'
 import * as E from '../model/edits'
 import { formatPercent } from '../model/format'
 import { useController, useSession } from '../state/hooks'
 import { NumberField } from './fields'
+import { colourCaps, colourModeOf, colourModes, withCct, withColourMode, type ColourMode } from '../model/lighting'
 import { Section } from './Section'
 
 export function rgbToHex({ r, g, b }: Rgb): string {
@@ -30,12 +31,6 @@ export function entrySwatch(entry: { intensity: number; color: Rgb | null; cctK:
   const base = entry.cctK !== null ? cctToRgb(entry.cctK) : (entry.color ?? WHITE)
   const k = Math.max(0.06, entry.intensity)
   return rgbToHex({ r: base.r * k, g: base.g * k, b: base.b * k })
-}
-
-type ColourMode = 'white' | 'colour' | 'temperature'
-
-function modeOf(e: LookEntry): ColourMode {
-  return e.cctK !== null ? 'temperature' : e.color !== null ? 'colour' : 'white'
 }
 
 export function fixtureKind(show: Pick<Show, 'lighting'>, f: Fixture): { label: string; colour: boolean } {
@@ -62,7 +57,9 @@ function FixtureRow({ cue, fixture, show }: { cue: LightCue; fixture: Fixture; s
     )
   const inLook = entry !== undefined
   const e: LookEntry = entry ?? { intensity: 1, color: null, cctK: null }
-  const mode = modeOf(e)
+  const caps = colourCaps(show, fixture)
+  const modes = colourModes(caps)
+  const mode = colourModeOf(e)
   return (
     <li className={`look-row ${inLook ? 'in' : 'out'}`} data-testid="look-row" data-fixture-id={fixture.id}>
       <label className="look-in">
@@ -84,22 +81,20 @@ function FixtureRow({ cue, fixture, show }: { cue: LightCue; fixture: Fixture; s
             onChange={(ev) => setEntry({ ...e, intensity: Number(ev.target.value) / 100 }, `look:${cue.id}:${fixture.id}:i`)}
           />
           <span className="look-pct">{formatPercent(e.intensity)}</span>
-          {kind.colour ? (
+          {modes.length > 1 ? (
             <>
               <select
                 className="field"
                 aria-label={`${fixture.name} colour mode`}
+                data-testid="look-colour-mode"
                 value={mode}
-                onChange={(ev) => {
-                  const m = ev.target.value as ColourMode
-                  if (m === 'white') setEntry({ ...e, color: null, cctK: null })
-                  else if (m === 'colour') setEntry({ ...e, cctK: null, color: e.color ?? { r: 1, g: 0.6, b: 0.25 } })
-                  else setEntry({ ...e, cctK: e.cctK ?? 3200 })
-                }}
+                onChange={(ev) => setEntry(withColourMode(e, ev.target.value as ColourMode, caps))}
               >
-                <option value="white">White</option>
-                <option value="colour">Colour</option>
-                <option value="temperature">White temperature</option>
+                {modes.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
+                ))}
               </select>
               {mode === 'colour' && (
                 <input
@@ -110,13 +105,41 @@ function FixtureRow({ cue, fixture, show }: { cue: LightCue; fixture: Fixture; s
                   onChange={(ev) => setEntry({ ...e, color: hexToRgb(ev.target.value) }, `look:${cue.id}:${fixture.id}:c`)}
                 />
               )}
-              {mode === 'temperature' && (
-                <NumberField label="K" value={e.cctK} min={CCT_MIN_K} max={CCT_MAX_K} width={70} onCommit={(cctK) => setEntry({ ...e, cctK: Math.round(cctK) })} />
+              {mode === 'temperature' && caps.cct && (
+                <span className="kelvin">
+                  <input
+                    type="range"
+                    min={caps.cct.min}
+                    max={caps.cct.max}
+                    step={50}
+                    value={Math.min(caps.cct.max, Math.max(caps.cct.min, e.cctK ?? 3200))}
+                    aria-label={`${fixture.name} white temperature`}
+                    aria-valuetext={`${e.cctK ?? ''} K`}
+                    data-testid="look-kelvin-slider"
+                    onChange={(ev) => setEntry(withCct(e, Number(ev.target.value), caps), `look:${cue.id}:${fixture.id}:k`)}
+                  />
+                  <NumberField label="K" value={e.cctK} min={caps.cct.min} max={caps.cct.max} width={70} testId="look-kelvin" onCommit={(k) => setEntry(withCct(e, k, caps))} />
+                </span>
               )}
             </>
           ) : (
             <span className="muted small">Intensity only</span>
           )}
+          {mode === 'temperature' && caps.cct && (
+            <span className="note kelvin-note" data-testid="look-kelvin-range">
+              {caps.cct.min}–{caps.cct.max} K. {caps.cctNote}
+              {e.cctK !== null && (e.cctK < caps.cct.min || e.cctK > caps.cct.max) ? ` ${e.cctK} K is outside it and is shown at the nearest end.` : ''}
+            </span>
+          )}
+          {e.cctK !== null && e.color !== null && (
+            <span className="note warn" data-testid="look-hidden-colour">
+              A colour is also stored, but the white temperature overrides it.{' '}
+              <button type="button" className="link" onClick={() => setEntry({ ...e, color: null })}>
+                Remove the hidden colour
+              </button>
+            </span>
+          )}
+          {modes.length === 1 && (e.color !== null || e.cctK !== null) && <span className="note">This light shows intensity only; the stored colour is ignored.</span>}
         </div>
       ) : (
         <div className="look-controls muted small">Not in this look: keeps whatever it had</div>

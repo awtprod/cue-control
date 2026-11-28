@@ -8,7 +8,7 @@ import * as E from '../../../src/renderer/control/model/edits'
 import { computeEnvelope, dragHandle, endsWithFile, envelopePoints, layoutEnvelope, naturalLiveMs, nudgeHandle } from '../../../src/renderer/control/model/envelope'
 import { formatDb, formatMs, formatRemaining, parseTime } from '../../../src/renderer/control/model/format'
 import { canRedo, canUndo, commit, createHistory, HISTORY_LIMIT, redo, undo } from '../../../src/renderer/control/model/history'
-import { firstFreeAddress, newDmxFixture, overlaps } from '../../../src/renderer/control/model/setup'
+import { firstFreeAddress, newDmxFixture } from '../../../src/renderer/control/model/setup'
 import { groupSteps, standbyStep, stepInfo } from '../../../src/renderer/control/model/steps'
 import { createAudioCue, createLightCue, createShow, createVideoCue } from '../../../src/shared/defaults'
 import { parseShowJson } from '../../../src/shared/load'
@@ -355,13 +355,8 @@ describe('clipboard', () => {
 })
 
 describe('setup helpers', () => {
-  it('finds overlapping DMX footprints and the next free address', () => {
+  it('finds the next free address', () => {
     const show = demo()
-    expect(overlaps(show).size).toBe(0)
-    const clash = { ...show, lighting: { ...show.lighting, fixtures: [...show.lighting.fixtures, { id: 'fx-x', name: 'X', kind: 'dmx' as const, outputId: 'dmx-artnet', address: 12, profileId: 'rgb' }] } }
-    const o = overlaps(clash)
-    expect(o.get('fx-x')?.map((f) => f.id)).toEqual(['fx-back'])
-    expect(o.get('fx-back')?.map((f) => f.id)).toEqual(['fx-x'])
     expect(firstFreeAddress(show, 'dmx-artnet', 1)).toBe(3)
     expect(firstFreeAddress(show, 'dmx-artnet', 6)).toBe(3)
     expect(firstFreeAddress(show, 'dmx-artnet', 8)).toBe(24)

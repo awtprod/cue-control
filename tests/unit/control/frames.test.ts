@@ -17,7 +17,7 @@ function fakeApi(fail: boolean) {
   return { api, invoke, handlers }
 }
 
-const frame: LightingFrame = { timeMs: 1, fixtures: {}, universes: {}, outputs: {} }
+const frame: LightingFrame = { timeMs: 1, fixtures: {}, universes: {}, outputs: {}, patch: [], ble: {} }
 
 describe('frame feed', () => {
   it('subscribes once for many listeners and unsubscribes after the last', () => {

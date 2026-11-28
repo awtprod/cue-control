@@ -552,7 +552,7 @@ legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 .setup-show { max-width: 520px; }
 .setup-show .with-unit .field { width: 100px; }
 
-.dialog.monitor { position: fixed; inset: 172px 16px auto auto; margin: 0; width: min(600px, 56vw); max-height: 70vh; z-index: 40; display: none; }
+.dialog.monitor { position: fixed; inset: 172px 8px auto auto; margin: 0; width: calc(var(--inspector-w, 400px) - 8px); max-height: 70vh; z-index: 40; display: none; }
 .dialog.monitor[open] { display: flex; flex-direction: column; }
 .dialog.monitor .dialog-body { display: flex; flex-direction: column; gap: 10px; }
 .fixture-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; }
@@ -615,3 +615,26 @@ legend { font-size: 12.5px; color: var(--muted); padding: 0 4px; }
 .panel-crash strong { color: #ffc2be; font-size: 15px; }
 .panel-crash button { align-self: flex-start; }
 .dialog-crash { position: fixed; top: 180px; left: 50%; transform: translateX(-50%); width: min(480px, 90vw); z-index: 60; border-radius: 10px; }
+
+/* ---------- lighting backend ---------- */
+
+.health.busy { color: var(--standby); }
+.test-result { font-size: 13px; color: var(--live); }
+.test-result.bad { color: #ff9a94; }
+.patch-problems { display: flex; flex-direction: column; gap: 3px; }
+.patch-problems li { margin: 0; }
+.adapter { display: flex; flex-direction: column; gap: 3px; min-width: 220px; }
+.adapter .note { max-width: 320px; }
+.ble-slot { display: grid; grid-template-columns: minmax(180px, 240px) minmax(0, 1fr); gap: 12px; align-items: start; }
+.ble-slot .ble-model select { width: 100%; }
+.ble-slot .ble-panel { min-width: 0; }
+@media (max-width: 1250px) { .ble-slot { grid-template-columns: 1fr; } .ble-slot .ble-model { max-width: 320px; } }
+.ble-link { font-size: 12.5px; color: var(--muted); }
+.ble-link.connected { color: var(--live); }
+.ble-link.connecting { color: var(--standby); }
+.ble-link.error { color: #ff9a94; }
+.kelvin { display: inline-flex; align-items: center; gap: 6px; flex: 1; min-width: 160px; }
+.kelvin input[type='range'] { flex: 1; min-width: 80px; }
+.kelvin .labelled { flex-direction: row; align-items: center; gap: 4px; }
+.kelvin-note { flex-basis: 100%; }
+.look-controls .note { flex-basis: 100%; }

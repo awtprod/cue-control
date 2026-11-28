@@ -1,4 +1,4 @@
-// Pure helpers for the setup view: new outputs and fixtures, DMX footprints and overlaps.
+// Pure helpers for the setup view: new outputs and fixtures, DMX footprints.
 
 import { findProfile } from '../../../shared/fixtures'
 import { newId } from '../../../shared/ids'
@@ -21,11 +21,13 @@ export type NetworkKind = 'artnet' | 'sacn'
 export function dmxOutputOfKind(kind: NetworkKind, base?: Pick<DmxOutput, 'id' | 'name'>): DmxOutput {
   const id = base?.id ?? newId()
   const name = base?.name ?? ''
+  // Switching between Art-Net and sACN keeps the chosen network adapter.
+  const interfaceAddress = base && 'interfaceAddress' in base && typeof base.interfaceAddress === 'string' ? base.interfaceAddress : null
   switch (kind) {
     case 'artnet':
-      return { id, name: name || 'Art-Net', kind, host: '255.255.255.255', universe: 0 }
+      return { id, name: name || 'Art-Net', kind, host: '255.255.255.255', universe: 0, interfaceAddress }
     case 'sacn':
-      return { id, name: name || 'sACN', kind, universe: 1, host: null, priority: 100 }
+      return { id, name: name || 'sACN', kind, universe: 1, host: null, priority: 100, interfaceAddress }
   }
 }
 
@@ -81,22 +83,10 @@ export function footprint(show: Show, f: Fixture): { first: number; last: number
   return { first: f.address, last: f.address + p.channels.length - 1 }
 }
 
-/** For each DMX fixture, the other fixtures whose channels overlap its own on the same output. */
-export function overlaps(show: Show): Map<string, Fixture[]> {
-  const out = new Map<string, Fixture[]>()
-  const dmx = show.lighting.fixtures.filter((f) => f.kind === 'dmx')
-  for (const a of dmx) {
-    const fa = footprint(show, a)
-    if (!fa || a.kind !== 'dmx') continue
-    for (const b of dmx) {
-      if (a === b || b.kind !== 'dmx' || a.outputId !== b.outputId) continue
-      const fb = footprint(show, b)
-      if (fb && fa.first <= fb.last && fb.first <= fa.last) {
-        const list = out.get(a.id) ?? []
-        list.push(b)
-        out.set(a.id, list)
-      }
-    }
-  }
-  return out
+/** Set a Bluetooth fixture's device name or model; the same value again changes nothing (no empty undo step). */
+export function setBleField(show: Show, fixtureId: string, field: 'deviceName' | 'variant', value: string | null): Show {
+  const f = show.lighting.fixtures.find((x) => x.id === fixtureId)
+  if (!f || f.kind !== 'ble' || f[field] === value) return show
+  const fixtures = show.lighting.fixtures.map((x) => (x.id === fixtureId && x.kind === 'ble' ? { ...x, [field]: value } : x))
+  return { ...show, lighting: { ...show.lighting, fixtures } }
 }

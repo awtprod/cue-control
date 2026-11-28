@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { BUILT_IN_PROFILES } from '../../../shared/fixtures'
-import type { DisplayInfo, SerialPortInfo } from '../../../shared/ipc'
+import type { DisplayInfo, NetworkInterfaceInfo, OutputHealth, PatchProblem, SerialPortInfo } from '../../../shared/ipc'
 import {
   ARTNET_MAX_UNIVERSE,
   DMX_UNIVERSE_SIZE,
@@ -17,7 +17,8 @@ import {
   type VideoOutput,
 } from '../../../shared/schema'
 import * as E from '../model/edits'
-import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, footprint, newBleFixture, newDmxFixture, newProfile, overlaps, type DmxKind } from '../model/setup'
+import { describeHealth, fixturePatchProblems } from '../model/lighting'
+import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, footprint, newBleFixture, newDmxFixture, newProfile, type DmxKind } from '../model/setup'
 import { useLightingFrame } from '../state/frames'
 import { useController, useSession, useUi } from '../state/hooks'
 import type { SetupTab } from '../state/ui'
@@ -69,11 +70,7 @@ function usePorts() {
       },
       (err: unknown) => {
         setPorts([])
-        setError(
-          /No handler registered/i.test(errText(err))
-            ? 'Serial ports cannot be listed yet: that arrives with the lighting update. Type the port name instead (for example COM3 or /dev/ttyUSB0).'
-            : `Serial ports cannot be listed: ${errText(err)}. Type the port name instead.`,
-        )
+        setError(`Could not list the USB ports (${errText(err)}). You can still type the port name.`)
       },
     )
   }, [c])
@@ -95,7 +92,7 @@ function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: st
         <Select<string>
           label="USB port"
           value={ports?.some((p) => p.path === port) ? port : ''}
-          options={(ports ?? []).map((p) => ({ value: p.path, label: [p.path, p.manufacturer].filter(Boolean).join(' – ') }))}
+          options={(ports ?? []).map((p) => ({ value: p.path, label: p.label || p.path }))}
           onChange={setDraft}
         />
         <button type="button" onClick={refresh}>
@@ -122,53 +119,45 @@ function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: st
   )
 }
 
-interface NetInterface {
-  name: string
-  address: string
-}
-
-/** `system.networkInterfaces` arrives with the lighting slice; until then the picker is fixed on Automatic. */
-function useNetworkInterfaces(): { list: NetInterface[] | null; unavailable: string | null } {
+function useNetworkInterfaces(): { list: NetworkInterfaceInfo[] | null; error: string | null } {
   const c = useController()
-  const [list, setList] = useState<NetInterface[] | null>(null)
-  const [unavailable, setUnavailable] = useState<string | null>(null)
+  const [list, setList] = useState<NetworkInterfaceInfo[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
   useEffect(() => {
-    // Not in the typed contract yet; the preload refuses it until the lighting slice adds it.
-    const loose = c.api as unknown as { invoke(channel: string): Promise<unknown> }
-    loose.invoke('system.networkInterfaces').then(
-      (r) => setList(Array.isArray(r) ? (r as NetInterface[]).filter((i) => typeof i?.address === 'string') : []),
-      (err: unknown) =>
-        setUnavailable(/Unknown channel|No handler registered/i.test(errText(err)) ? 'Choosing a network adapter arrives with the lighting update.' : errText(err)),
-    )
+    c.api.invoke('system.networkInterfaces').then(setList, (err: unknown) => {
+      setList([])
+      setError(`Could not list the network adapters (${errText(err)}). Automatic still works.`)
+    })
   }, [c])
-  return { list, unavailable }
+  return { list, error }
 }
 
 function NetworkAdapterSelect({ output, onChange }: { output: DmxOutput; onChange: (address: string | null) => void }) {
-  const { list, unavailable } = useNetworkInterfaces()
-  // Read defensively: the field joins the schema with the lighting slice.
-  const current = (output as { interfaceAddress?: string | null }).interfaceAddress ?? null
+  const { list, error } = useNetworkInterfaces()
+  const current = output.kind === 'enttec-pro' ? null : output.interfaceAddress
   const options = [
-    { value: '__auto', label: 'Automatic' },
-    ...(list ?? []).map((i) => ({ value: i.address, label: `${i.name} – ${i.address}` })),
-    ...(current !== null && !(list ?? []).some((i) => i.address === current) ? [{ value: current, label: `${current} (not present)` }] : []),
+    { value: '__auto', label: 'Automatic (the computer’s usual route)' },
+    ...(list ?? []).map((i) => ({ value: i.address, label: `${i.name} – ${i.address}${i.internal ? ' (this computer only)' : ''}` })),
+    ...(current !== null && !(list ?? []).some((i) => i.address === current) ? [{ value: current, label: `${current} (not on this computer now)` }] : []),
   ]
   return (
     <div className="adapter">
-      <Select<string>
-        label="Network adapter"
-        value={current ?? '__auto'}
-        options={options}
-        disabled={list === null}
-        testId="network-adapter"
-        onChange={(v) => onChange(v === '__auto' ? null : v)}
-      />
-      {unavailable !== null && <span className="note">{unavailable}</span>}
+      <Select<string> label="Network adapter" value={current ?? '__auto'} options={options} disabled={list === null} testId="network-adapter" onChange={(v) => onChange(v === '__auto' ? null : v)} />
+      {error !== null && <span className="note">{error}</span>}
     </div>
   )
 }
 
-function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boolean; error: string | null } | undefined }) {
+function HealthBadge({ health }: { health: OutputHealth | undefined }) {
+  const h = describeHealth(health)
+  return (
+    <span className={`health ${h.tone}`} data-testid="output-health" data-state={health?.state ?? 'none'}>
+      {h.text}
+    </span>
+  )
+}
+
+function OutputEditor({ output, health }: { output: DmxOutput; health: OutputHealth | undefined }) {
   const c = useController()
   const change = useChange()
   const [test, setTest] = useState<string | null>(null)
@@ -211,7 +200,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
           <>
             <NameField label="Send to (IP or broadcast)" value={output.host} onCommit={(host) => host && set((o) => ({ ...o, host }) as DmxOutput)} />
             <NumberField label="Universe (port-address)" value={output.universe} min={0} max={ARTNET_MAX_UNIVERSE} width={90} onCommit={(universe) => set((o) => ({ ...o, universe: Math.round(universe) }) as DmxOutput)} />
-            <NetworkAdapterSelect output={output} onChange={(interfaceAddress) => set((o) => ({ ...o, interfaceAddress }) as unknown as DmxOutput)} />
+            <NetworkAdapterSelect output={output} onChange={(interfaceAddress) => set((o) => (o.kind === 'enttec-pro' ? o : { ...o, interfaceAddress }))} />
           </>
         )}
         {output.kind === 'sacn' && (
@@ -224,7 +213,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
               </label>
             </div>
             <NumberField label="Priority" value={output.priority} min={0} max={200} width={70} onCommit={(priority) => set((o) => ({ ...o, priority: Math.round(priority) }) as DmxOutput)} />
-            <NetworkAdapterSelect output={output} onChange={(interfaceAddress) => set((o) => ({ ...o, interfaceAddress }) as unknown as DmxOutput)} />
+            <NetworkAdapterSelect output={output} onChange={(interfaceAddress) => set((o) => (o.kind === 'enttec-pro' ? o : { ...o, interfaceAddress }))} />
           </>
         )}
         {output.kind === 'enttec-pro' && (
@@ -237,9 +226,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
         )}
       </div>
       <div className="setup-item-foot">
-        <span className={`health ${health ? (health.ok ? 'ok' : 'bad') : 'unknown'}`} data-testid="output-health">
-          {health ? (health.ok ? 'Sending' : `Problem: ${health.error ?? 'not sending'}`) : 'No live status'}
-        </span>
+        <HealthBadge health={health} />
         <span className="muted">
           {used} fixture{used === 1 ? '' : 's'}
         </span>
@@ -251,8 +238,8 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
               .ready('Test')
               .then((ok) => (ok ? c.api.invoke('lighting.testOutput', { outputId: output.id }) : { ok: false as const, error: 'the show on screen is not applied yet' }))
               .then(
-                (r) => setTest(r.ok ? 'Test sent' : `Test failed: ${r.error}`),
-                (err: unknown) => setTest(/No handler registered/i.test(errText(err)) ? 'Testing arrives with the lighting update.' : `Test failed: ${errText(err)}`),
+                (r) => setTest(r.ok ? 'Test passed: the output is open and sending.' : `Test failed: ${r.error}`),
+                (err: unknown) => setTest(`Test failed: ${errText(err)}`),
               )
           }}
           data-testid="test-output"
@@ -260,7 +247,7 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: { ok: boo
           Test
         </button>
         {test !== null && (
-          <span className="muted" role="status">
+          <span className={`test-result ${test.startsWith('Test failed') ? 'bad' : ''}`} role="status" data-testid="test-result">
             {test}
           </span>
         )}
@@ -325,7 +312,14 @@ function OutputsTab() {
 
 // ---------- fixtures ----------
 
-function FixtureEditor({ fixture, show, clashes }: { fixture: Fixture; show: Show; clashes: Fixture[] }) {
+function FixtureEditor({ fixture, show, backend }: { fixture: Fixture; show: Show; backend: readonly PatchProblem[] | null }) {
+  const [identify, setIdentify] = useState<string | null>(null)
+  useEffect(() => {
+    if (identify === null || identify.startsWith('Identify failed')) return
+    const t = setTimeout(() => setIdentify(null), 3_500)
+    return () => clearTimeout(t)
+  }, [identify])
+  const problems = fixturePatchProblems(show, fixture, backend)
   const c = useController()
   const change = useChange()
   const set = (fn: (f: Fixture) => Fixture) => change((s) => ({ ...s, lighting: { ...s.lighting, fixtures: E.updateList(s.lighting.fixtures, fixture.id, fn) } }))
@@ -358,12 +352,15 @@ function FixtureEditor({ fixture, show, clashes }: { fixture: Fixture; show: Sho
         <span className="fixture-buttons">
           <button
             type="button"
-            onClick={() =>
-              void c.session
-                .flush()
-                .then(() => c.api.invoke('lighting.identify', { fixtureId: fixture.id }))
-                .catch((err: unknown) => c.error(`Cannot identify yet: ${errText(err)}`))
-            }
+            data-testid="identify"
+            title="Flash this light for 3 seconds"
+            onClick={() => {
+              setIdentify('Flashing…')
+              void c
+                .ready('Identify')
+                .then((ok) => (ok ? c.api.invoke('lighting.identify', { fixtureId: fixture.id }).then(() => setIdentify('Identify: flashing at full for 3 s.')) : setIdentify(null)))
+                .catch((err: unknown) => setIdentify(`Identify failed: ${errText(err)}`))
+            }}
           >
             Identify
           </button>
@@ -378,28 +375,38 @@ function FixtureEditor({ fixture, show, clashes }: { fixture: Fixture; show: Sho
           </button>
         </span>
       </div>
-      {fixture.kind === 'ble' && <BleFixtureSlot fixtureId={fixture.id} />}
-      {clashes.length > 0 && (
-        <p className="note warn" data-testid="overlap-warning">
-          Shares channels with {clashes.map((f) => `“${f.name}”`).join(', ')}. That is fine if they should move together; otherwise change the address.
-        </p>
+      {identify !== null && (
+        <span className={`test-result ${identify.startsWith('Identify failed') ? 'bad' : ''}`} role="status" data-testid="identify-result">
+          {identify}
+        </span>
       )}
-      {fp && fp.last > DMX_UNIVERSE_SIZE && <p className="note warn">Runs past channel {DMX_UNIVERSE_SIZE}.</p>}
+      {fixture.kind === 'ble' && <BleFixtureSlot fixtureId={fixture.id} />}
+      {problems.length > 0 && (
+        <ul className="patch-problems">
+          {problems.map((m) => (
+            <li key={m} className="note warn" data-testid="patch-problem">
+              {m}
+            </li>
+          ))}
+        </ul>
+      )}
     </li>
   )
 }
 
 function FixturesTab() {
+  const c = useController()
   const show = useSession((s) => s.show)
   const change = useChange()
-  const clashes = overlaps(show)
+  // The backend's view of the patch (what it actually sends), while live output is running.
+  const { frame } = useLightingFrame(c.frames)
   const add = (f: Fixture) => change((s) => ({ ...s, lighting: { ...s.lighting, fixtures: [...s.lighting.fixtures, f] } }))
   return (
     <div>
       <p className="note">Every fixture here appears in each light cue’s look.</p>
       <ul className="setup-list">
         {show.lighting.fixtures.map((f) => (
-          <FixtureEditor key={f.id} fixture={f} show={show} clashes={clashes.get(f.id) ?? []} />
+          <FixtureEditor key={f.id} fixture={f} show={show} backend={frame?.patch ?? null} />
         ))}
       </ul>
       {show.lighting.fixtures.length === 0 && <p className="empty">No fixtures yet.</p>}
@@ -580,7 +587,7 @@ export function SetupDialog() {
   const c = useController()
   const tab = useUi((u) => u.setupTab)
   const show = useSession((s) => s.show)
-  const problems = useSession((s) => s.problems.filter((p) => p.cueId === null))
+  const troubled = useSession((s) => new Set(s.problems.filter((p) => p.cueId === null && p.fixtureId !== null).map((p) => p.fixtureId)).size)
   return (
     <Dialog title="Setup" onClose={() => c.closeDialog()} className="setup" testId="setup">
       <div className="setup-layout">
@@ -602,14 +609,13 @@ export function SetupDialog() {
           ))}
         </nav>
         <div className="setup-panel" role="tabpanel">
-          {problems.length > 0 && (
-            <ul className="insp-problems">
-              {problems.map((p, i) => (
-                <li key={i} className={p.severity}>
-                  {p.message}
-                </li>
-              ))}
-            </ul>
+          {troubled > 0 && tab !== 'fixtures' && (
+            <p className="note warn">
+              {troubled === 1 ? 'A fixture has a patch problem.' : `${troubled} fixtures have patch problems.`}{' '}
+              <button type="button" className="link" onClick={() => c.ui.set((u) => ({ ...u, setupTab: 'fixtures' }))}>
+                Show it in Fixtures
+              </button>
+            </p>
           )}
           {tab === 'outputs' && <OutputsTab />}
           {tab === 'fixtures' && <FixturesTab />}

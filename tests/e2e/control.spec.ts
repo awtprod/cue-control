@@ -35,10 +35,18 @@ async function kill(): Promise<void> {
   await exited
 }
 
+/**
+ * A temporary copy of the demo show. Its Art-Net output is pointed at 127.0.0.1: with real lighting
+ * output running, the demo's broadcast address would put test frames on the local network.
+ */
 function tempDemo(): string {
   dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
   cpSync(join(root, 'examples'), dir, { recursive: true })
-  return join(dir, 'demo.cueshow')
+  const file = join(dir, 'demo.cueshow')
+  const show = JSON.parse(readFileSync(file, 'utf8')) as { lighting: { outputs: Array<{ kind: string; host?: string }> } }
+  for (const o of show.lighting.outputs) if (o.kind === 'artnet') o.host = '127.0.0.1'
+  writeFileSync(file, JSON.stringify(show, null, 2))
+  return file
 }
 
 test.afterEach(async () => {
@@ -279,13 +287,11 @@ test('moves cues between scenes by dragging, copies and pastes, and opens setup 
   await expect(page.getByTestId('ble-slot')).toHaveCount(1)
   await page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address').fill('1')
   await page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address').press('Enter')
-  await expect(page.getByTestId('overlap-warning')).toHaveCount(2)
+  await expect(page.getByTestId('patch-problem')).toHaveCount(2)
   // An Enttec output cannot exist without a port (review blocker 1a): nothing is added until one is typed.
   await page.getByTestId('setup-tab-outputs').click()
-  await expect(page.getByTestId('network-adapter')).toBeDisabled()
-  await expect(page.getByText(/Choosing a network adapter arrives with the lighting update/)).toBeVisible()
+  await expect(page.getByTestId('network-adapter')).toBeEnabled()
   await page.getByTestId('add-enttec').click()
-  await expect(page.getByText(/Serial ports cannot be listed yet/)).toBeVisible()
   await expect(page.getByTestId('port-confirm')).toBeDisabled()
   await expect(page.getByTestId('dmx-output')).toHaveCount(1)
   await page.getByTestId('port-input').fill('COM7')
@@ -680,4 +686,64 @@ test('layout and wording at 1100x700: no sideways inspector, labelled scene colo
   await page.locator(`[data-testid="cue-row"][data-cue-id="${copyId}"]`).getByTestId('fire').click()
   await expect(instance(page, 'cue-opening-clip').getByTestId('instance-state')).toHaveText('Held under the new picture')
   await expect(instance(page, 'cue-opening-clip').getByTestId('remaining')).toHaveText('goes once the new picture is fully in')
+})
+
+// ---------------------------------------------------------------------------------------------
+// Integration with the lighting backend (src/main/lighting, src/renderer/control/ble)
+
+test('lighting: adapters, health, Test and Identify, patch problems, the monitor and the Bluetooth panel', async () => {
+  const page = await launch(tempDemo())
+  const pageErrors: string[] = []
+  page.on('pageerror', (e) => pageErrors.push(e.message))
+
+  // Setup: network adapters (Automatic first, the loopback adapter listed), health "Working", Test.
+  await page.getByTestId('open-setup').click()
+  const adapter = page.getByTestId('network-adapter')
+  await expect(adapter).toBeEnabled()
+  await expect(adapter.locator('option').first()).toHaveText(/^Automatic/)
+  await expect(adapter.locator('option', { hasText: '127.0.0.1' })).toHaveCount(1)
+  await expect(page.getByTestId('output-health')).toHaveText('Working', { timeout: 10_000 })
+  await expect(page.getByTestId('output-health')).toHaveAttribute('data-state', 'ok')
+  await page.getByTestId('test-output').click()
+  await expect(page.getByTestId('test-result')).toHaveText('Test passed: the output is open and sending.')
+  // Sending from the loopback adapter keeps it working.
+  await adapter.selectOption({ value: '127.0.0.1' })
+  await expect(page.getByTestId('sync-error')).toHaveCount(0)
+  await expect(page.getByTestId('output-health')).toHaveText('Working', { timeout: 10_000 })
+
+  // Fixtures: Identify completes; a deliberate overlap shows once on each fixture, by name.
+  await page.getByTestId('setup-tab-fixtures').click()
+  await page.locator('[data-fixture-id="fx-back"]').getByTestId('identify').click()
+  await expect(page.locator('[data-fixture-id="fx-back"]').getByTestId('identify-result')).toHaveText('Identify: flashing at full for 3 s.')
+  const address = page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address')
+  await address.fill('1')
+  await address.press('Enter')
+  await expect(page.locator('[data-fixture-id="fx-front-r"]').getByTestId('patch-problem')).toHaveText(['Shares channels with “Front wash L”; this one wins them (it comes later in the list).'])
+  await expect(page.locator('[data-fixture-id="fx-front-l"]').getByTestId('patch-problem')).toHaveText(['Shares channels with “Front wash R”, which wins them (it comes later in the list).'])
+
+  // The Bluetooth fixture renders the real panel; with no device it says so plainly.
+  const ble = page.locator('[data-testid="fixture"][data-fixture-id="fx-key"]')
+  await expect(ble.getByTestId('ble-panel')).toBeVisible()
+  await expect(ble.getByTestId('ble-connection')).toHaveText('Not connected')
+  await expect(ble.getByTestId('ble-panel')).toContainText(/Web Bluetooth is not available in this window|None chosen/)
+  await expect(ble.getByTestId('ble-panel')).toContainText('Unverified against real lights')
+  await ble.getByTestId('ble-model').selectOption('RGB660 PRO')
+  await expect(ble.getByTestId('ble-model')).toHaveValue('RGB660 PRO')
+  await page.getByTestId('undo').evaluate((b: HTMLButtonElement) => b.click())
+  await expect(ble.getByTestId('ble-model')).toHaveValue('__auto')
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('setup')).toHaveCount(0)
+
+  // Monitor: a fixture's swatch follows a light cue and goes dark after Panic.
+  await page.getByTestId('open-monitor').click()
+  await expect(page.getByTestId('monitor-health')).toHaveText('Working')
+  const cyc = page.locator('[data-testid="monitor-fixture"][data-fixture-id="fx-cyc"]')
+  await expect(cyc).toHaveAttribute('data-intensity', '0.000')
+  await expect(page.locator('[data-testid="monitor-fixture"][data-fixture-id="fx-key"]').getByTestId('monitor-ble')).toContainText('Bluetooth: not connected')
+  await selectScene(page, 'Pre-show')
+  await row(page, 'Pre-show wash').getByTestId('fire').click()
+  await expect.poll(async () => Number(await cyc.getAttribute('data-intensity')), { timeout: 5_000 }).toBeGreaterThan(0.5)
+  await page.keyboard.press('Shift+Escape')
+  await expect(cyc).toHaveAttribute('data-intensity', '0.000', { timeout: 3_000 })
+  expect(pageErrors).toEqual([])
 })

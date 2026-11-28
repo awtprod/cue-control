@@ -23,7 +23,8 @@ window.cue.invoke('show.get').then(
   (state) => {
     const controller = new Controller(window.cue, state)
     controller.connect()
-    startBridges()
+    const stopBridges = startBridges()
+    window.addEventListener('pagehide', stopBridges, { once: true })
     root.render(
       <StrictMode>
         <ControllerContext.Provider value={controller}>
