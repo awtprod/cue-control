@@ -51,7 +51,7 @@ describe('UDP drivers over loopback', () => {
   it('Art-Net unicast: ArtDmx packets with increasing sequence numbers arrive byte for byte', async () => {
     const rx = await receiver()
     const faults: Error[] = []
-    const driver = await openArtNet({ id: 'a', name: 'a', kind: 'artnet', host: '127.0.0.1', universe: 0x0103, interfaceAddress: null }, ctx(faults), { port: rx.port })
+    const driver = await openArtNet({ id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '127.0.0.1', universe: 0x0103, interfaceAddress: null }, ctx(faults), { port: rx.port })
     drivers.push(driver)
     driver.send(universe)
     driver.send(new Uint8Array(512))
@@ -68,7 +68,7 @@ describe('UDP drivers over loopback', () => {
     const rx = await receiver()
     const cid = Uint8Array.from({ length: 16 }, (_, i) => i)
     const driver = await openSacn(
-      { id: 's', name: 's', kind: 'sacn', host: '127.0.0.1', universe: 7, priority: 150, interfaceAddress: null },
+      { id: 's', name: 's', kind: 'sacn', enabled: true, host: '127.0.0.1', universe: 7, priority: 150, interfaceAddress: null },
       ctx(),
       { port: rx.port, cid, sourceName: 'Test source' },
     )
@@ -88,13 +88,13 @@ describe('UDP drivers over loopback', () => {
 
   it('a send after close is ignored, not thrown', async () => {
     const rx = await receiver()
-    const driver = await openArtNet({ id: 'a', name: 'a', kind: 'artnet', host: '127.0.0.1', universe: 0, interfaceAddress: null }, ctx(), { port: rx.port })
+    const driver = await openArtNet({ id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '127.0.0.1', universe: 0, interfaceAddress: null }, ctx(), { port: rx.port })
     await driver.close()
     expect(() => driver.send(universe)).not.toThrow()
   })
 
   it('an empty host fails to open (so the manager retries)', async () => {
-    await expect(openArtNet({ id: 'a', name: 'a', kind: 'artnet', host: '  ', universe: 0, interfaceAddress: null }, ctx())).rejects.toThrow(/No host/)
+    await expect(openArtNet({ id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '  ', universe: 0, interfaceAddress: null }, ctx())).rejects.toThrow(/No host/)
   })
 })
 
@@ -191,7 +191,7 @@ describe('UDP send errors are soft', () => {
       timers: realTimers(() => performance.now()),
       log,
     })
-    manager.reconcile([{ id: 's', name: 's', kind: 'sacn', host: '10.0.0.9', universe: 1, priority: 100, interfaceAddress: null }])
+    manager.reconcile([{ id: 's', name: 's', kind: 'sacn', enabled: true, host: '10.0.0.9', universe: 1, priority: 100, interfaceAddress: null }])
     await settle()
     expect(manager.health()['s']?.state).toBe('ok')
     const socket = sockets[0] as FakeSocket
@@ -227,7 +227,7 @@ describe('UDP send errors are soft', () => {
       log: testLogger(),
       initialBackoffMs: 10,
     })
-    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', host: '10.0.0.9', universe: 0, interfaceAddress: null }])
+    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '10.0.0.9', universe: 0, interfaceAddress: null }])
     await settle()
     sockets[0]?.emitError(new Error('socket exploded'))
     expect(manager.health()['a']).toMatchObject({ state: 'retrying', error: 'socket exploded' })
@@ -250,7 +250,7 @@ describe('network interface choice', () => {
 
   it('Art-Net binds to the chosen interface address and enables broadcast for its broadcast address', async () => {
     const s = new FakeSocket()
-    const d = await openArtNet({ id: 'a', name: 'a', kind: 'artnet', host: '192.168.1.255', universe: 0, interfaceAddress: '192.168.1.20' }, ctx(), {
+    const d = await openArtNet({ id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '192.168.1.255', universe: 0, interfaceAddress: '192.168.1.20' }, ctx(), {
       interfaces: ifaces,
       broadcasts: new Set(),
       createSocket: () => s,
@@ -268,7 +268,7 @@ describe('network interface choice', () => {
       timers: realTimers(() => performance.now()),
       log: testLogger(),
     })
-    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', host: '10.0.0.9', universe: 0, interfaceAddress: '10.9.9.9' }])
+    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '10.0.0.9', universe: 0, interfaceAddress: '10.9.9.9' }])
     await settle()
     expect(manager.health()['a']).toMatchObject({ ok: false, state: 'retrying', error: expect.stringMatching(/10\.9\.9\.9 is not present on this machine/) as string })
     await manager.dispose()
@@ -276,16 +276,16 @@ describe('network interface choice', () => {
 
   it('show files without interfaceAddress still load (defaulted to null) and a chosen one is kept', async () => {
     const { DmxOutputSchema } = await import('../../../src/shared/schema')
-    expect(DmxOutputSchema.parse({ id: 'a', kind: 'artnet', host: '2.255.255.255', universe: 1 })).toMatchObject({ interfaceAddress: null })
-    expect(DmxOutputSchema.parse({ id: 's', kind: 'sacn', universe: 1 })).toMatchObject({ interfaceAddress: null, host: null })
-    expect(DmxOutputSchema.parse({ id: 's', kind: 'sacn', universe: 1, interfaceAddress: '192.168.1.20' })).toMatchObject({ interfaceAddress: '192.168.1.20' })
+    expect(DmxOutputSchema.parse({ id: 'a', kind: 'artnet', enabled: true, host: '2.255.255.255', universe: 1 })).toMatchObject({ interfaceAddress: null })
+    expect(DmxOutputSchema.parse({ id: 's', kind: 'sacn', enabled: true, universe: 1 })).toMatchObject({ interfaceAddress: null, host: null })
+    expect(DmxOutputSchema.parse({ id: 's', kind: 'sacn', enabled: true, universe: 1, interfaceAddress: '192.168.1.20' })).toMatchObject({ interfaceAddress: '192.168.1.20' })
   })
 })
 
 describe('sACN multicast', () => {
   it('sends to 239.255.hi.lo:5568 from the chosen interface, without SO_BROADCAST', async () => {
     const s = new FakeSocket()
-    const d = await openSacn({ id: 's', name: 's', kind: 'sacn', host: null, universe: 0x0102, priority: 100, interfaceAddress: '192.168.1.20' }, ctx(), {
+    const d = await openSacn({ id: 's', name: 's', kind: 'sacn', enabled: true, host: null, universe: 0x0102, priority: 100, interfaceAddress: '192.168.1.20' }, ctx(), {
       cid: new Uint8Array(16),
       sourceName: 't',
       interfaces: ifaces,
@@ -311,7 +311,7 @@ describe('sACN multicast', () => {
       t.skip(`this host cannot join a multicast group on loopback: ${(err as Error).message}`)
       return
     }
-    const d = await openSacn({ id: 's', name: 's', kind: 'sacn', host: null, universe: u, priority: 100, interfaceAddress: '127.0.0.1' }, ctx(), {
+    const d = await openSacn({ id: 's', name: 's', kind: 'sacn', enabled: true, host: null, universe: u, priority: 100, interfaceAddress: '127.0.0.1' }, ctx(), {
       cid: new Uint8Array(16),
       sourceName: 'multicast test',
       port: rx.address().port,
@@ -341,8 +341,8 @@ describe('lighting.testOutput proof (UDP)', () => {
       log: testLogger(),
     })
     manager.reconcile([
-      { id: 'a', name: 'a', kind: 'artnet', host: '127.0.0.1', universe: 0, interfaceAddress: null },
-      { id: 's', name: 's', kind: 'sacn', host: '127.0.0.1', universe: 1, priority: 100, interfaceAddress: null },
+      { id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '127.0.0.1', universe: 0, interfaceAddress: null },
+      { id: 's', name: 's', kind: 'sacn', enabled: true, host: '127.0.0.1', universe: 1, priority: 100, interfaceAddress: null },
     ])
     await settle()
     expect(await manager.test('a', universe)).toEqual({
@@ -368,7 +368,7 @@ describe('lighting.testOutput proof (UDP)', () => {
       timers: realTimers(() => performance.now()),
       log: testLogger(),
     })
-    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', host: '10.0.0.9', universe: 0, interfaceAddress: null }])
+    manager.reconcile([{ id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '10.0.0.9', universe: 0, interfaceAddress: null }])
     await settle()
     expect(await manager.test('a', universe)).toEqual({ ok: false, error: 'send EHOSTUNREACH 10.0.0.9:5568' })
     await manager.dispose()

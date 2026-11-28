@@ -22,6 +22,7 @@
         "id": "dmx-artnet",
         "name": "Art-Net universe 0",
         "kind": "artnet",
+        "enabled": false,
         "host": "255.255.255.255",
         "universe": 0,
         "interfaceAddress": null

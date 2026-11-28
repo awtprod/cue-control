@@ -98,7 +98,9 @@ export class OutputManager {
       const entry: Entry = {
         output,
         key: outputKey(output),
-        state: 'opening',
+        // Switched off: no driver, nothing sent, never retried. Switching it on changes the key,
+        // so the next reconcile replaces this entry with one that opens through the normal path.
+        state: output.enabled ? 'opening' : 'off',
         driver: null,
         error: null,
         failures: 0,
@@ -110,7 +112,7 @@ export class OutputManager {
         opening: null,
       }
       this.entries.set(id, entry)
-      this.open(entry)
+      if (output.enabled) this.open(entry)
     }
   }
 
@@ -153,6 +155,7 @@ export class OutputManager {
   async test(outputId: string, universe: Uint8Array): Promise<TestOutputResult> {
     const entry = this.entries.get(outputId)
     if (entry === undefined || this.disposed) return { ok: false, error: 'There is no such DMX output in the show.' }
+    if (entry.state === 'off') return { ok: false, error: 'This output is switched off. Switch it on to test it.' }
     if (entry.state === 'retrying') {
       this.opts.timers.clearTimeout(entry.retryTimer)
       entry.retryTimer = undefined

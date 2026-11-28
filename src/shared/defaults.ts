@@ -7,6 +7,7 @@ import {
   SHOW_FILE_VERSION,
   type AudioCue,
   type CueTiming,
+  type DmxOutput,
   type LightCue,
   type Scene,
   type Show,
@@ -36,6 +37,22 @@ function timing(overrides: Partial<CueTiming> = {}): CueTiming {
 
 export function createVideoOutput(name = 'Output 1'): VideoOutput {
   return { id: newId(), name, displayId: null, fullscreen: false }
+}
+
+/**
+ * New DMX outputs start switched off: an operator adding one on a shared venue network must not
+ * start broadcasting zeros to universe 1 (and blacking out someone else's rig) before setting it up.
+ */
+export function createArtNetOutput(name = 'Art-Net'): Extract<DmxOutput, { kind: 'artnet' }> {
+  return { id: newId(), name, kind: 'artnet', enabled: false, host: '255.255.255.255', universe: 1, interfaceAddress: null }
+}
+
+export function createSacnOutput(name = 'sACN'): Extract<DmxOutput, { kind: 'sacn' }> {
+  return { id: newId(), name, kind: 'sacn', enabled: false, universe: 1, host: null, priority: 100, interfaceAddress: null }
+}
+
+export function createEnttecOutput(portPath: string, name = 'USB DMX'): Extract<DmxOutput, { kind: 'enttec-pro' }> {
+  return { id: newId(), name, kind: 'enttec-pro', enabled: false, portPath }
 }
 
 export function createScene(name = 'Scene 1'): Scene {
