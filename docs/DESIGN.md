@@ -442,7 +442,22 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
   `ble.command`, `ble.devices` (the Web Bluetooth device chooser's scan results).
-- control -> main: `show.flushed { requestId, unapplied }`, the answer to `show.flushRequest`.
+- control -> main: `show.flushed { requestId, unapplied }`, the answer to `show.flushRequest`;
+  `show.pending { pending, unapplied }` whenever the control window starts or stops holding edits
+  main has not accepted (or a text field is being typed in), so a clean close needs no round trip.
+- `show.changed` with `cause: 'saveAs'` also carries `moved { from, to }` (the show file before and
+  after). The control window then re-points relative media paths in its whole undo history with
+  main's own rule through `show.mapMediaPaths({ paths, from, to })` (pure path arithmetic in
+  `src/main/show/paths.ts`, no file access).
+- `media.check` returns the loaded show's cues whose media file cannot be read (paths resolved in
+  main from the show; bounded, `src/main/mediaCheck.ts`). The control window calls it when a show
+  loads, after media edits and when it regains focus, and flags those cues before the show.
+- main -> control: `menu.command { command }` from the application menu (`src/main/appMenu.ts`):
+  File (New, Open, Save, Save As) and Edit (Undo, Redo) run through the control window's own
+  handlers and rules; Cut/Copy/Paste/Select All are the standard roles for text fields. The menu
+  shows the shortcuts but does not register them (the page handles them). Reload, Force Reload and
+  DevTools exist only in development builds, so a production window cannot be reloaded from the
+  keyboard.
 - control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
   (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
