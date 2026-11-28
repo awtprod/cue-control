@@ -65,7 +65,7 @@ function ctx(faults: Error[]): DriverContext {
   return { onFault: (e) => faults.push(e), onSendError: () => undefined, log: testLogger() }
 }
 
-const output = { id: 'usb', name: 'usb', kind: 'enttec-pro' as const, portPath: PATH }
+const output = { id: 'usb', name: 'usb', kind: 'enttec-pro' as const, enabled: true, portPath: PATH }
 const frame = (v: number) => new Uint8Array(512).fill(v)
 
 async function settle(): Promise<void> {

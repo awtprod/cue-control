@@ -54,7 +54,7 @@ export function makeShow(scenes: Array<{ id: string; cues: Cue[] }>, fixtures: s
   const show = createShow('Test show')
   show.id = 'show-1'
   show.videoOutputs = [{ id: OUT, name: 'Main', displayId: null, fullscreen: false }]
-  show.lighting.outputs = [{ id: 'dmx-1', name: 'Art-Net', kind: 'artnet', host: '255.255.255.255', universe: 0, interfaceAddress: null }]
+  show.lighting.outputs = [{ id: 'dmx-1', name: 'Art-Net', kind: 'artnet', enabled: true, host: '255.255.255.255', universe: 0, interfaceAddress: null }]
   show.lighting.fixtures = fixtures.map(dmx)
   show.scenes = scenes.map((s): Scene => ({ id: s.id, name: s.id, color: null, notes: '', cues: s.cues }))
   return show

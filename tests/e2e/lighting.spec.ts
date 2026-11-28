@@ -73,7 +73,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   cpSync(join(root, 'examples'), dir, { recursive: true })
   const showPath = join(dir, 'demo.cueshow')
   const show = JSON.parse(readFileSync(showPath, 'utf8')) as {
-    lighting: { outputs: Array<{ kind: string; host?: string; universe?: number; interfaceAddress?: string | null }> }
+    lighting: { outputs: Array<{ kind: string; host?: string; universe?: number; interfaceAddress?: string | null; enabled?: boolean }> }
     scenes: Array<{ cues: Array<{ id: string; timing: { durationMs: number | null } }> }>
   }
   const output = show.lighting.outputs.find((o) => o.kind === 'artnet')
@@ -85,6 +85,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   const universe = 1 + randomInt(32_767)
   const listenOn = await bindUnique(6454)
   output.host = listenOn
+  output.enabled = true // the demo ships switched off so that opening it never transmits
   output.universe = universe
   output.interfaceAddress = '127.0.0.1' // sent from the chosen interface (bound to it)
   // The pre-show wash ends by itself after 2.5 s; let it live until panic instead.

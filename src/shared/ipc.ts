@@ -176,11 +176,12 @@ export interface OutputHealth {
   ok: boolean
   error: string | null
   /**
+   * 'off': the output is switched off in the show (no driver, nothing sent).
    * 'opening': driver starting. 'ok': frames are going out. 'failing': the driver is open and keeps
    * sending every frame but sends fail (e.g. network unreachable); it turns 'ok' on the first send
    * that succeeds. 'retrying': the driver failed and is closed; next attempt in `retryInMs`.
    */
-  state: 'opening' | 'ok' | 'failing' | 'retrying'
+  state: 'off' | 'opening' | 'ok' | 'failing' | 'retrying'
   retryInMs: number | null
 }
 
