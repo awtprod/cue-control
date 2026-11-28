@@ -7,6 +7,7 @@
 
 import { app, type WebContents } from 'electron'
 import { SerialPort } from 'serialport'
+import { errorMessage } from '../../shared/errorMessage'
 import type { DmxOutput } from '../../shared/schema'
 import type { MainContext, SliceRegister } from '../context'
 import { attachBleChooser, type BleChooser } from './bleChooser'
@@ -101,7 +102,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
         return await listSerialPorts(() => SerialPort.list() as Promise<RawPortInfo[]>)
       } catch (err) {
         log.error('could not list serial ports', err)
-        throw err
+        throw new Error(errorMessage(err), { cause: err })
       }
     }),
   )

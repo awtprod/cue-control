@@ -4,6 +4,7 @@
 // navigator.bluetooth.requestDevice() (a user gesture), through the chooser main forwards as
 // `ble.devices`. Unverified against real lights.
 
+import { errorMessage } from '../../../shared/errorMessage'
 import type { FixtureState } from '../../../shared/engine'
 import type { BleCommand, BleConnection, BleDeviceList, EventChannel, EventPayload, SendChannel, SendPayload } from '../../../shared/ipc'
 import { encodeSetting, isNeewerLight, NEEWER_SERVICE_UUID, NEEWER_WRITE_UUID, needsMac, profileForAdvertisedName, profileForModel, type NeewerProfile } from './neewer'
@@ -98,9 +99,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, clock: QueueClock, what: stri
   })
 }
 
-function message(err: unknown): string {
-  return (err instanceof Error ? err.message : String(err)).slice(0, 1_000)
-}
+const message = errorMessage
 
 export class BleBridge {
   private readonly lights = new Map<string, Light>()

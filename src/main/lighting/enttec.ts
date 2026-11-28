@@ -10,6 +10,7 @@
 // - on close, drop RTS first (DTR=1 RTS=0), then DTR (DTR=0 RTS=0), then close.
 // We never read from the port.
 
+import { errorMessage } from '../../shared/errorMessage'
 import { SerialPort } from 'serialport'
 import type { DmxOutput } from '../../shared/schema'
 import { toError, type DmxDriver, type DriverContext } from './driver'
@@ -87,7 +88,7 @@ export async function openEnttec(
   // Registered before open so an early 'error' never goes unhandled (that would crash main).
   port.on('error', (err) => {
     if (!closed) ctx.onFault(err)
-    else ctx.log.warn(`serial port ${path} error after close: ${err.message}`)
+    else ctx.log.warn(`serial port ${path} error after close: ${errorMessage(err)}`)
   })
   port.on('close', (err) => {
     if (!closed) ctx.onFault(err ?? new Error(`Serial port ${path} closed`))
@@ -152,9 +153,9 @@ export async function openEnttec(
       try {
         await dropControlLines(port)
       } catch (err) {
-        ctx.log.warn(`could not drop the control lines of ${path}: ${toError(err).message}`)
+        ctx.log.warn(`could not drop the control lines of ${path}: ${errorMessage(err)}`)
       }
-      await call((cb) => port.close(cb)).catch((err: unknown) => ctx.log.warn(`closing ${path} failed: ${toError(err).message}`))
+      await call((cb) => port.close(cb)).catch((err: unknown) => ctx.log.warn(`closing ${path} failed: ${errorMessage(err)}`))
     },
   }
 }

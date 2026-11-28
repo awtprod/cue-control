@@ -3,6 +3,7 @@
 // output's trouble (a hanging open, a throwing send) never delays the others: send() is synchronous
 // and only touches its own driver.
 
+import { errorMessage } from '../../shared/errorMessage'
 import type { OutputHealth, TestOutputResult } from '../../shared/ipc'
 import type { DmxOutput } from '../../shared/schema'
 import type { Logger } from '../context'
@@ -241,7 +242,7 @@ export class OutputManager {
       entry.error = null
     } else {
       entry.state = 'failing'
-      entry.error = err.message || 'Sending failed'
+      entry.error = errorMessage(err)
     }
   }
 
@@ -249,7 +250,7 @@ export class OutputManager {
     const delay = Math.min(this.maxBackoffMs, this.initialBackoffMs * 2 ** Math.min(entry.failures, 30))
     entry.failures++
     entry.state = 'retrying'
-    entry.error = err.message || 'Output failed'
+    entry.error = errorMessage(err)
     entry.retryAt = this.opts.timers.now() + delay
     this.opts.log.warn(`output ${entry.output.id} failed (${entry.error}); retry ${entry.failures} in ${delay} ms`)
     entry.retryTimer = this.opts.timers.setTimeout(() => {
@@ -283,7 +284,7 @@ export class OutputManager {
       closing = Promise.reject(toError(err))
     }
     const done = Promise.race([
-      closing.catch((err: unknown) => this.opts.log.warn(`closing output ${outputId} failed: ${toError(err).message}`)),
+      closing.catch((err: unknown) => this.opts.log.warn(`closing output ${outputId} failed: ${errorMessage(err)}`)),
       bounded,
     ]).finally(() => {
       this.opts.timers.clearTimeout(timer)

@@ -1,5 +1,6 @@
 // Operator panel for one Bluetooth fixture: choose its device, see the connection, test flash.
 
+import { errorMessage } from '../../../shared/errorMessage'
 import { useState, useSyncExternalStore } from 'react'
 import type { BridgeSnapshot } from './bridge'
 import { bleBridgeSnapshot, getBleBridge, NOT_RUNNING, subscribeBleBridge } from './store'
@@ -38,7 +39,7 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
       (name) => {
         if (name !== null) onDeviceChosen?.(name)
       },
-      (err: unknown) => setError(err instanceof Error ? err.message : String(err)),
+      (err: unknown) => setError(errorMessage(err)),
     )
   }
 

@@ -5,13 +5,14 @@
 // 'failing', and it is healthy again on the first send that succeeds. Only a socket-level 'error'
 // makes the manager close and reopen the driver.
 
+import { errorMessage } from '../../shared/errorMessage'
 import { createSocket as createDgramSocket } from 'node:dgram'
 import { lookup } from 'node:dns/promises'
 import { isIPv4 } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import type { NetworkInterfaceInfo } from '../../shared/ipc'
 import type { DmxOutput } from '../../shared/schema'
-import { toError, type DmxDriver, type DriverContext } from './driver'
+import type { DmxDriver, DriverContext } from './driver'
 import {
   ARTNET_PORT,
   encodeArtDmx,
@@ -163,7 +164,7 @@ async function openUdp(
       const now = performance.now()
       if (!failing || now - lastLog >= SEND_ERROR_LOG_MS) {
         lastLog = now
-        ctx.log.warn(`sending to ${address}:${port} failed (${err.message}); ${failedSends} failed so far, still sending`)
+        ctx.log.warn(`sending to ${address}:${port} failed (${errorMessage(err)}); ${failedSends} failed so far, still sending`)
       }
       if (!failing) {
         failing = true
@@ -192,7 +193,7 @@ async function openUdp(
     sendAndWait(packet) {
       return new Promise((resolve) => {
         socket.send(packet, port, address, (err) => {
-          if (err) ctx.log.warn(`final packet to ${address} failed: ${err.message}`)
+          if (err) ctx.log.warn(`final packet to ${address} failed: ${errorMessage(err)}`)
           resolve()
         })
       })
@@ -292,7 +293,7 @@ export async function openSacn(
       try {
         for (let i = 0; i < SACN_TERMINATE_PACKETS; i++) await sender.sendAndWait(packet(last, SACN_OPTION_STREAM_TERMINATED))
       } catch (err) {
-        ctx.log.warn(`could not send sACN stream-terminated: ${toError(err).message}`)
+        ctx.log.warn(`could not send sACN stream-terminated: ${errorMessage(err)}`)
       }
       await closeSocket(sender.socket)
     },
