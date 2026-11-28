@@ -1,0 +1,147 @@
+import { describe, expect, it } from 'vitest'
+import { BleCommandSender } from '../../../src/main/lighting/bleCommands'
+import type { DmxDriver, DriverFactory } from '../../../src/main/lighting/driver'
+import { OutputManager } from '../../../src/main/lighting/outputManager'
+import { IDENTIFY_MS, LightingService } from '../../../src/main/lighting/service'
+import type { FixtureState } from '../../../src/shared/engine'
+import type { BleCommand, LightingFrame } from '../../../src/shared/ipc'
+import { artnet, dmx, FakeTimers, flush, showWith, testLogger } from './helpers'
+
+const lit = (intensity: number): FixtureState => ({ intensity, r: 1, g: 0.5, b: 0, cctK: null })
+
+async function setup() {
+  const timers = new FakeTimers()
+  const sent = new Map<string, Uint8Array[]>()
+  let throwFor: string | null = null
+  const factory: DriverFactory = (output) => {
+    const d: DmxDriver = {
+      send: (u) => {
+        if (output.id === throwFor) throw new Error('driver exploded')
+        sent.set(output.id, [...(sent.get(output.id) ?? []), u])
+      },
+      close: () => Promise.resolve(),
+    }
+    return Promise.resolve(d)
+  }
+  const manager = new OutputManager({ factory, timers, log: testLogger() })
+  let states = new Map<string, FixtureState>([
+    ['dim', lit(1)],
+    ['rgb', lit(0.5)],
+    ['key', lit(0.8)],
+  ])
+  const engine = { lightFrame: () => new Map(states) }
+  const bleCommands: BleCommand[] = []
+  const ble = new BleCommandSender((c) => {
+    bleCommands.push(c)
+    return true
+  })
+  const frames: LightingFrame[] = []
+  let subscribed = true
+  const service = new LightingService({
+    engine,
+    manager,
+    ble,
+    log: testLogger(),
+    hasSubscribers: () => subscribed,
+    publish: (f) => frames.push(f),
+  })
+  service.setShow(
+    showWith({
+      outputs: [artnet('a'), artnet('b')],
+      fixtures: [
+        dmx('dim', 'a', 1, 'dimmer'),
+        dmx('rgb', 'a', 2, 'rgb'),
+        dmx('broken', 'b', 512, 'rgb'),
+        { id: 'key', name: 'key', kind: 'ble', driver: 'neewer', deviceName: 'NW-RGB660', variant: null },
+      ],
+    }),
+  )
+  await flush()
+  return {
+    timers,
+    sent,
+    service,
+    frames,
+    bleCommands,
+    setStates: (s: Map<string, FixtureState>) => (states = s),
+    setSubscribed: (on: boolean) => (subscribed = on),
+    throwFor: (id: string | null) => (throwFor = id),
+  }
+}
+
+describe('LightingService', () => {
+  it('encodes every DMX output each frame and reports patch problems', async () => {
+    const h = await setup()
+    h.service.frame(0)
+    const a = h.sent.get('a')?.[0] as Uint8Array
+    expect([...a.subarray(0, 4)]).toEqual([255, 128, 64, 0])
+    expect(h.sent.get('b')).toHaveLength(1)
+    expect(h.service.patchProblems().map((p) => p.fixtureId)).toEqual(['broken'])
+  })
+
+  it('publishes lighting.frame at 10 Hz, only with subscribers, with universes, health, patch and bluetooth', async () => {
+    const h = await setup()
+    for (let t = 0; t < 1_000; t += 25) h.service.frame(t)
+    expect(h.frames.map((f) => f.timeMs)).toEqual([0, 100, 200, 300, 400, 500, 600, 700, 800, 900])
+    const f = h.frames[0] as LightingFrame
+    expect(f.universes['a']?.[0]).toBe(255)
+    expect(f.outputs['a']).toMatchObject({ ok: true, state: 'ok' })
+    expect(f.patch).toHaveLength(1)
+    expect(f.fixtures['key']?.intensity).toBe(0.8)
+    h.setSubscribed(false)
+    h.service.frame(1_000)
+    expect(h.frames).toHaveLength(10)
+  })
+
+  it('panic sends a blackout frame immediately (and to bluetooth) and cancels identify', async () => {
+    const h = await setup()
+    h.service.frame(0)
+    h.service.identify('dim', 10)
+    h.service.blackout(12)
+    const last = h.sent.get('a')?.at(-1) as Uint8Array
+    expect([...last.subarray(0, 4)]).toEqual([0, 0, 0, 0])
+    expect(h.bleCommands.at(-1)?.state.intensity).toBe(0)
+    expect(h.frames.at(-1)?.timeMs).toBe(12) // pushed to subscribers at once, not at the next 10 Hz slot
+    h.setStates(new Map())
+    h.service.frame(20)
+    expect(h.sent.get('a')?.at(-1)?.[0]).toBe(0) // identify is gone
+  })
+
+  it('identify flashes a fixture over the mix for a bounded time', async () => {
+    const h = await setup()
+    h.setStates(new Map())
+    expect(h.service.identify('nope', 0)).toBe(false)
+    expect(h.service.identify('dim', 0)).toBe(true)
+    const seen: number[] = []
+    for (let t = 0; t <= IDENTIFY_MS + 100; t += 125) {
+      h.service.frame(t)
+      seen.push(h.sent.get('a')?.at(-1)?.[0] ?? -1)
+    }
+    expect(seen.slice(0, 8)).toEqual([255, 255, 0, 0, 255, 255, 0, 0])
+    expect(seen.at(-1)).toBe(0)
+    expect(new Set(seen.slice(-2))).toEqual(new Set([0]))
+  })
+
+  it('a throwing driver does not stop the frame or the other outputs', async () => {
+    const h = await setup()
+    h.throwFor('a')
+    expect(() => h.service.frame(0)).not.toThrow()
+    expect(h.sent.get('b')).toHaveLength(1)
+    h.service.frame(25)
+    expect(h.sent.get('b')).toHaveLength(2)
+    expect(h.frames.at(-1)?.outputs['a']).toMatchObject({ ok: false, error: 'driver exploded', state: 'retrying' })
+  })
+
+  it('sends bluetooth fixtures only when their state changes', async () => {
+    const h = await setup()
+    h.service.frame(0)
+    h.service.frame(25)
+    h.service.frame(50)
+    expect(h.bleCommands).toHaveLength(1)
+    expect(h.bleCommands[0]).toMatchObject({ fixtureId: 'key', driver: 'neewer', deviceName: 'NW-RGB660', variant: null })
+    h.setStates(new Map([['key', lit(0.3)]]))
+    h.service.frame(75)
+    expect(h.bleCommands).toHaveLength(2)
+    expect(h.bleCommands[1]?.state.intensity).toBe(0.3)
+  })
+})

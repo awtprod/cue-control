@@ -1,0 +1,28 @@
+// The interface between the output manager and one DMX output's driver.
+
+import type { DmxOutput } from '../../shared/schema'
+import type { Logger } from '../context'
+
+export interface DmxDriver {
+  /**
+   * Hand over one 512-byte universe. Must return quickly and never block on I/O: drivers drop a
+   * frame rather than queue without bound. Throwing (or calling `onFault`) marks the driver failed;
+   * the manager closes it and retries with backoff.
+   */
+  send(universe: Uint8Array): void
+  /** Release the socket / port. Must settle; the manager bounds the wait anyway. */
+  close(): Promise<void>
+}
+
+export interface DriverContext {
+  /** Report an asynchronous failure (socket error, port unplugged). Calling it more than once is harmless. */
+  onFault(error: Error): void
+  log: Logger
+}
+
+/** Opens a driver for an output. Rejects (or hangs, which the manager times out) on failure. */
+export type DriverFactory = (output: DmxOutput, ctx: DriverContext) => Promise<DmxDriver>
+
+export function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err))
+}

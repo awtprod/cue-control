@@ -422,8 +422,9 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
 - main -> control (events): `show.changed`, `show.dirty`, `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
-  `ble.command`.
-- control -> main (BLE bridge): `ble.state` (connection status per fixture).
+  `ble.command`, `ble.devices` (the Web Bluetooth device chooser's scan results).
+- control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
+  (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
 
 Exact payloads and results are in `src/shared/ipc.ts` (`invokeRequestSchemas`, `InvokeResults`,
@@ -490,6 +491,16 @@ output -> send. Drivers:
 
 A driver failure (port unplugged, socket error) is reported in status and retried with backoff. It
 never throws into the loop and never stops the other outputs.
+
+Encoding (`src/main/lighting/patch.ts`): values are `round(v * 255)`. A profile without an
+`intensity` channel multiplies intensity into red/green/blue/white/amber. `white` takes
+min(r, g, b) out of the RGB channels; `amber` then takes min(r, g) of what is left. `cct` maps
+2700..6500 K linearly onto 0..255 and sits at 5600 K when the topmost entry is not a CCT entry; it is
+never scaled by intensity. Fixtures past channel 512 or with a missing output/profile are skipped;
+on overlapping addresses the later fixture in the show wins. Both are reported in `lighting.frame`
+(`patch`). Health per output is `opening | ok | retrying` with the next retry time; the backoff
+doubles from 0.5 s to 10 s and resets after 5 s without a fault. sACN uses a CID stored once per
+install in the app's userData folder and sends three Stream_Terminated packets on close.
 
 ## 8. Repository layout and slice ownership
 

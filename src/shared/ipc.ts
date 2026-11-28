@@ -36,8 +36,11 @@ export interface SerialPortInfo {
   path: string
   manufacturer: string | null
   serialNumber: string | null
+  /** Lower-case 4-digit hex, e.g. '0403'. null when the OS does not report it. */
   vendorId: string | null
   productId: string | null
+  /** Human-readable name for pickers, e.g. "FTDI FT232R (0403:6001) - ttyUSB0". */
+  label: string
 }
 
 export type TestOutputResult = { ok: true } | { ok: false; error: string }
@@ -124,6 +127,14 @@ export const sendPayloadSchemas = {
     connection: BleConnectionSchema,
     message: z.string().max(2_000).nullable(),
   }),
+  /**
+   * Bluetooth chooser -> main: the operator picked a device from a `ble.devices` list (or cancelled
+   * with null). Main only accepts a deviceId from the list it last sent for that request.
+   */
+  'ble.chooseDevice': z.object({
+    requestId: z.number().int().nonnegative(),
+    deviceId: z.string().min(1).max(512).nullable(),
+  }),
   /** Audio / output windows -> main: answers to `media.command`. */
   'media.event': MediaEventSchema,
 } as const satisfies Record<SendChannel, z.ZodType>
@@ -136,6 +147,15 @@ export type SendRequest<C extends SendChannel> = z.output<(typeof sendPayloadSch
 export interface OutputHealth {
   ok: boolean
   error: string | null
+  /** 'opening': driver starting. 'retrying': failed, next attempt in `retryInMs`. */
+  state: 'opening' | 'ok' | 'retrying'
+  retryInMs: number | null
+}
+
+/** A DMX fixture the output loop skipped (missing output/profile, past channel 512) or overlapped. */
+export interface PatchProblem {
+  fixtureId: string
+  message: string
 }
 
 export interface LightingFrame {
@@ -145,6 +165,10 @@ export interface LightingFrame {
   /** Per DMX output id, the 512 channel values last sent. */
   universes: Record<string, Uint8Array>
   outputs: Record<string, OutputHealth>
+  /** Patch problems of the current show (computed when the show changes). */
+  patch: PatchProblem[]
+  /** Bluetooth fixtures: connection as last reported by the control window's bridge. */
+  ble: Record<string, { connection: BleConnection; message: string | null }>
 }
 
 export interface BleCommand {
@@ -153,6 +177,14 @@ export interface BleCommand {
   deviceName: string | null
   variant: string | null
   state: FixtureState
+}
+
+/** Main -> control: devices found by a pending `navigator.bluetooth.requestDevice()` scan. */
+export interface BleDeviceList {
+  requestId: number
+  devices: Array<{ deviceId: string; deviceName: string }>
+  /** true once the request was answered, cancelled or timed out (devices is then empty). */
+  done: boolean
 }
 
 /**
@@ -169,6 +201,7 @@ export interface EventPayloads {
   'engine.status': EngineStatus
   'lighting.frame': LightingFrame
   'ble.command': BleCommand
+  'ble.devices': BleDeviceList
   'media.command': RendererMediaCommand
 }
 export type EventPayload<C extends EventChannel> = EventPayloads[C]
