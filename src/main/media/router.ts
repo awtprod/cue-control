@@ -29,6 +29,8 @@ export const RECREATE_MAX_MS = 5_000
 export const STABLE_AFTER_MS = 10_000
 /** Commands queued for a loading window beyond this are refused (plays become errors). */
 export const MAX_QUEUE = 1_000
+/** A window still unresponsive this long after it hung is treated as crashed and recreated. */
+export const UNRESPONSIVE_LIMIT_MS = 4_000
 
 export type WindowSpec =
   | { key: string; kind: 'audio' }
@@ -51,6 +53,10 @@ export interface PlayerWindowEvents {
   lost(reason: string): void
   /** The window is dead (closed by someone else, or its renderer crashed). */
   gone(reason: string): void
+  /** The renderer stopped answering (Electron's `unresponsive`). */
+  unresponsive(): void
+  /** It answers again (Electron's `responsive`). */
+  responsive(): void
 }
 
 export interface Clock {
@@ -90,6 +96,7 @@ interface Entry {
   failures: number
   readyAt: number | null
   loadTimer: unknown
+  hangTimer: unknown
   recreateTimer: unknown
   removed: boolean
 }
@@ -199,13 +206,25 @@ export class MediaRouter {
     }
   }
 
-  /** Every media.event from a player passes through here too, so the router knows what is still live. */
-  observe(event: MediaEvent): void {
-    if (!isTerminal(event)) return
+  /**
+   * The single path from players to the engine: a `media.event` is forwarded only when it comes
+   * from the window the instance was routed to (`senderKey` is that window's role) and the
+   * instance is still live there. Anything else (another window, a stale or unknown instance, a
+   * window that was already replaced) is dropped. Returns whether it was forwarded.
+   */
+  onPlayerEvent(event: MediaEvent, senderKey: string | null): boolean {
     const key = this.live.get(event.instanceId)
-    if (key === undefined) return
-    this.live.delete(event.instanceId)
-    this.entries.get(key)?.live.delete(event.instanceId)
+    if (key === undefined) return false // finished, failed by us, or never routed
+    if (senderKey !== key) {
+      this.deps.log.warn(`ignored a media.event ${event.kind} for ${event.instanceId} from ${senderKey ?? 'an unknown sender'} (it plays in ${key})`)
+      return false
+    }
+    if (isTerminal(event)) {
+      this.live.delete(event.instanceId)
+      this.entries.get(key)?.live.delete(event.instanceId)
+    }
+    this.deps.emit(event)
+    return true
   }
 
   /** Probe a file through the audio window's media elements. Never rejects; times out to nulls. */
@@ -353,6 +372,7 @@ export class MediaRouter {
       readyAt: null,
       loadTimer: null,
       recreateTimer: null,
+      hangTimer: null,
       removed: false,
     }
     this.entries.set(spec.key, e)
@@ -374,6 +394,20 @@ export class MediaRouter {
       },
       gone: (reason) => {
         if (current()) this.onGone(e, reason)
+      },
+      unresponsive: () => {
+        if (!current() || e.hangTimer !== null) return
+        this.deps.log.warn(`${e.label} is not responding`)
+        e.hangTimer = this.deps.clock.setTimeout(() => {
+          e.hangTimer = null
+          if (current()) this.onGone(e, `stopped responding for ${UNRESPONSIVE_LIMIT_MS / 1000} s`)
+        }, UNRESPONSIVE_LIMIT_MS)
+      },
+      responsive: () => {
+        if (!current() || e.hangTimer === null) return
+        this.deps.clock.clearTimeout(e.hangTimer)
+        e.hangTimer = null
+        this.deps.log.info(`${e.label} is responding again`)
       },
     }
     try {
@@ -446,6 +480,8 @@ export class MediaRouter {
     e.state = 'down'
     if (e.loadTimer !== null) this.deps.clock.clearTimeout(e.loadTimer)
     e.loadTimer = null
+    if (e.hangTimer !== null) this.deps.clock.clearTimeout(e.hangTimer)
+    e.hangTimer = null
     this.failAll(e, `The ${e.label} ${reason}`)
     if (e.readyAt !== null && this.deps.clock.now() - e.readyAt >= STABLE_AFTER_MS) e.failures = 0
     // A crashed renderer leaves its BrowserWindow behind: close it before opening the new one.
@@ -484,6 +520,8 @@ export class MediaRouter {
   }
 
   private clearTimers(e: Entry): void {
+    if (e.hangTimer !== null) this.deps.clock.clearTimeout(e.hangTimer)
+    e.hangTimer = null
     if (e.loadTimer !== null) this.deps.clock.clearTimeout(e.loadTimer)
     if (e.recreateTimer !== null) this.deps.clock.clearTimeout(e.recreateTimer)
     e.loadTimer = null
@@ -495,11 +533,11 @@ export class MediaRouter {
   }
 
   private warnMissingDisplay(output: VideoOutput, placement: Placement): void {
-    const missing = placement.mode === 'windowed' ? placement.missingDisplayId : null
+    const missing = placement.missingDisplayId
     if (this.warnedMissing.get(output.id) === missing) return
     this.warnedMissing.set(output.id, missing)
     if (missing !== null) {
-      this.deps.log.warn(`display ${missing} for output "${output.name}" is not connected; showing it as a window on the primary display`)
+      this.deps.log.warn(`display ${missing} for output "${output.name}" is not connected; using the primary display`)
     }
   }
 

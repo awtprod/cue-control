@@ -174,8 +174,8 @@ async function main(): Promise<void> {
     }))
   })
 
-  // ---- media.event from player windows -> engine
-  ipc.on('media.event', (event) => engine.handleMediaEvent(event))
+  // ---- media.event from player windows -> engine: wired by the media slice (src/main/media), which
+  // forwards an event only from the window its instance plays in.
 
   // ---- slices
   const disposers: Array<() => void | Promise<void>> = []

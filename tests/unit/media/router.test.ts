@@ -3,7 +3,7 @@ import { createAudioCue, createShow, createVideoCue } from '../../../src/shared/
 import type { MediaCommand, MediaEvent } from '../../../src/shared/engine'
 import type { AudioCue, MediaRef, Show, VideoCue } from '../../../src/shared/schema'
 import type { DisplayGeometry } from '../../../src/main/media/placement'
-import { AUDIO_KEY, LOAD_TIMEOUT_MS, MediaRouter, RECREATE_BASE_MS, outputKey } from '../../../src/main/media/router'
+import { AUDIO_KEY, LOAD_TIMEOUT_MS, MediaRouter, RECREATE_BASE_MS, UNRESPONSIVE_LIMIT_MS, outputKey } from '../../../src/main/media/router'
 import { FakeClock, FakeWindow, silentLogger } from './fakes'
 
 const ref = (path: string, kind: MediaRef['kind'] = 'audio'): MediaRef => ({ path, kind, durationMs: 1_000, width: null, height: null })
@@ -70,14 +70,14 @@ describe('media router: windows', () => {
     const o1 = win(outputKey('o1')).spec
     const o2 = win(outputKey('o2')).spec
     expect(o1.kind === 'output' && o1.placement.mode).toBe('windowed')
-    expect(o2.kind === 'output' && o2.placement).toEqual({ mode: 'fullscreen', displayId: 2, bounds: second.bounds })
+    expect(o2.kind === 'output' && o2.placement).toEqual({ mode: 'fullscreen', displayId: 2, bounds: second.bounds, missingDisplayId: null })
   })
 
-  it('a display that is not connected gives a windowed preview on the primary display, with a warning', () => {
+  it('a display that is not connected falls back to the primary display, with a warning', () => {
     displays = [primary]
     router.start()
     const o2 = win(outputKey('o2')).spec
-    expect(o2.kind === 'output' && o2.placement).toMatchObject({ mode: 'windowed', missingDisplayId: 2 })
+    expect(o2.kind === 'output' && o2.placement).toMatchObject({ mode: 'fullscreen', displayId: 1, missingDisplayId: 2 })
     expect(log.lines.some((l) => l.startsWith('warn display 2'))).toBe(true)
   })
 
@@ -87,8 +87,8 @@ describe('media router: windows', () => {
     const o1 = win(outputKey('o1'))
     const o2 = win(outputKey('o2'))
     router.handle(play(videoCue('o2', 'v2'), 'i2'))
-    // rename o1, move o2 (it is playing, so in place), add o3
-    show = { ...show, videoOutputs: [{ ...show.videoOutputs[0]!, name: 'Main screen' }, { ...show.videoOutputs[1]!, displayId: null }, { id: 'o3', name: 'Third', displayId: null, fullscreen: false }] }
+    // rename o1, make o2 windowed (it is playing, so in place), add o3
+    show = { ...show, videoOutputs: [{ ...show.videoOutputs[0]!, name: 'Main screen' }, { ...show.videoOutputs[1]!, fullscreen: false }, { id: 'o3', name: 'Third', displayId: null, fullscreen: false }] }
     router.reconcile()
     expect(win(outputKey('o1'))).toBe(o1)
     expect(o1.titles).toEqual(['Main screen - Cue Control output'])
@@ -108,7 +108,7 @@ describe('media router: windows', () => {
     router.start()
     readyAll()
     const o1 = win(outputKey('o1'))
-    show = { ...show, videoOutputs: [{ ...show.videoOutputs[0]!, displayId: 2 }, show.videoOutputs[1]!] }
+    show = { ...show, videoOutputs: [{ ...show.videoOutputs[0]!, displayId: 2, fullscreen: true }, show.videoOutputs[1]!] }
     router.reconcile()
     expect(o1.closed).toBe(true)
     const again = win(outputKey('o1'))
@@ -178,7 +178,7 @@ describe('media router: commands', () => {
 
   it('fade-out and stop for unknown or finished instances are dropped', () => {
     router.handle(play(audioCue, 'a'))
-    router.observe({ kind: 'ended', instanceId: 'a' })
+    router.onPlayerEvent({ kind: 'ended', instanceId: 'a' }, AUDIO_KEY)
     router.handle({ kind: 'stop', instanceId: 'a' })
     router.handle({ kind: 'stop', instanceId: 'never' })
     expect(win(AUDIO_KEY).kinds()).toEqual(['play:a'])
@@ -203,7 +203,75 @@ describe('media router: commands', () => {
   })
 })
 
+describe('media router: player events (item 7)', () => {
+  beforeEach(() => {
+    router.start()
+    readyAll()
+    router.handle(play(audioCue, 'a'))
+    router.handle(play(videoCue('o1'), 'v'))
+  })
+
+  it('forwards an event only from the window its instance was routed to', () => {
+    expect(router.onPlayerEvent({ kind: 'started', instanceId: 'a', durationMs: 1_000 }, AUDIO_KEY)).toBe(true)
+    expect(router.onPlayerEvent({ kind: 'started', instanceId: 'v', durationMs: 1_000 }, outputKey('o1'))).toBe(true)
+    expect(events.map((e) => `${e.kind}:${e.instanceId}`)).toEqual(['started:a', 'started:v'])
+  })
+
+  it('drops events from another window, an unknown sender, or for an instance it does not know', () => {
+    expect(router.onPlayerEvent({ kind: 'stopped', instanceId: 'a' }, outputKey('o1'))).toBe(false)
+    expect(router.onPlayerEvent({ kind: 'error', instanceId: 'v', message: 'x' }, AUDIO_KEY)).toBe(false)
+    expect(router.onPlayerEvent({ kind: 'ended', instanceId: 'v' }, outputKey('o2'))).toBe(false)
+    expect(router.onPlayerEvent({ kind: 'ended', instanceId: 'a' }, null)).toBe(false)
+    expect(router.onPlayerEvent({ kind: 'started', instanceId: 'never-played', durationMs: null }, AUDIO_KEY)).toBe(false)
+    expect(events).toEqual([])
+    expect(router.liveIn(AUDIO_KEY)).toEqual(['a'])
+  })
+
+  it('a terminal event ends routing for the instance: later events for it are dropped', () => {
+    expect(router.onPlayerEvent({ kind: 'stopped', instanceId: 'a' }, AUDIO_KEY)).toBe(true)
+    expect(router.onPlayerEvent({ kind: 'stopped', instanceId: 'a' }, AUDIO_KEY)).toBe(false)
+    expect(router.onPlayerEvent({ kind: 'error', instanceId: 'a', message: 'late' }, AUDIO_KEY)).toBe(false)
+    expect(events.map((e) => e.kind)).toEqual(['stopped'])
+  })
+
+  it('events for instances the router already failed (window lost) are dropped', () => {
+    win(outputKey('o1')).events.gone('was closed')
+    clock.advance(0)
+    expect(events.map((e) => `${e.kind}:${e.instanceId}`)).toEqual(['error:v'])
+    expect(router.onPlayerEvent({ kind: 'stopped', instanceId: 'v' }, outputKey('o1'))).toBe(false)
+    expect(events).toHaveLength(1)
+  })
+})
+
 describe('media router: loading, crashes and recovery', () => {
+  it('item 8: a window unresponsive past the limit fails its cues and is recreated like a crash', () => {
+    router.start()
+    readyAll()
+    router.handle(play(audioCue, 'a'))
+    const first = win(AUDIO_KEY)
+    first.events.unresponsive()
+    clock.advance(UNRESPONSIVE_LIMIT_MS - 1)
+    expect(events).toEqual([])
+    clock.advance(1)
+    clock.advance(0)
+    expect(events).toEqual([{ kind: 'error', instanceId: 'a', message: `The audio window stopped responding for ${UNRESPONSIVE_LIMIT_MS / 1000} s` }])
+    expect(first.closed).toBe(true)
+    clock.advance(RECREATE_BASE_MS)
+    expect(win(AUDIO_KEY)).not.toBe(first)
+  })
+
+  it('item 8: a window that recovers in time is left alone', () => {
+    router.start()
+    readyAll()
+    router.handle(play(audioCue, 'a'))
+    win(AUDIO_KEY).events.unresponsive()
+    clock.advance(2_000)
+    win(AUDIO_KEY).events.responsive()
+    clock.advance(10_000)
+    expect(events).toEqual([])
+    expect(win(AUDIO_KEY).closed).toBe(false)
+  })
+
   it('queues commands until the window has loaded, then delivers them in order with lateByMs grown by the wait', () => {
     router.start()
     router.handle({ kind: 'preload', cueIds: ['a1'] })

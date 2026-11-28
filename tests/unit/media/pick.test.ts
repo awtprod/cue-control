@@ -100,41 +100,61 @@ describe('temporary media URLs (probing a file outside the show)', () => {
 })
 
 describe('permissions', () => {
+  const q = (permission: string, kind: 'request' | 'check', mediaTypes: string[] = [], fromOurWindow = true, mainFrame = true) =>
+    allowPermission({ permission, kind, mediaTypes, fromOurWindow, mainFrame })
+
   it('our windows may select speakers and read audio device labels; nothing else, and nobody else', () => {
-    const q = (permission: string, kind: 'request' | 'check', mediaTypes: string[] = [], fromOurWindow = true) => allowPermission({ permission, kind, mediaTypes, fromOurWindow })
     expect(q('speaker-selection', 'request')).toBe(true)
     expect(q('media', 'check', ['audio'])).toBe(true)
     expect(q('media', 'check', ['video'])).toBe(false)
     expect(q('media', 'request', ['audio'])).toBe(false) // never capture
-    for (const p of ['geolocation', 'notifications', 'clipboard-read', 'display-capture', 'midi', 'openExternal', 'fullscreen', 'unknown']) {
-      expect(q(p, 'request')).toBe(false)
-      expect(q(p, 'check')).toBe(false)
-    }
     expect(q('speaker-selection', 'request', [], false)).toBe(false)
     expect(q('media', 'check', ['audio'], false)).toBe(false)
     expect(allowDevice()).toBe(false)
   })
-})
 
-describe('output placement', () => {
-  const primary = { id: 1, primary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 25, width: 1920, height: 1055 } }
-  const side = { id: 7, primary: false, bounds: { x: 1920, y: 0, width: 1280, height: 1024 }, workArea: { x: 1920, y: 0, width: 1280, height: 1024 } }
-
-  it('fullscreen on a connected display; a 16:9 window on the primary otherwise', () => {
-    expect(placeOutput({ displayId: 7 }, [primary, side])).toEqual({ mode: 'fullscreen', displayId: 7, bounds: side.bounds })
-    const w = placeOutput({ displayId: null }, [primary, side])
-    expect(w.mode).toBe('windowed')
-    if (w.mode !== 'windowed') return
-    expect(w.missingDisplayId).toBeNull()
-    expect(w.bounds.width / w.bounds.height).toBeCloseTo(16 / 9, 2)
-    expect(w.bounds.y).toBeGreaterThanOrEqual(25)
-    expect(placeOutput({ displayId: 9 }, [primary])).toMatchObject({ mode: 'windowed', missingDisplayId: 9 })
-    // previews cascade
-    expect(placeOutput({ displayId: null }, [primary], 1).bounds.x).toBeGreaterThan(w.bounds.x)
+  it('item 10: only the main frame of our window, never a subframe', () => {
+    expect(q('speaker-selection', 'request', [], true, false)).toBe(false)
+    expect(q('media', 'check', ['audio'], true, false)).toBe(false)
   })
 
-  it('windowed placements compare equal so a resized preview is left alone', () => {
-    expect(samePlacement(placeOutput({ displayId: null }, [primary], 0), placeOutput({ displayId: null }, [primary], 3))).toBe(true)
-    expect(samePlacement(placeOutput({ displayId: 7 }, [primary, side]), placeOutput({ displayId: null }, [primary, side]))).toBe(false)
+  it('item 10: the operator UI gets no clipboard, notification or fullscreen permission (default deny)', () => {
+    for (const p of ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen', 'geolocation', 'display-capture', 'midi', 'openExternal', 'hid', 'serial', 'usb', 'unknown']) {
+      expect(q(p, 'request')).toBe(false)
+      expect(q(p, 'check')).toBe(false)
+    }
+  })
+})
+
+describe('output placement (item 11)', () => {
+  const primary = { id: 1, primary: true, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 25, width: 1920, height: 1055 } }
+  const side = { id: 7, primary: false, bounds: { x: 1920, y: 0, width: 1280, height: 1024 }, workArea: { x: 1920, y: 0, width: 1280, height: 1024 } }
+  const both = [primary, side]
+
+  it('fullscreen: true is frameless fullscreen on the chosen display, or on the primary for displayId null', () => {
+    expect(placeOutput({ displayId: 7, fullscreen: true }, both)).toEqual({ mode: 'fullscreen', displayId: 7, bounds: side.bounds, missingDisplayId: null })
+    expect(placeOutput({ displayId: null, fullscreen: true }, both)).toEqual({ mode: 'fullscreen', displayId: 1, bounds: primary.bounds, missingDisplayId: null })
+  })
+
+  it('fullscreen: false is a resizable 16:9 window on the chosen display (or the primary)', () => {
+    const onSide = placeOutput({ displayId: 7, fullscreen: false }, both)
+    expect(onSide).toMatchObject({ mode: 'windowed', displayId: 7, missingDisplayId: null })
+    expect(onSide.bounds.x).toBeGreaterThanOrEqual(1920)
+    expect(onSide.bounds.width / onSide.bounds.height).toBeCloseTo(16 / 9, 2)
+    const onPrimary = placeOutput({ displayId: null, fullscreen: false }, both)
+    expect(onPrimary).toMatchObject({ mode: 'windowed', displayId: 1 })
+    expect(onPrimary.bounds.y).toBeGreaterThanOrEqual(25)
+    expect(placeOutput({ displayId: null, fullscreen: false }, both, 1).bounds.x).toBeGreaterThan(onPrimary.bounds.x) // cascade
+  })
+
+  it('a display that is not connected falls back to the primary, flagged for a warning, keeping the mode', () => {
+    expect(placeOutput({ displayId: 9, fullscreen: true }, [primary])).toEqual({ mode: 'fullscreen', displayId: 1, bounds: primary.bounds, missingDisplayId: 9 })
+    expect(placeOutput({ displayId: 9, fullscreen: false }, [primary])).toMatchObject({ mode: 'windowed', displayId: 1, missingDisplayId: 9 })
+  })
+
+  it('a window that stays windowed on the same display is left alone; a display or mode change is not', () => {
+    expect(samePlacement(placeOutput({ displayId: null, fullscreen: false }, both, 0), placeOutput({ displayId: null, fullscreen: false }, both, 3))).toBe(true)
+    expect(samePlacement(placeOutput({ displayId: 7, fullscreen: false }, both), placeOutput({ displayId: null, fullscreen: false }, both))).toBe(false)
+    expect(samePlacement(placeOutput({ displayId: 7, fullscreen: true }, both), placeOutput({ displayId: 7, fullscreen: false }, both))).toBe(false)
   })
 })

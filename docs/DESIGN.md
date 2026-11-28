@@ -135,8 +135,9 @@ interface LookEntry {
 type Cue = AudioCue | VideoCue | LightCue
 
 interface VideoOutput { id: string; name: string; displayId: number | null; fullscreen: boolean }
-// displayId null (or a display that is not connected) = a windowed 16:9 preview on the primary
-// display. A connected displayId = fullscreen on it. `fullscreen` is currently not consulted.
+// displayId: null = the primary display; set = that display, or the primary display (with a
+// logged warning) while it is not connected. fullscreen: true = frameless fullscreen on that
+// display; false = a normal resizable 16:9 window on it.
 
 type DmxOutput =
   | { id: string; name: string; kind: 'artnet'; host: string; universe: number }       // port-address 0..32767, host may be broadcast
@@ -458,8 +459,24 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
   { requestId, durationMs, width, height, error }` (used by `media.pick`; the file is served through
   a temporary `cue-media://` entry while it is probed).
 - `system.displays` is implemented by the foundation; `system.serialPorts` by lighting-io (it needs
-  `serialport`); `media.pick` by the media slice. `media.event` is wired to the engine by the
-  bootstrap.
+  `serialport`); `media.pick` by the media slice. `media.event` reaches the engine only through
+  the media slice's router, which forwards an event only when it comes from the window the
+  instance was routed to and the instance is still live there (anything else is dropped).
+- A player window that crashes, is closed, reloads, or stays unresponsive for 4 s reports `error`
+  for what it was playing and is recreated. A video or image that has not shown its first frame
+  `FIRST_FRAME_TIMEOUT_MS` (3 s, `src/shared/mediaTiming.ts`) after `play` fails with `error`:
+  shorter than the engine's handoff safety window (`HANDOFF_SAFETY_MS`, 5 s, same file), so a B
+  that never appears lets A fade by its own rule instead of being cut under it.
+
+Permissions (one policy, installed on every session): only the **main frame** of one of our own
+registered windows, showing its own page, may use `speaker-selection` (choosing an audio output
+with `setSinkId`) and pass the `media` permission *check* for audio (so `enumerateDevices()`
+returns device labels; ids are hashed per origin and match between the control and audio pages).
+Everything else is denied for every page and frame: camera/microphone capture, clipboard (the
+operator UI keeps its own in-app clipboard), notifications, page-requested fullscreen (main puts
+output windows in fullscreen itself), geolocation, MIDI, and WebHID/Web Serial/WebUSB (main opens
+serial ports natively). The policy lives in `src/main/media/permissions.ts`; a slice that needs
+another permission adds it there, scoped the same way, and documents it here.
 
 Editing model: the control window keeps a working copy of the show, edits it locally (with
 undo/redo), and sends `show.replace` debounced. Main validates and rejects a bad payload without

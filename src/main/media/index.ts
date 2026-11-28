@@ -29,18 +29,39 @@ export const register: SliceRegister = (ctx: MainContext) => {
   const disposers: Array<() => void> = []
   let quitting = false
 
-  // ---- permissions: our windows may pick speakers and read audio device labels; nothing else.
+  // ---- permissions: the main frame of our windows may pick speakers and read audio device labels; nothing else.
   const fromOurs = (contents: Electron.WebContents | null) => contents !== null && !contents.isDestroyed() && ctx.windows.roleOf(contents) !== null
+  /** The request comes from the window's main frame, showing the window's own page (same origin). */
+  const fromMainFrame = (contents: Electron.WebContents | null, isMainFrame: boolean | undefined, requestingUrl: string | undefined) => {
+    if (contents === null || contents.isDestroyed() || isMainFrame !== true || requestingUrl === undefined) return false
+    try {
+      return new URL(requestingUrl).origin === new URL(contents.mainFrame.url).origin
+    } catch {
+      return false
+    }
+  }
   const secure = (s: Session) => {
     s.setPermissionRequestHandler((contents, permission, callback, details) => {
       const mediaTypes = 'mediaTypes' in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : []
-      const ok = allowPermission({ permission, mediaTypes, fromOurWindow: fromOurs(contents), kind: 'request' })
+      const ok = allowPermission({
+        permission,
+        mediaTypes,
+        fromOurWindow: fromOurs(contents),
+        mainFrame: fromMainFrame(contents, details.isMainFrame, details.requestingUrl),
+        kind: 'request',
+      })
       if (!ok) log.warn(`denied permission request "${permission}"`)
       callback(ok)
     })
     s.setPermissionCheckHandler((contents, permission, _origin, details) => {
       const mediaTypes = typeof details.mediaType === 'string' ? [details.mediaType] : []
-      return allowPermission({ permission, mediaTypes, fromOurWindow: fromOurs(contents), kind: 'check' })
+      return allowPermission({
+        permission,
+        mediaTypes,
+        fromOurWindow: fromOurs(contents),
+        mainFrame: fromMainFrame(contents, details.isMainFrame, details.requestingUrl),
+        kind: 'check',
+      })
     })
     s.setDevicePermissionHandler(() => allowDevice())
   }
@@ -100,7 +121,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
       events.lost('page reloaded')
     })
     contents.on('render-process-gone', (_e, details) => events.gone(`crashed (${details.reason})`))
-    contents.on('unresponsive', () => log.warn(`${spec.key} renderer is unresponsive`))
+    contents.on('unresponsive', () => events.unresponsive())
+    contents.on('responsive', () => events.responsive())
     win.on('closed', () => {
       if (!closedByUs && !quitting) events.gone('was closed')
     })
@@ -145,8 +167,9 @@ export const register: SliceRegister = (ctx: MainContext) => {
   })
 
   disposers.push(ctx.media.onCommand((cmd) => router.handle(cmd)))
-  // The bootstrap forwards media.event to the engine; the router only watches which instances end.
-  disposers.push(ctx.ipc.on('media.event', (e) => router.observe(e)))
+  // The only path from players to the engine: the router forwards an event only when it comes from
+  // the window its instance was routed to.
+  disposers.push(ctx.ipc.on('media.event', (e, sender) => router.onPlayerEvent(e, ctx.windows.roleOf(sender))))
   disposers.push(
     ctx.ipc.on('media.probeResult', (result, sender) => {
       if (ctx.windows.roleOf(sender) !== AUDIO_KEY) {
