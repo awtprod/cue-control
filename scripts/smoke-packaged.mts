@@ -1,4 +1,8 @@
-// Packaged-app smoke test driver: `npm run smoke:packaged [-- --dist dist --target nsis,zip]`.
+// Packaged-app smoke test driver: `npm run smoke:packaged [-- --dist dist --target nsis,zip] [--allow-install]`.
+//
+// Installing targets (nsis: a real per-user install with file associations) only run in CI
+// (CI=true) or with --allow-install, and never over an existing Cue Control install. The others
+// (portable zip, mounted dmg, AppImage extract-and-run, unpacked deb) touch nothing outside a temp dir.
 //
 // For each installer built for this OS it installs or unpacks it the way a user would, checks what
 // the installer registered, then runs tests/e2e/packaged.spec.ts (Playwright) against the installed
@@ -10,14 +14,18 @@
 //   Linux    appimage  run with APPIMAGE_EXTRACT_AND_RUN=1 (no FUSE needed) under xvfb-run
 //            deb       unpacked with dpkg-deb; file modes, desktop entry and MIME type checked
 //
+// For every target it also reads the Electron fuses from the packaged binary and checks that
+// ELECTRON_RUN_AS_NODE=1 does not turn it into a Node runtime.
+//
 // Every step is bounded; on timeout or failure the whole process tree is killed, and temp
 // directories, mounts and installs are removed on every path.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { FuseV1Options, getCurrentFuseWire } from '@electron/fuses'
 
 const root = resolve(import.meta.dirname, '..')
 const require = createRequire(import.meta.url)
@@ -36,7 +44,22 @@ function argValue(name: string): string | undefined {
   return i >= 0 ? process.argv[i + 1] : undefined
 }
 const dist = resolve(root, argValue('--dist') ?? 'dist')
-const targets = (argValue('--target')?.split(',') as Target[] | undefined) ?? DEFAULT_TARGETS[process.platform] ?? []
+
+/** Targets that install into the user's account (files, registry, file associations). */
+const INSTALLING: readonly Target[] = ['nsis']
+const allowInstall = process.env['CI'] === 'true' || process.argv.includes('--allow-install')
+const requested = argValue('--target')?.split(',') as Target[] | undefined
+for (const t of requested ?? []) {
+  if (INSTALLING.includes(t) && !allowInstall) {
+    console.error(`refusing to run "${t}": it installs Cue Control into your user account. Pass --allow-install (CI does this with CI=true).`)
+    process.exit(2)
+  }
+}
+const targets = (requested ?? DEFAULT_TARGETS[process.platform] ?? []).filter((t) => {
+  if (!INSTALLING.includes(t) || allowInstall) return true
+  console.log(`skipping "${t}": it installs into your user account (pass --allow-install to run it)`)
+  return false
+})
 if (targets.length === 0) throw new Error(`no smoke targets for ${process.platform}`)
 
 // ------------------------------------------------------------------ processes
@@ -57,11 +80,12 @@ function killTree(child: ChildProcess): void {
 }
 
 /** Run a command to completion within `timeoutMs`; reject on a non-zero exit, kill its tree on timeout. */
-function run(cmd: string, args: string[], opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv; capture?: boolean } = {}): Promise<string> {
+function run(cmd: string, args: string[], opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv; capture?: boolean; cwd?: string } = {}): Promise<string> {
   const timeoutMs = opts.timeoutMs ?? STEP_TIMEOUT_MS
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(cmd, args, {
       env: opts.env ?? process.env,
+      cwd: opts.cwd,
       stdio: opts.capture === false ? 'inherit' : ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       windowsHide: true,
@@ -153,6 +177,8 @@ async function waitFor(what: string, ok: () => boolean, timeoutMs: number): Prom
 
 interface Prepared {
   exe: string
+  /** The file to read the Electron fuses from: the executable, or the .app bundle on macOS. */
+  fuses: string
   env?: Record<string, string>
 }
 /** Undo steps (uninstall, unmount), registered as soon as there is something to undo; run on every path. */
@@ -173,6 +199,16 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
   switch (target) {
     case 'nsis': {
       const installer = artifact('-win-x64.exe')
+      // Never over an existing install: the one-click installer would run the existing copy's
+      // uninstaller (closing a running Cue Control) and our cleanup would then uninstall it.
+      for (const hive of ['HKCU', 'HKLM']) {
+        const found = spawnSync('reg', ['query', `${hive}\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall`, '/s', '/f', 'Cue Control', '/d'], { encoding: 'utf8', windowsHide: true })
+        if (found.status === 0 && /DisplayName\s+REG_SZ\s+Cue Control/i.test(found.stdout)) {
+          throw new Error(`Cue Control is already installed (${hive} uninstall entry); not running the installer test over it`)
+        }
+      }
+      const localPrograms = join(process.env['LOCALAPPDATA'] ?? '', 'Programs', 'cue-control')
+      if (process.env['LOCALAPPDATA'] && existsSync(localPrograms)) throw new Error(`Cue Control is already installed in ${localPrograms}; not running the installer test over it`)
       const dir = join(work, 'install')
       // NSIS wants /D= last and unquoted, so the path must not contain spaces.
       if (/\s/.test(dir)) throw new Error(`install dir must not contain spaces: ${dir}`)
@@ -199,14 +235,15 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
       const command = spawnSync('reg', ['query', `${PROG_ID}\\shell\\open\\command`, '/ve'], { encoding: 'utf8', windowsHide: true })
       const opens = command.stdout.trim().split(/\r?\n/).pop()?.trim() ?? ''
       check(command.status === 0 && opens.toLowerCase().includes(exe.toLowerCase()) && opens.includes('"%1"'), `.cueshow opens with the installed app (${opens})`)
-      // The one-click installer may start the app after installing; stop that copy (default profile).
+      // A silent one-click install does not start the app (electron-builder's installSection.nsh only
+      // does with --force-run, which is not passed). Should that ever change, stop the copy at once.
       await sleep(3_000)
       const started = processesMatching(dir)
       if (started.length > 0) {
         console.log(`  note: the installer started the app (${started.length} process(es)); stopping it`)
         killPids(started.map((p) => p.pid))
       }
-      return { exe }
+      return { exe, fuses: exe }
     }
     case 'zip': {
       const zip = artifact('-win-x64-portable.zip')
@@ -216,7 +253,7 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
       await run(join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'tar.exe'), ['-xf', zip, '-C', dir])
       const exe = join(dir, 'Cue Control.exe')
       check(existsSync(exe), 'portable zip contains Cue Control.exe')
-      return { exe }
+      return { exe, fuses: exe }
     }
     case 'dmg': {
       const dmg = artifact(`-mac-${process.arch}.dmg`)
@@ -235,19 +272,27 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
       const plist = join(app, 'Contents', 'Info.plist')
       const ext = (await run('plutil', ['-extract', 'CFBundleDocumentTypes.0.CFBundleTypeExtensions.0', 'raw', '-o', '-', plist])).trim()
       check(ext === 'cueshow', `Info.plist declares the .cueshow document type (${ext})`)
+      const info = JSON.parse(await run('plutil', ['-convert', 'json', '-o', '-', plist])) as Record<string, unknown>
+      console.log(`  Info.plist usage strings: ${JSON.stringify(Object.fromEntries(Object.entries(info).filter(([k]) => k.endsWith('UsageDescription'))))}`)
+      check(info['NSBluetoothAlwaysUsageDescription'] === 'Cue Control uses Bluetooth to control lights you have paired with it.', 'Info.plist explains the Bluetooth use')
+      check(!('NSMicrophoneUsageDescription' in info) && !('NSCameraUsageDescription' in info), 'Info.plist claims no microphone or camera use')
       const archs = (await run('lipo', ['-archs', exe])).trim()
       check(archs.split(/\s+/).includes(process.arch === 'arm64' ? 'arm64' : 'x86_64'), `executable architecture ${archs}`)
       check(existsSync(join(app, 'Contents', 'Resources', 'examples', 'demo.cueshow')), 'demo show in Contents/Resources')
-      return { exe }
+      return { exe, fuses: app }
     }
     case 'appimage': {
       const image = artifact('-linux-x64.AppImage')
       chmodSync(image, 0o755)
       const tmp = join(work, 'appimage-tmp')
       mkdirSync(tmp)
+      // The binary inside, for reading its fuses.
+      await run(image, ['--appimage-extract'], { cwd: work })
+      const inside = join(work, 'squashfs-root', 'cue-control')
+      check(existsSync(inside), 'AppImage contains cue-control')
       // The AppImage runtime normally mounts itself with FUSE; extract-and-run needs no FUSE and is
       // cleaned up by the runtime on exit (and with `work` here in any case).
-      return { exe: image, env: { APPIMAGE_EXTRACT_AND_RUN: '1', TMPDIR: tmp } }
+      return { exe: image, fuses: inside, env: { APPIMAGE_EXTRACT_AND_RUN: '1', TMPDIR: tmp } }
     }
     case 'deb': {
       const deb = artifact('-linux-x64.deb')
@@ -270,9 +315,50 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
       check(mime.includes('<glob pattern="*.cueshow"/>'), 'MIME package maps *.cueshow')
       const exe = join(dir, 'opt', 'Cue Control', 'cue-control')
       check(existsSync(join(dir, 'opt', 'Cue Control', 'resources', 'examples', 'demo.cueshow')), 'demo show in resources')
-      return { exe }
+      return { exe, fuses: exe }
     }
   }
+}
+
+/** The Electron fuses as flipped at package time (electron-builder.yml electronFuses). */
+async function checkFuses(binary: string): Promise<void> {
+  const wire = (await getCurrentFuseWire(binary)) as unknown as Record<number, number>
+  const state = (o: FuseV1Options) => (wire[o] === 49 ? 'on' : wire[o] === 48 ? 'off' : `state ${wire[o] ?? 'missing'}`)
+  const all = Object.values(FuseV1Options).filter((v): v is FuseV1Options => typeof v === 'number')
+  console.log(`  fuses: ${all.map((o) => `${FuseV1Options[o]}=${state(o)}`).join(', ')}`)
+  const expected: Array<[FuseV1Options, 'on' | 'off']> = [
+    [FuseV1Options.RunAsNode, 'off'],
+    [FuseV1Options.EnableNodeOptionsEnvironmentVariable, 'off'],
+    [FuseV1Options.OnlyLoadAppFromAsar, 'on'],
+    [FuseV1Options.EnableNodeCliInspectArguments, 'on'], // needed by Playwright to drive the app
+  ]
+  for (const [o, want] of expected) check(state(o) === want, `fuse ${FuseV1Options[o]} is ${want}`)
+}
+
+/** ELECTRON_RUN_AS_NODE=1 plus a script must not run the script: with RunAsNode off the app starts as itself. */
+async function checkRunAsNodeRefused(prepared: Prepared, work: string): Promise<void> {
+  const marker = join(work, 'ran-as-node.txt')
+  const probe = join(work, 'probe.js')
+  writeFileSync(probe, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran as node')\n`)
+  const profile = join(work, 'probe-profile')
+  const appArgs = [probe, `--user-data-dir=${profile}`, ...(process.platform === 'linux' ? ['--no-sandbox'] : [])]
+  const [cmd, args] = process.platform === 'linux' ? ['xvfb-run', ['-a', prepared.exe, ...appArgs]] : [prepared.exe, appArgs]
+  const child = spawn(cmd, args, {
+    env: { ...process.env, ...prepared.env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: 'ignore',
+    detached: process.platform !== 'win32',
+    windowsHide: true,
+  })
+  live.add(child)
+  try {
+    // Node would write the marker and exit within a second or two; the app keeps running instead.
+    const exited = await Promise.race([new Promise<boolean>((r) => child.once('exit', () => r(true))), sleep(10_000).then(() => false)])
+    check(!existsSync(marker), `ELECTRON_RUN_AS_NODE=1 does not run a script${exited ? '' : ' (the app started as itself)'}`)
+  } finally {
+    killTree(child)
+    live.delete(child)
+  }
+  await expectNothingRunning(profile)
 }
 
 async function smoke(target: Target): Promise<void> {
@@ -283,6 +369,8 @@ async function smoke(target: Target): Promise<void> {
   try {
     console.log(`\n== ${target}`)
     const prepared = await prepare(target, work, cleanup)
+    await checkFuses(prepared.fuses)
+    await checkRunAsNodeRefused(prepared, work)
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       ...prepared.env,

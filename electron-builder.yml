@@ -43,6 +43,18 @@ asar: true
 asarUnpack:
   - node_modules/@serialport/bindings-cpp/prebuilds/**
 
+# Electron fuses (flipped in the binary at package time; electron-builder re-signs macOS afterwards).
+electronFuses:
+  # ELECTRON_RUN_AS_NODE must not turn the app into a general-purpose Node runtime.
+  runAsNode: false
+  # NODE_OPTIONS must not inject code or flags into the app.
+  enableNodeOptionsEnvironmentVariable: false
+  # Only ever run the app from resources/app.asar (native addons still load from app.asar.unpacked).
+  onlyLoadAppFromAsar: true
+  # Left ON on purpose: the packaged-app smoke test (Playwright's _electron.launch with executablePath)
+  # attaches through the Node inspector (--inspect=0); with this off electron.launch times out (tried).
+  enableNodeCliInspectArguments: true
+
 # serialport ships N-API prebuilds for every target; nothing to compile, so no rebuild against Electron.
 npmRebuild: false
 
@@ -82,6 +94,13 @@ mac:
   identity: "-"
   hardenedRuntime: false
   gatekeeperAssess: false
+  # Info.plist: say why Bluetooth is used (Web Bluetooth lights); drop Electron's microphone and
+  # camera strings: the app never records (capture requests are denied) and must not claim to.
+  extendInfo:
+    NSBluetoothAlwaysUsageDescription: Cue Control uses Bluetooth to control lights you have paired with it.
+    NSBluetoothPeripheralUsageDescription: Cue Control uses Bluetooth to control lights you have paired with it.
+    NSMicrophoneUsageDescription: null
+    NSCameraUsageDescription: null
   target:
     - dmg
     - zip
@@ -97,7 +116,7 @@ linux:
   # Window association (WM_CLASS / app_id) with the .desktop entry: package.json "desktopName".
   syncDesktopName: true
   synopsis: Show controller for audio, video and lighting cues
-  maintainer: Cue Control <cue-control@example.com>
+  maintainer: Cue Control <awtprod@users.noreply.github.com>
   target:
     - target: AppImage
       arch: [x64]

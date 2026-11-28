@@ -70,7 +70,10 @@ because of the system's restriction on unprivileged user namespaces; use the `.d
 **Build the installers yourself** on the system you are building for (installers are not
 cross-built): `npm ci`, then `npm run dist`. They land in `dist/`. `npm run smoke:packaged` then
 installs or unpacks each one, opens the demo in it, fires GO and checks that audio, video and the
-serial-port module work. On Linux, run both under a umask of 022 (`umask 022`), or the `.deb` gets
+serial-port module work. On Windows the installer check really installs Cue Control into your user
+account (and uninstalls it after), so it is skipped unless you add `--allow-install`
+(`npm run smoke:packaged -- --allow-install`; CI does this), and it refuses to run over an existing
+install. The portable zip, dmg, AppImage and deb checks only unpack into a temporary folder. On Linux, run both under a umask of 022 (`umask 022`), or the `.deb` gets
 private file modes; the smoke test checks for this. `npm run icons` regenerates the icons in
 `build/` from `assets/icon.svg` (on Linux under `xvfb-run -a`).
 <!-- /section: download-and-install -->
