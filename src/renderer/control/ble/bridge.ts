@@ -15,6 +15,14 @@ export const CONNECT_TIMEOUT_MS = 10_000
 export const MAX_RECONNECT_ATTEMPTS = 5
 export const MAX_RECONNECT_DELAY_MS = 16_000
 export const TEST_FLASH_MS = 600
+/** A failed write re-applies the latest state after 250 ms, doubling up to 4 s, at most this many times per link. */
+export const MAX_WRITE_RETRIES = 6
+export const WRITE_RETRY_MS = 250
+export const MAX_WRITE_RETRY_MS = 4_000
+
+const NO_DEVICE = 'No Bluetooth device chosen.'
+const needsReselectMessage = (name: string) =>
+  `Needs re-selecting: "${name}" was chosen before, but this window cannot reconnect to it on its own after a reload or restart. Click Re-select.`
 
 /** The part of window.cue the bridge uses. */
 export interface BridgeApi {
@@ -26,6 +34,8 @@ export interface LightView {
   fixtureId: string
   deviceName: string | null
   hasDevice: boolean
+  /** A device was saved for this fixture but could not be restored without the operator: offer Re-select. */
+  needsReselect: boolean
   model: string
   modelNote: string | null
   connection: BleConnection
@@ -36,6 +46,8 @@ export interface ChooserView {
   fixtureId: string
   requestId: number | null
   devices: Array<{ deviceId: string; deviceName: string; neewer: boolean }>
+  /** Re-select: the saved device name, picked automatically as soon as the scan finds it. */
+  preselect: string | null
 }
 
 export interface BridgeSnapshot {
@@ -62,6 +74,11 @@ interface Light {
   reconnectTimer: unknown
   flashTimer: unknown
   lookedUp: string | null
+  needsReselect: boolean
+  /** Failed-write retries on the current link, the pending retry, and whether this round failed. */
+  writeRetries: number
+  retryTimer: unknown
+  roundFailed: boolean
   onDisconnected: (() => void) | null
 }
 
@@ -88,6 +105,8 @@ function message(err: unknown): string {
 export class BleBridge {
   private readonly lights = new Map<string, Light>()
   private chooser: ChooserView | null = null
+  /** The request id already answered by a re-select auto-pick (so it is answered once). */
+  private autoPicked: number | null = null
   private snapshot: BridgeSnapshot
   private readonly listeners = new Set<() => void>()
   private unsubscribe: Array<() => void> = []
@@ -126,14 +145,32 @@ export class BleBridge {
   }
 
   /** Ask the operator to choose a device for a fixture. Call from a click handler (user gesture). */
-  async choose(fixtureId: string): Promise<string | null> {
+  choose(fixtureId: string): Promise<string | null> {
+    return this.request(fixtureId, null)
+  }
+
+  /**
+   * One-click re-select of the fixture's saved device after a reload or restart: the scan only
+   * looks for that name and the first match is picked without a second click. Call from a click
+   * handler (user gesture). Falls back to the full chooser when there is no saved name.
+   */
+  reselect(fixtureId: string): Promise<string | null> {
+    const name = this.lights.get(fixtureId)?.deviceName ?? null
+    return this.request(fixtureId, name)
+  }
+
+  private async request(fixtureId: string, preselect: string | null): Promise<string | null> {
     if (this.bluetooth === null) throw new Error('Web Bluetooth is not available in this window.')
     const light = this.light(fixtureId)
-    this.chooser = { fixtureId, requestId: null, devices: [] }
+    this.chooser = { fixtureId, requestId: null, devices: [], preselect }
     this.notify()
     let device: BleDevice
     try {
-      device = await this.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [NEEWER_SERVICE_UUID] })
+      device = await this.bluetooth.requestDevice(
+        preselect !== null
+          ? { filters: [{ name: preselect }], optionalServices: [NEEWER_SERVICE_UUID] }
+          : { acceptAllDevices: true, optionalServices: [NEEWER_SERVICE_UUID] },
+      )
     } catch (err) {
       if (this.chooser?.fixtureId === fixtureId) this.chooser = null
       this.notify()
@@ -169,7 +206,8 @@ export class BleBridge {
     this.teardown(light, true)
     light.device = null
     light.lookedUp = light.deviceName
-    this.setState(light, 'disconnected', 'No Bluetooth device chosen.')
+    light.needsReselect = false
+    this.setState(light, 'disconnected', NO_DEVICE)
   }
 
   /** Full white for a moment, then back to the cue state. */
@@ -205,7 +243,7 @@ export class BleBridge {
         char: null,
         queue: null,
         connection: 'disconnected',
-        message: 'No Bluetooth device chosen.',
+        message: NO_DEVICE,
         latest: null,
         lastPower: null,
         wanted: false,
@@ -214,6 +252,10 @@ export class BleBridge {
         reconnectTimer: null,
         flashTimer: null,
         lookedUp: null,
+        needsReselect: false,
+        writeRetries: 0,
+        retryTimer: null,
+        roundFailed: false,
         onDisconnected: null,
       }
       this.lights.set(fixtureId, light)
@@ -232,9 +274,13 @@ export class BleBridge {
     if (this.stopped || cmd.driver !== 'neewer' || typeof cmd.fixtureId !== 'string') return
     const light = this.light(cmd.fixtureId)
     light.variant = cmd.variant
-    if (cmd.deviceName !== light.deviceName) {
+    if (cmd.deviceName !== light.deviceName && light.device === null) {
       light.deviceName = cmd.deviceName
       light.lookedUp = null
+      if (light.needsReselect) {
+        light.needsReselect = false
+        this.setState(light, 'disconnected', NO_DEVICE)
+      }
     }
     light.latest = cmd.state
     if (light.device === null) {
@@ -245,17 +291,31 @@ export class BleBridge {
     if (light.char !== null) this.apply(light)
   }
 
-  /** A device granted earlier (same name) can be reacquired without a gesture, where supported. */
+  /**
+   * The fixture has a saved device but no live one (a reload or restart). Best effort: reacquire a
+   * device granted earlier with the same name without a gesture, where the browser supports
+   * getDevices(). Otherwise, or when nothing matches, say it needs re-selecting.
+   */
   private async lookUpGranted(light: Light): Promise<void> {
     const name = light.deviceName
-    if (name === null || light.lookedUp === name || !this.bluetooth?.getDevices) return
+    if (name === null || light.lookedUp === name) return
     light.lookedUp = name
+    const needsReselect = (why: string | null) => {
+      if (light.device !== null || this.stopped || light.deviceName !== name) return
+      light.needsReselect = true
+      this.setState(light, 'disconnected', why === null ? needsReselectMessage(name) : `${needsReselectMessage(name)} (${why})`)
+    }
+    if (!this.bluetooth?.getDevices) {
+      needsReselect(null)
+      return
+    }
     try {
       const devices = await withTimeout(this.bluetooth.getDevices(), 5_000, this.clock, 'Looking up Bluetooth devices')
       const match = devices.find((d) => d.name === name)
       if (match && light.device === null && !this.stopped) this.bind(light, match)
+      else needsReselect(null)
     } catch (err) {
-      this.setState(light, 'disconnected', `No Bluetooth device chosen (${message(err)}).`)
+      needsReselect(message(err))
     }
   }
 
@@ -272,17 +332,29 @@ export class BleBridge {
       this.api.send('ble.chooseDevice', { requestId: list.requestId, deviceId: null })
       return
     }
+    const preselect = this.chooser?.preselect ?? null
     const devices = list.devices
       .map((d) => ({ ...d, neewer: isNeewerLight(d.deviceName) }))
-      .sort((a, b) => Number(b.neewer) - Number(a.neewer) || a.deviceName.localeCompare(b.deviceName))
-    this.chooser = { fixtureId, requestId: list.requestId, devices }
+      .sort(
+        (a, b) =>
+          Number(b.deviceName === preselect) - Number(a.deviceName === preselect) ||
+          Number(b.neewer) - Number(a.neewer) ||
+          a.deviceName.localeCompare(b.deviceName),
+      )
+    this.chooser = { fixtureId, requestId: list.requestId, devices, preselect }
     this.notify()
+    const match = preselect === null ? undefined : devices.find((d) => d.deviceName === preselect)
+    if (match && this.autoPicked !== list.requestId) {
+      this.autoPicked = list.requestId
+      this.api.send('ble.chooseDevice', { requestId: list.requestId, deviceId: match.deviceId })
+    }
   }
 
   private bind(light: Light, device: BleDevice): void {
     this.teardown(light, true)
     light.device = device
     light.deviceName = device.name ?? light.deviceName
+    light.needsReselect = false
     light.wanted = true
     light.attempts = 0
     const onDisconnected = () => this.onDisconnected(light, device)
@@ -313,18 +385,26 @@ export class BleBridge {
       light.queue = new LightWriteQueue((bytes) => writeFrame(char, bytes), {
         clock: this.clock,
         onResult: (r) => {
-          if (light.queue === null) return
+          if (light.queue === null || light.char !== char) return
           if (r.error === null) {
-            if (light.connection === 'error') this.setState(light, 'connected', null)
+            if (light.queue.pendingCount === 0 && !light.roundFailed && light.retryTimer === null) light.writeRetries = 0
+            if (light.connection === 'error' && !light.roundFailed) this.setState(light, 'connected', null)
             return
           }
           this.setState(light, 'error', message(r.error))
-          // A write that never completed leaves the GATT link in doubt: start over.
-          if (r.error instanceof WriteTimeoutError) gatt.disconnect()
+          if (r.error instanceof WriteTimeoutError) {
+            // A write that never completed leaves the GATT link in doubt: start over. The queue is
+            // blocked until then; the reconnect re-applies the latest state.
+            this.restartLink(light, device, gatt)
+            return
+          }
+          this.writeFailed(light, device, gatt)
         },
       })
       light.attempts = 0
       light.lastPower = null
+      light.writeRetries = 0
+      light.roundFailed = false
       this.setState(light, 'connected', null)
       this.apply(light)
     } catch (err) {
@@ -340,8 +420,46 @@ export class BleBridge {
     }
   }
 
+  /**
+   * A write failed: nothing the light received can be trusted any more, so drop the "last sent"
+   * cache and re-apply the latest desired state after a bounded, growing delay. Past
+   * MAX_WRITE_RETRIES on one link, restart the link; the reconnect re-applies the state.
+   */
+  private writeFailed(light: Light, device: BleDevice, gatt: { disconnect(): void }): void {
+    light.lastPower = null
+    light.roundFailed = true
+    if (light.retryTimer !== null) return
+    if (light.writeRetries >= MAX_WRITE_RETRIES) {
+      this.restartLink(light, device, gatt)
+      return
+    }
+    const delay = Math.min(MAX_WRITE_RETRY_MS, WRITE_RETRY_MS * 2 ** light.writeRetries)
+    light.writeRetries++
+    light.retryTimer = this.clock.setTimeout(() => {
+      light.retryTimer = null
+      if (light.device !== device || light.queue === null) return
+      this.apply(light)
+    }, delay)
+  }
+
+  private restartLink(light: Light, device: BleDevice, gatt: { disconnect(): void }): void {
+    try {
+      gatt.disconnect()
+    } catch (err) {
+      console.warn('bluetooth disconnect threw', err)
+    }
+    // Web Bluetooth fires gattserverdisconnected for this; handle it now in case it does not.
+    this.onDisconnected(light, device)
+  }
+
+  private clearWriteRetry(light: Light): void {
+    if (light.retryTimer !== null) this.clock.clearTimeout(light.retryTimer)
+    light.retryTimer = null
+  }
+
   private onDisconnected(light: Light, device: BleDevice): void {
-    if (light.device !== device) return
+    if (light.device !== device || (light.char === null && light.queue === null && light.connection !== 'connected')) return
+    this.clearWriteRetry(light)
     light.char = null
     light.queue?.cancelAll()
     light.queue = null
@@ -376,6 +494,7 @@ export class BleBridge {
 
   private apply(light: Light): void {
     if (light.queue === null || light.latest === null) return
+    light.roundFailed = false
     try {
       const profile = this.profile(light)
       const setting = stateToSetting(light.latest, profile)
@@ -390,6 +509,7 @@ export class BleBridge {
   private teardown(light: Light, disconnect: boolean): void {
     light.wanted = false
     this.clearReconnect(light)
+    this.clearWriteRetry(light)
     this.clock.clearTimeout(light.flashTimer)
     light.flashTimer = null
     light.queue?.cancelAll()
@@ -426,19 +546,25 @@ export class BleBridge {
   }
 
   private notify(): void {
-    const lights: Record<string, LightView> = {}
-    for (const [id, l] of this.lights) {
-      const p = this.profile(l)
-      lights[id] = {
-        fixtureId: id,
-        deviceName: l.device?.name ?? l.deviceName,
-        hasDevice: l.device !== null,
-        model: p.model,
-        modelNote: needsMac(p) ? `${p.model} needs its MAC address, which browsers cannot read. ${p.note ?? ''}`.trim() : p.note,
-        connection: l.connection,
-        message: l.message,
-      }
-    }
+    // Object.fromEntries defines own properties: a fixture id such as "__proto__" stays an ordinary key.
+    const lights: Record<string, LightView> = Object.fromEntries(
+      [...this.lights].map(([id, l]): [string, LightView] => {
+        const p = this.profile(l)
+        return [
+          id,
+          {
+            fixtureId: id,
+            deviceName: l.device?.name ?? l.deviceName,
+            hasDevice: l.device !== null,
+            needsReselect: l.needsReselect,
+            model: p.model,
+            modelNote: needsMac(p) ? `${p.model} needs its MAC address, which browsers cannot read. ${p.note ?? ''}`.trim() : p.note,
+            connection: l.connection,
+            message: l.message,
+          },
+        ]
+      }),
+    )
     this.snapshot = { supported: this.bluetooth !== null, lights, chooser: this.chooser }
     for (const listener of this.listeners) {
       try {

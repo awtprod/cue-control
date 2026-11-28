@@ -138,3 +138,12 @@
 .ble-panel .ble-panel__device--other {
   opacity: 0.6;
 }
+
+.ble-panel .ble-panel__primary {
+  border-color: #6aa8ff;
+  background: rgb(106 168 255 / 0.2);
+}
+
+.ble-panel .ble-panel__device--preselected {
+  border-color: #6aa8ff;
+}
