@@ -213,6 +213,27 @@ describe('asking the operator', () => {
     expect(t.asked).toEqual([['evil'], ['evil']])
   })
 
+  it('asks once and keeps a new host blocked when the trusted list is full', async () => {
+    const trust = new MediaTrust({ filePath: null, platform: W })
+    await trust.trust(Array.from({ length: 1000 }, (_, i) => 'studio-' + i))
+    const current = { show: showWith(String.raw`\\nas\media\a.wav`), filePath: LOCAL_SHOW }
+    let prompts = 0
+    const warnings: string[] = []
+    const review = createNetworkMediaReview({
+      trust, current: () => current,
+      ask: () => Promise.resolve(++prompts === 1),
+      onTrusted: () => undefined,
+      warn: (message) => warnings.push(message),
+    })
+    review.review()
+    await review.settled()
+    review.review()
+    await review.settled()
+    expect(prompts).toBe(1)
+    expect(warnings).toHaveLength(1)
+    expect(trust.untrustedHosts(current.show, current.filePath)).toEqual(['nas'])
+  })
+
   it('a host added by an edit while a question is open is asked about next', async () => {
     const t = setup([false, true])
     t.review.review()

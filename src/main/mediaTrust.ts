@@ -146,6 +146,14 @@ export function createNetworkMediaReview(deps: {
         if (await asked) {
           // Trusted for this run even when it cannot be remembered.
           await deps.trust.trust(hosts).catch((err: unknown) => deps.warn(`could not remember the allowed network computers: ${err instanceof Error ? err.message : String(err)}`))
+          // Hosts beyond the trust-file limit stay blocked. Suppress another prompt for this show.
+          const stillBlocked = new Set(deps.trust.untrustedHosts(show, filePath))
+          for (const host of hosts) {
+            if (stillBlocked.has(host)) {
+              declined.add(host)
+              deps.warn(`Could not allow ${host}: the list of trusted network computers is full.`)
+            }
+          }
           deps.onTrusted()
         } else {
           for (const h of hosts) declined.add(h)
