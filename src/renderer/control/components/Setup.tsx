@@ -103,7 +103,7 @@ function PortChooser({
   const [draft, setDraft] = useState(initial)
   const port = draft.trim()
   const listed = (ports ?? []).find((p) => p.path === port)
-  const [pathOnly, setPathOnly] = useState<string | null>(null)
+  const [pathOnly, setPathOnly] = useState<string | null>(initialSerial === null && initial.trim() !== '' ? initial.trim() : null)
   const duplicateSerial = !!listed?.serialNumber && ports?.some((p) =>
     p.path !== port && p.serialNumber?.toLowerCase() === listed.serialNumber?.toLowerCase())
   const serialNumber = duplicateSerial && pathOnly === port ? null : listed?.serialNumber ?? null
