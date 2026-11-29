@@ -103,7 +103,10 @@ function PortChooser({
   const [draft, setDraft] = useState(initial)
   const port = draft.trim()
   const listed = (ports ?? []).find((p) => p.path === port)
-  const serialNumber = listed?.serialNumber ?? null
+  const [pathOnly, setPathOnly] = useState<string | null>(null)
+  const duplicateSerial = !!listed?.serialNumber && ports?.some((p) =>
+    p.path !== port && p.serialNumber?.toLowerCase() === listed.serialNumber?.toLowerCase())
+  const serialNumber = duplicateSerial && pathOnly === port ? null : listed?.serialNumber ?? null
   // The same port can be confirmed again when that saves which interface is on it (a show from
   // before serial numbers were saved). An unlisted port never clears a saved serial number.
   const unchanged = port === initial.trim() && (listed === undefined || serialNumber === initialSerial)
@@ -138,6 +141,10 @@ function PortChooser({
             />
           </label>
         </div>
+        {duplicateSerial && <label>
+          <input type="checkbox" checked={pathOnly === port} onChange={(e) => setPathOnly(e.target.checked ? port : null)} />
+          Use this port by name only. These adapters share a serial number. Check the cabling after reconnecting.
+        </label>}
         <button type="button" className="primary-soft" disabled={port === '' || unchanged} onClick={() => onChoose(port, serialNumber)} data-testid="port-confirm">
           {submitLabel}
         </button>
