@@ -110,6 +110,30 @@ const command = (intensity: number): BleCommand => ({
 })
 
 describe('BleBridge', () => {
+  it.each(['success', 'failure'])('keeps a replacement light connected after late %s from the old binding', async (outcome) => {
+    const clock = new FakeTimers()
+    const old = new FakeDevice(clock, 'NW-A', 'a')
+    const replacement = new FakeDevice(clock, 'NW-B', 'b')
+    let finish: (() => void) | undefined
+    old.gatt.connect = () => new Promise((resolve, reject) => {
+      finish = () => outcome === 'success' ? resolve(old.gatt) : reject(new Error('out of range'))
+    })
+    const { api, emit, states } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(old), getDevices: () => Promise.resolve([old, replacement]) }, clock)
+    bridge.start()
+    emit('ble.command', { ...command(1), deviceName: old.name })
+    await clock.advance(0)
+    expect(finish).toBeDefined()
+    emit('ble.command', { ...command(0.8), deviceName: replacement.name })
+    await clock.advance(200)
+    finish?.()
+    await clock.advance(200)
+    expect(replacement.written.length).toBeGreaterThan(0)
+    expect(old.written).toHaveLength(0)
+    expect(states().at(-1)).toBe('connected')
+    bridge.stop()
+  })
+
   it('connects a chosen device, writes the cue state, and reconnects with bounded backoff', async () => {
     const clock = new FakeTimers()
     const device = new FakeDevice(clock)

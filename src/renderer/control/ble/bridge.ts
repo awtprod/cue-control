@@ -112,7 +112,7 @@ interface Light {
   lastPower: boolean | null
   /** Keep the light connected (set when a device is bound; cleared by forget or giving up). */
   wanted: boolean
-  connecting: boolean
+  connectAttempt: symbol | null
   attempts: number
   reconnectTimer: unknown
   flashTimer: unknown
@@ -385,7 +385,7 @@ export class BleBridge {
         latest: null,
         lastPower: null,
         wanted: false,
-        connecting: false,
+        connectAttempt: null,
         attempts: 0,
         reconnectTimer: null,
         flashTimer: null,
@@ -604,20 +604,21 @@ export class BleBridge {
 
   private async connect(light: Light): Promise<void> {
     const device = light.device
-    if (device === null || light.connecting || this.stopped) return
+    if (device === null || light.connectAttempt !== null || this.stopped) return
     const gatt = device.gatt
     if (!gatt) {
       this.setState(light, 'error', 'This device has no Bluetooth GATT server.')
       return
     }
-    light.connecting = true
+    const attempt = Symbol()
+    light.connectAttempt = attempt
     this.setState(light, 'connecting', light.attempts > 0 ? `Reconnecting (try ${light.attempts} of ${MAX_RECONNECT_ATTEMPTS})` : null)
     try {
       const server = await withTimeout(gatt.connect(), CONNECT_TIMEOUT_MS, this.clock, 'Connecting')
       const service = await withTimeout(server.getPrimaryService(NEEWER_SERVICE_UUID), CONNECT_TIMEOUT_MS, this.clock, 'Finding the light service')
       const char = await withTimeout(service.getCharacteristic(NEEWER_WRITE_UUID), CONNECT_TIMEOUT_MS, this.clock, 'Finding the write characteristic')
-      if (light.device !== device || this.stopped) {
-        gatt.disconnect()
+      if (light.connectAttempt !== attempt) {
+        if (![...this.lights.values()].some((l) => l.device === device && l.wanted)) gatt.disconnect()
         return
       }
       light.char = char
@@ -647,6 +648,7 @@ export class BleBridge {
       this.setState(light, 'connected', null)
       this.apply(light)
     } catch (err) {
+      if (light.connectAttempt !== attempt) return
       try {
         gatt.disconnect()
       } catch (e) {
@@ -655,7 +657,7 @@ export class BleBridge {
       this.setState(light, 'error', `Couldn't connect: ${message(err)}`)
       this.scheduleReconnect(light)
     } finally {
-      light.connecting = false
+      if (light.connectAttempt === attempt) light.connectAttempt = null
     }
   }
 
@@ -746,6 +748,7 @@ export class BleBridge {
   }
 
   private teardown(light: Light, disconnect: boolean): void {
+    light.connectAttempt = null
     light.wanted = false
     this.clearReconnect(light)
     this.clearWriteRetry(light)
