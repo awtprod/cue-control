@@ -452,6 +452,19 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 - `media.check` returns the loaded show's cues whose media file cannot be read (paths resolved in
   main from the show; bounded, `src/main/mediaCheck.ts`). The control window calls it when a show
   loads, after media edits and when it regains focus, and flags those cues before the show.
+- Media on network computers (Windows `\\host\share\...` paths; `src/main/mediaTrust.ts`): a show
+  file is data from elsewhere, and touching such a path makes Windows connect and sign in to that
+  host. Main checks, probes, preloads and plays a show's network media only on hosts the operator
+  trusts: the host the show file itself is on, or one they allowed when asked ("Allow <show> to use
+  media on this network computer?", default Don't Allow; remembered in `userData/trusted-media-hosts.json`,
+  never in the show). Until then those cues count as missing media and `cue-media://` serves nothing
+  for them. Mapped drive letters are local paths and are not asked about.
+- Show files are at most 16 MB on disk (`MAX_SHOW_FILE_BYTES`), on Open and on Save: a save that
+  would be larger indented is written as compact JSON, and one that is still too large is refused
+  before anything is written (the old file stays, the show stays unsaved).
+- A show replaced from outside the control window (closing it, a show file opened from the OS) first
+  asks the window for its pending edits (`show.flushRequest`, 1 s). Edits it reported and then did
+  not confirm in time are never dropped silently: the question that follows says so (`src/main/closeFlush.ts`).
 - main -> control: `menu.command { command }` from the application menu (`src/main/appMenu.ts`):
   File (New, Open, Save, Save As) and Edit (Undo, Redo) run through the control window's own
   handlers and rules; Cut/Copy/Paste/Select All are the standard roles for text fields. The menu

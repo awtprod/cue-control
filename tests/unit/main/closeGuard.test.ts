@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { ShowStore } from '../../../src/main/show'
-import { createShowActions, UNAPPLIED_NOTE, type StopRunningAnswer, type UnsavedAnswer } from '../../../src/main/showActions'
+import { createShowActions, UNAPPLIED_NOTE, UNCONFIRMED_NOTE, type StopRunningAnswer, type UnsavedAnswer } from '../../../src/main/showActions'
 import { createShow } from '../../../src/shared/defaults'
 import { serializeShow } from '../../../src/shared/load'
 
@@ -47,7 +47,7 @@ async function setup(o: { running: boolean; dirty: boolean; stop?: StopRunningAn
         return Promise.resolve(o.stop ?? 'cancel')
       },
       confirmDropUnapplied: (note) => {
-        events.push(`drop unapplied? ${note === UNAPPLIED_NOTE}`)
+        events.push(note === UNCONFIRMED_NOTE ? 'drop unconfirmed?' : `drop unapplied? ${note === UNAPPLIED_NOTE}`)
         return Promise.resolve(o.drop ?? false)
       },
     },
@@ -120,5 +120,32 @@ describe('closing while running', () => {
     const t = await setup({ running: true, dirty: true, stop: 'stop' })
     expect(await t.actions.confirmClose({ unapplied: false })).toBe(true)
     expect(JSON.parse(await readFile(t.current, 'utf8'))).toMatchObject({ name: 'Running show' })
+  })
+})
+
+describe('closing when the window did not confirm its pending edits in time', () => {
+  it('saved and idle: asks instead of closing; Cancel (the default) keeps the window', async () => {
+    const t = await setup({ running: false, dirty: false })
+    expect(await t.actions.confirmClose({ unconfirmed: true })).toBe(false)
+    expect(t.events).toEqual(['drop unconfirmed?'])
+  })
+
+  it('saved and idle: closes only when the operator says to drop them', async () => {
+    const t = await setup({ running: false, dirty: false, drop: true })
+    expect(await t.actions.confirmClose({ unconfirmed: true })).toBe(true)
+    expect(t.events).toEqual(['drop unconfirmed?'])
+  })
+
+  it('dirty: ONE question that says the latest changes may be missing', async () => {
+    const t = await setup({ running: false, dirty: true, unsaved: 'cancel' })
+    expect(await t.actions.confirmClose({ unconfirmed: true })).toBe(false)
+    expect(t.events).toEqual([`unsaved? Running show (edited) | ${UNCONFIRMED_NOTE} Save the rest before closing?`])
+  })
+
+  it('running: the stop question carries the note', async () => {
+    const t = await setup({ running: true, dirty: false, stop: 'cancel' })
+    expect(await t.actions.confirmClose({ unconfirmed: true })).toBe(false)
+    expect(t.events).toEqual(['stop running? closing=true next=- unsaved=- +note'])
+    expect(t.live()).toEqual(['cue-a'])
   })
 })

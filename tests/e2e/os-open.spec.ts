@@ -166,3 +166,45 @@ test('a show opened from the OS while cues run asks first; Cancel keeps the show
   expect(await boxes(a)).toHaveLength(2)
   await expect.poll(() => liveCues(control), { timeout: 5_000 }).toEqual([])
 })
+
+test('a show opened from the OS while a cue name is half typed: the edit is committed and offered for saving first', async () => {
+  const { file: current, work } = showCopy('The show being edited')
+  const other = join(work, 'Another show.cueshow')
+  const show = JSON.parse(readFileSync(current, 'utf8'))
+  show.name = 'Another show'
+  writeFileSync(other, JSON.stringify(show))
+  app = await electron.launch({
+    args: [main, '--no-sandbox', `--user-data-dir=${join(work, 'profile')}`, '--show', current],
+    cwd: root,
+    env: { ...process.env, CUE_MEDIA: 'simulated' },
+  })
+  const a = app
+  await expect.poll(() => a.windows().some((w) => w.url().includes('/renderer/control/')), { timeout: 15_000 }).toBe(true)
+  const control = a.windows().find((w) => w.url().includes('/renderer/control/')) as Page
+  await control.waitForLoadState('domcontentloaded')
+  const openFromOs = (p: string) => a.evaluate(({ app: electronApp }, path) => void electronApp.emit('open-file', { preventDefault: () => undefined }, path), p)
+
+  // Type a new cue name and leave the field focused: the edit exists only in the window.
+  await control.getByTestId('cue-row').filter({ has: control.getByTestId('cue-name').getByText('House music', { exact: true }) }).click()
+  await control.getByTestId('cue-name-input').fill('Typed, never entered')
+  expect((await shown(control)).dirty).toBe(false)
+  expect(JSON.stringify((await shown(control)).show)).not.toContain('Typed, never entered')
+
+  // The OS hands over another show: the typed name is committed and the question is asked. Cancel.
+  await answerMessageBoxes(a, null)
+  await openFromOs(other)
+  await expect.poll(() => boxes(a), { timeout: 10_000 }).toEqual(['Save changes to "The show being edited"?'])
+  const kept = await shown(control)
+  expect(kept.show.name).toBe('The show being edited')
+  expect(kept.filePath).toBe(current)
+  expect(kept.dirty).toBe(true)
+  expect(JSON.stringify(kept.show)).toContain('Typed, never entered')
+  expect(readFileSync(current, 'utf8')).not.toContain('Typed, never entered')
+
+  // Again, saving this time: the edit is on disk before the other show replaces it.
+  await answerMessageBoxes(a, 'Save')
+  await openFromOs(other)
+  await expect.poll(async () => (await shown(control)).show.name, { timeout: 10_000 }).toBe('Another show')
+  expect(readFileSync(current, 'utf8')).toContain('Typed, never entered')
+  expect(await boxes(a)).toHaveLength(2)
+})
