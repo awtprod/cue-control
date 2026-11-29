@@ -90,7 +90,9 @@ export function ActivePanel() {
             {visibleErrors.map((e) => (
               <li key={errorKey(e)} className="engine-error" data-testid="engine-error" role="alert">
                 <span>
-                  <strong>{e.name || 'A cue'}</strong> failed: {e.message}
+                  <strong>{e.name || 'A cue'}</strong>
+                  {e.warning === true ? ': ' : ' failed: '}
+                  {e.message}
                 </span>
                 <button type="button" className="icon-btn" aria-label="Dismiss" onClick={() => c.dismissEngineError(errorKey(e))}>
                   <CloseIcon />

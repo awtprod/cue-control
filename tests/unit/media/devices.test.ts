@@ -158,4 +158,58 @@ describe('device contexts', () => {
     expect(clock.pending()).toBe(0)
     expect(lost).toEqual([])
   })
+
+  // Audit finding 9: one fallback rule for audio cues and video soundtracks.
+  it('getRunning: a device that accepts selection but never runs falls back to a running default, and says so', async () => {
+    const usb = (await devices.get('usb-1')).ctx
+    usb.resumeWorks = false
+    usb.state = 'suspended'
+    const r = await devices.getRunning('usb-1')
+    expect(r.running).toBe(true)
+    expect(r.fallback).toBe(true)
+    expect(r.deviceKey).toBe('')
+    expect(r.ctx).not.toBe(usb)
+    expect(r.ctx.state).toBe('running')
+    expect(logs.some((l) => l.includes('usb-1 is not running; playing on the system default'))).toBe(true)
+  })
+
+  it('getRunning: a running device is used as it is; a suspended one that resumes is not a fallback', async () => {
+    const first = await devices.getRunning('usb-1')
+    expect(first).toMatchObject({ running: true, fallback: false, deviceKey: 'usb-1' })
+    first.ctx.state = 'suspended'
+    const again = await devices.getRunning('usb-1')
+    expect(again.ctx).toBe(first.ctx)
+    expect(again).toMatchObject({ running: true, fallback: false })
+    expect(FakeCtx.all).toHaveLength(1)
+  })
+
+  it('getRunning: when neither the device nor the default runs it reports that, with the requested context', async () => {
+    const usb = (await devices.get('usb-1')).ctx
+    const def = (await devices.get(null)).ctx
+    for (const c of [usb, def]) {
+      c.resumeWorks = false
+      c.state = 'suspended'
+    }
+    const r = await devices.getRunning('usb-1')
+    expect(r.running).toBe(false)
+    expect(r.ctx).toBe(usb)
+    const d = await devices.getRunning(null)
+    expect(d.running).toBe(false)
+    expect(d.ctx).toBe(def)
+  })
+
+  it('getRunning: a resume that never settles is bounded by the given timeout', async () => {
+    const def = (await devices.get(null)).ctx
+    def.state = 'suspended'
+    def.resume = () => new Promise<void>(() => undefined)
+    let settled: boolean | null = null
+    void devices.getRunning(null, 500).then((r) => (settled = r.running))
+    await flush()
+    clock.advance(499)
+    await flush()
+    expect(settled).toBeNull()
+    clock.advance(1)
+    await flush()
+    expect(settled).toBe(false)
+  })
 })

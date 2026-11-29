@@ -363,7 +363,7 @@ time. For a given engine state and time the result is deterministic.
 
 ```ts
 interface Engine {
-  setShow(show: Show): void                       // live edits. running instances are unaffected
+  setShow(show: Show, opts?: { adopt?: boolean }): void  // live edits; adopt: New/Open/launch, standby goes to the first step. running instances are unaffected
   tick(nowMs: number): void
   go(): void
   fire(cueId: string): void
@@ -401,6 +401,7 @@ type MediaEvent =
   | { kind: 'ended'; instanceId: string }       // media reached its natural end
   | { kind: 'stopped'; instanceId: string }     // after a fade-out or stop
   | { kind: 'error'; instanceId: string; message: string }
+  | { kind: 'warning'; instanceId: string; message: string }  // still playing, not as cued (e.g. a video with no working sound output)
 
 interface EngineStatus {
   playhead: { sceneId: string; cueId: string | null } | null   // cueId null = parked at end of scene

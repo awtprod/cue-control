@@ -7,6 +7,7 @@ import type { RendererMediaCommand } from '../../shared/ipc'
 import { DeviceContexts, listAudioOutputs, type ContextLike } from '../audio/devices'
 import { createDomLayerFactory, PreloadPool } from './domLayer'
 import { ShowAudioDevice } from './showDevice'
+import { soundRoute } from './soundRoute'
 import { OutputStack } from './stack'
 
 type SinkContext = AudioContext & ContextLike & { sinkId?: unknown }
@@ -38,20 +39,21 @@ const devices = new DeviceContexts<SinkContext>({
   // The picture carries on; its sound on that device is gone (the log says why).
   onLost: (_ctx, reason) => log('warn', `video sound output lost: ${reason}`),
 })
+// Warm the system default: it is the fallback when the show's device will not run, and a video
+// must not wait for it to open.
+devices.get(null).catch((err: unknown) => log('warn', 'the default audio device would not start', err))
 const onDeviceChange = () => {
   devices.devicesChanged().catch((err: unknown) => log('warn', 'handling an audio device change failed', err))
 }
 navigator.mediaDevices?.addEventListener('devicechange', onDeviceChange)
-async function audioContext(): Promise<AudioContext | null> {
-  try {
-    const r = await devices.get(await showDevice.current())
-    if (!(await devices.ensureRunning(r.ctx))) log('warn', 'the audio output for video sound is not running')
-    return r.ctx
-  } catch (err) {
-    log('warn', 'Web Audio is unavailable; videos play muted', err)
-    return null
-  }
-}
+const audioContext = () =>
+  soundRoute<SinkContext>({
+    devices,
+    deviceId: () => showDevice.current(),
+    log,
+    setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+    clearTimeout: (h) => window.clearTimeout(h as number),
+  })
 
 const events: Array<MediaEvent & { at: number }> = []
 const emit = (e: MediaEvent) => {

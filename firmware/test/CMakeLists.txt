@@ -20,6 +20,7 @@ add_executable(cue_core_tests
     main.c
     test_arbiter.c
     test_artnet.c
+    test_backoff.c
     test_enttec.c
     test_sacn.c
     test_status.c

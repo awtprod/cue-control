@@ -39,6 +39,8 @@ export const MediaEventSchema = z.discriminatedUnion('kind', [
   /** After a fade-out or stop. */
   z.object({ kind: z.literal('stopped'), instanceId: z.string() }),
   z.object({ kind: z.literal('error'), instanceId: z.string(), message: z.string().max(2_000) }),
+  /** The instance keeps playing, but not as cued (e.g. a video whose sound has no working output). */
+  z.object({ kind: z.literal('warning'), instanceId: z.string(), message: z.string().max(2_000) }),
 ])
 export type MediaEvent = z.infer<typeof MediaEventSchema>
 
@@ -68,6 +70,8 @@ export interface EngineError {
   message: string
   /** Engine clock time of the failure. */
   atMs: number
+  /** True when the cue was not stopped: it plays on, but not as cued. */
+  warning?: boolean
 }
 
 export interface EngineStatus {

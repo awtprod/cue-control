@@ -210,6 +210,7 @@ export class Controller {
       const key = `${e.instanceId}@${e.atMs}`
       if (this.seenErrors.has(key)) continue
       this.seenErrors.add(key)
+      if (e.warning === true) continue // the cue is playing: nothing is wrong with its file
       const cue = E.findCue(show, e.cueId)
       if (!cue || cue.type === 'light' || !cue.media) continue
       next ??= { ...current }

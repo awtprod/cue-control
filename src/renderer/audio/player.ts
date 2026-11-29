@@ -18,7 +18,8 @@
 import type { MediaEvent } from '../../shared/engine'
 import type { PreloadItem, RendererMediaCommand } from '../../shared/ipc'
 import type { AudioCue, Curve } from '../../shared/schema'
-import { BufferBudget, COMPRESSED_FILE_MAX_BYTES, fitsPerFile, TooBigToBuffer } from './bufferBudget'
+import { fitsPerFile, TooBigToBuffer } from './bufferBudget'
+import { AudioBufferCache } from './bufferCache'
 import { DeviceContexts, listAudioOutputs, type ContextLike } from './devices'
 import { dbToGain, fadeIn, fadeOut, lateOffsetMs, regionEndMs, startOffsetSec } from './envelope'
 import { GainEnvelope } from './gainEnvelope'
@@ -30,8 +31,6 @@ const DECLICK_S = 0.005
 const MAX_PRELOADS = 32
 /** How long a cue that left the standby list stays warm (GO's play adopts it in the meantime). */
 const PRELOAD_GRACE_MS = 3_000
-/** URLs remembered as too big to decode (so they are streamed straight away next time). */
-const MAX_STREAM_ONLY = 512
 
 type PlayCommand = Extract<RendererMediaCommand, { kind: 'play' }>
 type Log = (level: 'info' | 'warn' | 'error', message: string, err?: unknown) => void
@@ -91,17 +90,11 @@ class Voice {
   }
 }
 
-interface BufferEntry {
-  promise: Promise<AudioBuffer>
-  holders: Set<string>
-}
-
 export class AudioPlayer {
   private readonly devices: DeviceContexts<SinkContext>
-  private readonly budget = new BufferBudget()
   private readonly voices = new Map<string, Voice>()
-  private readonly buffers = new Map<string, BufferEntry>()
-  private readonly streamOnly = new Set<string>()
+  /** Decoded files within the byte budget, files still loading included (bufferCache.ts). */
+  private readonly buffers: AudioBufferCache<AudioBuffer>
   private readonly streams = new Map<string, { url: string; el: HTMLAudioElement }>()
   private disposed = false
   private wantedHolders = new Set<string>()
@@ -116,6 +109,14 @@ export class AudioPlayer {
       setTimeout: (fn, ms) => window.setTimeout(fn, ms),
       clearTimeout: (h) => window.clearTimeout(h as number),
       onLost: (ctx, reason) => this.onContextLost(ctx, reason),
+    })
+    this.buffers = new AudioBufferCache<AudioBuffer>({
+      probe: (url) => probeMedia(url, 'audio'),
+      fetch: (url, signal) => fetch(url, { signal }),
+      decode: async (data) => (await this.devices.get(null)).ctx.decodeAudioData(data),
+      log: opts.log,
+      setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+      clearTimeout: (h) => window.clearTimeout(h as number),
     })
     navigator.mediaDevices?.addEventListener('devicechange', this.onDeviceChange)
     // Warm the default device so the first GO does not pay for it.
@@ -161,14 +162,9 @@ export class AudioPlayer {
 
   /** A running context for the cue's device, else the default (logged); throws when nothing can play. */
   private async runningContext(deviceId: string | null): Promise<{ ctx: SinkContext; deviceKey: string; fallback: boolean }> {
-    const r = await this.devices.get(deviceId)
-    if (await this.devices.ensureRunning(r.ctx)) return r
-    if (r.deviceKey !== '') {
-      this.opts.log('warn', `audio output ${r.deviceKey} is not running; playing on the system default`)
-      const d = await this.devices.get(null)
-      if (await this.devices.ensureRunning(d.ctx)) return { ...d, fallback: true }
-    }
-    throw new Error('The audio output is not running')
+    const r = await this.devices.getRunning(deviceId)
+    if (!r.running) throw new Error('The audio output is not running')
+    return r
   }
 
   private async start(voice: Voice, url: string): Promise<void> {
@@ -195,7 +191,7 @@ export class AudioPlayer {
     voice.nodes = [env, vol, pan, ...(voice.analyser ? [voice.analyser] : [])]
     voice.env = new GainEnvelope(env.gain, () => ctx.currentTime)
 
-    const tryBuffer = this.buffers.has(url) || (!this.streamOnly.has(url) && fitsPerFile(cue.media?.durationMs ?? null, ctx.sampleRate))
+    const tryBuffer = this.buffers.has(url) || (!this.buffers.mustStream(url) && fitsPerFile(cue.media?.durationMs ?? null, ctx.sampleRate))
     if (tryBuffer) {
       try {
         await this.startBuffered(voice, ctx, env, url)
@@ -213,7 +209,7 @@ export class AudioPlayer {
   private async startBuffered(voice: Voice, ctx: SinkContext, env: GainNode, url: string): Promise<void> {
     voice.mode = 'buffer'
     voice.bufferUrl = url
-    const buffer = await withTimeout(this.bufferFor(url, voice.id, ctx.sampleRate), LOAD_TIMEOUT_MS, 'Loading the audio file')
+    const buffer = await withTimeout(this.buffers.get(url, voice.id, ctx.sampleRate), LOAD_TIMEOUT_MS, 'Loading the audio file')
     if (this.abandoned(voice)) return
     // Never report `started` into a context that died while the file loaded.
     if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
@@ -385,7 +381,7 @@ export class AudioPlayer {
     voice.element = null
     voice.analyser = null
     voice.env = null
-    if (voice.bufferUrl !== null) this.dropHolder(voice.bufferUrl, voice.id)
+    if (voice.bufferUrl !== null) this.buffers.drop(voice.bufferUrl, voice.id)
   }
 
   private later(voice: Voice, ms: number, fn: () => void): void {
@@ -421,13 +417,13 @@ export class AudioPlayer {
       holders.add(`${item.url}\n${holder}`)
       this.devices.get(cue.outputDeviceId).then(
         (r) => {
-          if (this.disposed || !fitsPerFile(cue.media?.durationMs ?? null, r.ctx.sampleRate) || this.streamOnly.has(item.url)) return
-          this.bufferFor(item.url, holder, r.ctx.sampleRate).catch((err: unknown) => this.opts.log('info', `preloading ${cue.name}: ${message(err)}`))
+          if (this.disposed || !fitsPerFile(cue.media?.durationMs ?? null, r.ctx.sampleRate) || this.buffers.mustStream(item.url)) return
+          this.buffers.get(item.url, holder, r.ctx.sampleRate).catch((err: unknown) => this.opts.log('info', `preloading ${cue.name}: ${message(err)}`))
         },
         (err: unknown) => this.opts.log('warn', 'warming an audio device failed', err),
       )
       // A warm element too, unless the file will be decoded instead.
-      if (fitsPerFile(cue.media?.durationMs ?? null, 48_000) && !this.streamOnly.has(item.url)) continue
+      if (fitsPerFile(cue.media?.durationMs ?? null, 48_000) && !this.buffers.mustStream(item.url)) continue
       streams.add(item.cueId)
       const warm = this.streams.get(item.cueId)
       if (warm?.url === item.url) continue
@@ -448,97 +444,13 @@ export class AudioPlayer {
   }
 
   private sweepPreloads(): void {
-    for (const [url, entry] of [...this.buffers]) {
-      for (const h of [...entry.holders]) if (h.startsWith('preload:') && !this.wantedHolders.has(`${url}\n${h}`)) this.dropHolder(url, h)
-    }
+    this.buffers.dropHolders((url, h) => h.startsWith('preload:') && !this.wantedHolders.has(`${url}\n${h}`))
     for (const [cueId, warm] of this.streams) {
       if (!this.wantedStreams.has(cueId)) {
         releaseElement(warm.el)
         this.streams.delete(cueId)
       }
     }
-  }
-
-  /**
-   * The decoded file, shared by every holder (live instances and preloads). Rejects with
-   * TooBigToBuffer when the file must be streamed: its real length, download size or decoded size
-   * is over budget.
-   */
-  private bufferFor(url: string, holder: string, sampleRate: number): Promise<AudioBuffer> {
-    let entry = this.buffers.get(url)
-    if (!entry) {
-      const promise = this.loadBuffer(url, sampleRate)
-      const created: BufferEntry = { promise, holders: new Set() }
-      entry = created
-      this.buffers.set(url, created)
-      promise.then(
-        () => {
-          // Every holder left while it loaded: do not keep it.
-          if (this.buffers.get(url) === created && created.holders.size === 0) this.forget(url)
-        },
-        (err: unknown) => {
-          // A failed load is not cached: the next attempt retries (or streams straight away).
-          if (this.buffers.get(url) === created) this.buffers.delete(url)
-          if (err instanceof TooBigToBuffer) {
-            if (this.streamOnly.size >= MAX_STREAM_ONLY) this.streamOnly.clear()
-            this.streamOnly.add(url)
-          }
-        },
-      )
-    }
-    entry.holders.add(holder)
-    this.budget.touch(url)
-    return entry.promise
-  }
-
-  private async loadBuffer(url: string, sampleRate: number): Promise<AudioBuffer> {
-    // 1. The file's real length (the stored probe may be stale).
-    const probed = await probeMedia(url, 'audio')
-    if (probed.error === null && probed.durationMs !== null && !fitsPerFile(probed.durationMs, sampleRate)) {
-      throw new TooBigToBuffer(`${Math.round(probed.durationMs / 1000)} s of audio would decode past the per-file budget`)
-    }
-    // 2. Its download size.
-    const abort = new AbortController()
-    const res = await fetch(url, { signal: abort.signal })
-    if (!res.ok) throw new Error(res.status === 404 ? 'Media file not found' : `Media file could not be read (HTTP ${res.status})`)
-    const length = Number(res.headers.get('content-length'))
-    if (Number.isFinite(length) && length > COMPRESSED_FILE_MAX_BYTES) {
-      abort.abort()
-      throw new TooBigToBuffer(`the file is ${Math.round(length / 1_048_576)} MiB`)
-    }
-    const data = await res.arrayBuffer()
-    const ctx = (await this.devices.get(null)).ctx
-    let buffer: AudioBuffer
-    try {
-      buffer = await ctx.decodeAudioData(data)
-    } catch (err) {
-      throw new Error(`Audio file could not be decoded: ${message(err)}`, { cause: err })
-    }
-    // 3. The decoded size, against the per-file and total budgets.
-    const bytes = buffer.length * buffer.numberOfChannels * 4
-    const admitted = this.budget.admit(
-      url,
-      bytes,
-      (k) => [...(this.buffers.get(k)?.holders ?? [])].every((h) => h.startsWith('preload:')),
-      (k) => {
-        this.opts.log('info', 'evicting a preloaded audio file to stay within the decoded-audio budget')
-        this.buffers.delete(k)
-      },
-    )
-    if (!admitted) throw new TooBigToBuffer(`${Math.round(bytes / 1_048_576)} MiB decoded does not fit the decoded-audio budget`)
-    return buffer
-  }
-
-  private dropHolder(url: string, holder: string): void {
-    const entry = this.buffers.get(url)
-    if (!entry) return
-    entry.holders.delete(holder)
-    if (entry.holders.size === 0) this.forget(url)
-  }
-
-  private forget(url: string): void {
-    this.buffers.delete(url)
-    this.budget.release(url)
   }
 
   // ------------------------------------------------------------------ test hooks
@@ -589,11 +501,11 @@ export class AudioPlayer {
   }
 
   bufferedUrls(): string[] {
-    return [...this.buffers.keys()]
+    return this.buffers.urls()
   }
 
   bufferedBytes(): number {
-    return this.budget.usedBytes
+    return this.buffers.usedBytes
   }
 
   dispose(): void {

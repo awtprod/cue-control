@@ -132,7 +132,8 @@ async function main(): Promise<void> {
   // ---- show store -> engine, protocol allowlist, renderers
   let networkMedia: ReturnType<typeof createNetworkMediaReview> | null = null
   store.on('changed', (state: ShowState, cause, moved) => {
-    engine.setShow(state.show)
+    // New and Open replace the document; everything else (edits, Save, Save As) is the same show.
+    engine.setShow(state.show, { adopt: cause === 'new' || cause === 'open' || cause === 'launch' })
     refreshMediaAllowlist()
     // Another show: hosts refused for the last one are asked about again. Then ask about new ones.
     if (cause === 'open' || cause === 'launch' || cause === 'new') networkMedia?.forget()
