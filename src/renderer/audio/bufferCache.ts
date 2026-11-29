@@ -87,7 +87,7 @@ export class AudioBufferCache<B extends DecodedAudio> {
           created.loading = false
           // A failed load is not cached: the next attempt retries (or streams straight away).
           if (this.entries.get(url) === created) this.forget(url)
-          if (err instanceof TooBigToBuffer) {
+          if (err instanceof TooBigToBuffer && err.exceedsFileLimit) {
             if (this.streamOnly.size >= MAX_STREAM_ONLY) this.streamOnly.clear()
             this.streamOnly.add(url)
           }
@@ -158,7 +158,7 @@ export class AudioBufferCache<B extends DecodedAudio> {
     // 2. Room for it, before any of it is in memory. Unknown length: the most one file may take.
     const estimate = known === null ? this.budget.fileMax : decodedBytes(known, sampleRate)
     if (!this.admit(url, estimate)) {
-      throw new TooBigToBuffer(`${Math.round(estimate / 1_048_576)} MiB decoded does not fit the decoded-audio budget next to what is playing and loading`)
+      throw new TooBigToBuffer(`${Math.round(estimate / 1_048_576)} MiB decoded does not fit the decoded-audio budget next to what is playing and loading`, estimate > this.budget.fileMax)
     }
     // 3. Its download size.
     const abort = new AbortController()
@@ -184,7 +184,7 @@ export class AudioBufferCache<B extends DecodedAudio> {
     }
     // 4. The decoded size, exactly, against the per-file and total budgets.
     const bytes = buffer.length * buffer.numberOfChannels * 4
-    if (!this.admit(url, bytes)) throw new TooBigToBuffer(`${Math.round(bytes / 1_048_576)} MiB decoded does not fit the decoded-audio budget`)
+    if (!this.admit(url, bytes)) throw new TooBigToBuffer(`${Math.round(bytes / 1_048_576)} MiB decoded does not fit the decoded-audio budget`, bytes > this.budget.fileMax)
     return buffer
   }
 }

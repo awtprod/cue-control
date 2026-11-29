@@ -98,7 +98,12 @@ describe('decoded-audio cache: loading files count against the budget', () => {
     expect(all.filter((r) => r === 'stream')).toHaveLength(24)
     expect(peakDecodingBytes).toBeLessThanOrEqual(budget.totalMax)
     expect(cache.usedBytes).toBeLessThanOrEqual(budget.totalMax)
-    expect(cache.mustStream('u31')).toBe(true)
+    expect(cache.mustStream('u31')).toBe(false)
+    cache.dropHolders(() => true)
+    const retry = outcome(cache.get('u31', 'live', RATE))
+    await flush()
+    await finishAll()
+    expect(await retry).toBe('decoded')
     expect(cache.mustStream('u0')).toBe(false)
   })
 
