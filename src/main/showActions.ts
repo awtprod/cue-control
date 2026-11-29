@@ -16,24 +16,40 @@ export interface ShowDialogs {
   /** Ask where to save; null when cancelled. */
   pickSavePath(defaultPath: string): Promise<string | null>
   /** "Save changes to <name>?" with Save / Don't Save / Cancel. */
-  confirmUnsaved(showName: string): Promise<UnsavedAnswer>
+  /** `detail` replaces the standard explanation (e.g. when some edits were never applied). */
+  confirmUnsaved(showName: string, detail?: string): Promise<UnsavedAnswer>
   /**
-   * "A show is running. Stop it and open <nextName>?" (nextName null: a new show). When the running show
-   * also has unsaved changes (unsavedName set) this is the one question for both. Default and Escape: cancel.
+   * "A show is running. Stop it and open <nextName>?" (nextName null: a new show), or with `closing`
+   * "... Stop it and close Cue Control?". When the running show also has unsaved changes (unsavedName
+   * set) this is the one question for both; `note` adds a line (edits that were never applied).
+   * Default and Escape: cancel.
    */
-  confirmStopRunning(q: { nextName: string | null; unsavedName: string | null }): Promise<StopRunningAnswer>
+  confirmStopRunning(q: { nextName: string | null; unsavedName: string | null; closing?: boolean; note?: string }): Promise<StopRunningAnswer>
+  /** Closing a saved, idle show whose latest edits were refused: "Close without them?" Default: cancel. */
+  confirmDropUnapplied(note: string): Promise<boolean>
 }
+
+/** Why some edits cannot be saved: the show refused them (the control window's red bar says why). */
+export const UNAPPLIED_NOTE =
+  'Some of your latest changes were never applied to the running show (the red bar in the window says why); they cannot be saved.'
 
 export interface ShowActions {
   save(): Promise<SaveResult>
   saveAs(): Promise<SaveResult>
   /** True when the current show may be dropped: it is clean, or the operator saved or discarded it. */
-  confirmDiscard(): Promise<boolean>
+  confirmDiscard(detail?: string): Promise<boolean>
   /** Returns the (possibly unchanged, if cancelled) state. */
   newShow(): Promise<ShowState>
   open(): Promise<OpenResult>
   /** Open a given show file (from the OS: a double-clicked show file), with the same guard and validation as open(). */
   openPath(path: string): Promise<OpenResult>
+  /** True while any cue is live (running, fading or held). */
+  isRunning(): boolean
+  /**
+   * May the control window close? One question at most, covering whatever applies: a running show
+   * (stopped on yes), unsaved changes, and edits that were never applied (`unapplied`).
+   */
+  confirmClose(q: { unapplied: boolean }): Promise<boolean>
 }
 
 function errorMessage(err: unknown): string {
@@ -66,9 +82,9 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
     }
   }
 
-  const confirmDiscard = async (): Promise<boolean> => {
+  const confirmDiscard = async (detail?: string): Promise<boolean> => {
     if (!store.isDirty()) return true
-    const answer = await dialogs.confirmUnsaved(store.current().name || 'Untitled show')
+    const answer = await dialogs.confirmUnsaved(store.current().name || 'Untitled show', detail)
     if (answer === 'cancel') return false
     if (answer === 'discard') return true
     const saved = await save()
@@ -124,6 +140,20 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
       if (!(await confirmReplace(result.loaded.show.name))) return { ok: false, canceled: true }
       engine.stopAll()
       return { ok: true, state: store.adopt(result.loaded) }
+    },
+    isRunning,
+    async confirmClose({ unapplied }) {
+      const note = unapplied ? UNAPPLIED_NOTE : undefined
+      if (isRunning()) {
+        const unsavedName = store.isDirty() ? store.current().name || 'Untitled show' : null
+        const answer = await dialogs.confirmStopRunning({ nextName: null, unsavedName, closing: true, ...(note ? { note } : {}) })
+        if (answer === 'cancel') return false
+        if (answer === 'save-and-stop' && !(await save()).ok) return false
+        engine.stopAll()
+        return true
+      }
+      if (store.isDirty()) return confirmDiscard(note ? `${note} Save the rest before closing?` : undefined)
+      return note === undefined ? true : dialogs.confirmDropUnapplied(note)
     },
   }
 }

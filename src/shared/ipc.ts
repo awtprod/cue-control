@@ -20,6 +20,15 @@ export interface ShowState {
   problems: ShowProblem[]
 }
 
+/** Application menu items that run in the control window, through the same handlers as its buttons. */
+export type MenuCommand = 'new' | 'open' | 'save' | 'saveAs' | 'undo' | 'redo' | 'shortcuts'
+
+/**
+ * Why `show.changed` fired: the echo of an accepted `show.replace`, New, Open, a Save that changed
+ * the file path or media paths ('save' / 'saveAs'), or the show given on the command line.
+ */
+export type ShowChangeCause = 'replace' | 'new' | 'open' | 'save' | 'saveAs' | 'launch'
+
 /**
  * `media.reprobe`: the cue's ref with its length and size read again (same path and kind). `ref`
  * has nulls and `error` says why when they still cannot be read. `ok: false` when the cue has no
@@ -108,6 +117,17 @@ export const invokeRequestSchemas = {
   'lighting.identify': z.object({ fixtureId: z.string().min(1) }),
   /** Start or stop the 10 Hz `lighting.frame` event for the sending window. */
   'lighting.subscribeFrames': z.object({ on: z.boolean() }),
+  /**
+   * After Save As moved the show file: re-point stored media paths from one show file to another
+   * with main's own rule (src/main/show/paths.ts). Pure path arithmetic; no file is touched.
+   */
+  'show.mapMediaPaths': z.object({
+    paths: z.array(z.string().min(1).max(4_096)).max(20_000),
+    from: z.string().min(1).max(4_096).nullable(),
+    to: z.string().min(1).max(4_096),
+  }),
+  /** Which media files of the loaded show cannot be read right now (main resolves the paths itself). */
+  'media.check': none,
 } as const satisfies Record<InvokeChannel, z.ZodType>
 
 export interface InvokeResults {
@@ -136,6 +156,16 @@ export interface InvokeResults {
   'lighting.testOutput': TestOutputResult
   'lighting.identify': void
   'lighting.subscribeFrames': void
+  /** stored path -> stored path relative to `to` (unchanged when it cannot be resolved). */
+  'show.mapMediaPaths': Record<string, string>
+  'media.check': MediaCheckResult
+}
+
+/** Cues of the loaded show whose media file cannot be read (missing, unreadable, or unresolvable). */
+export interface MediaCheckResult {
+  missing: Array<{ cueId: string; path: string }>
+  /** False when the check ran out of time; `missing` then lists what was found so far. */
+  complete: boolean
 }
 
 /** The validated payload main receives. */
@@ -165,6 +195,13 @@ export const sendPayloadSchemas = {
     requestId: z.number().int().nonnegative(),
     deviceId: z.string().min(1).max(512).nullable(),
   }),
+  /**
+   * Control window -> main: the answer to `show.flushRequest`. `unapplied` is true when the working
+   * copy holds edits main rejected (they cannot be saved).
+   */
+  'show.flushed': z.object({ requestId: z.number().int().nonnegative(), unapplied: z.boolean() }),
+  /** Control window -> main: whether it holds edits main has not accepted (pending) or rejected (unapplied). */
+  'show.pending': z.object({ pending: z.boolean(), unapplied: z.boolean() }),
   /** Audio / output windows -> main: answers to `media.command`. */
   'media.event': MediaEventSchema,
   /** Audio window -> main: the answer to one `media.probe`. Unknown values are null. */
@@ -276,7 +313,12 @@ export interface MediaProbeRequest {
 }
 
 export interface EventPayloads {
-  'show.changed': ShowState
+  /** `moved` is set for `saveAs`: the show file path before and after (to re-point relative media paths). */
+  'show.changed': ShowState & { cause: ShowChangeCause; moved?: { from: string | null; to: string } }
+  /** The application menu (main) asks the control window to run one of its actions. */
+  'menu.command': { command: MenuCommand }
+  /** Main is about to decide whether closing needs Save / Don't Save / Cancel: send pending edits, then answer `show.flushed`. */
+  'show.flushRequest': { requestId: number }
   'show.dirty': { dirty: boolean }
   'engine.status': EngineStatus
   'lighting.frame': LightingFrame

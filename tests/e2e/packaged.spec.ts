@@ -133,10 +133,13 @@ test('the packaged app opens the bundled demo, plays audio, video and light, and
   expect(native?.unpackedExists[addon], 'addon present in app.asar.unpacked').toBe(true)
   if (native?.maps) expect(native.maps.some((m) => m.includes('app.asar.unpacked') && m.includes('bindings-cpp'))).toBe(true)
 
-  // 3. GO from the control page: house music (audio), the pre-show wash (light), then the logo (video layer).
+  // 3. GO from the control page, pressed like an operator would (the operator window's GO button):
+  // house music (audio), the pre-show wash (light), then the logo (video layer).
   const audio = await pageFor(launched, 'audio')
   const output = await pageFor(launched, 'output')
-  await control.evaluate(() => (window as unknown as CueWindow).cue.invoke('transport.go'))
+  await expect(control.getByTestId('show-name')).toContainText('The Lighthouse Keeper (demo)', { timeout: 15_000 })
+  await expect(control.getByTestId('go')).toBeEnabled({ timeout: 15_000 })
+  await control.getByTestId('go').click()
   const music = await instanceOf(control, 'cue-house-music')
   await instanceOf(control, 'cue-preshow-wash')
   // A measured level above silence in the audio window (Web Audio analyser on the instance's output).
@@ -159,7 +162,7 @@ test('the packaged app opens the bundled demo, plays audio, video and light, and
   await expect.poll(async () => (await status(control)).instances.length, { timeout: 20_000, message: 'first step finished' }).toBe(0)
 
   // 4. The next GO starts the opening clip: a real video file decoded and presented.
-  await control.evaluate(() => (window as unknown as CueWindow).cue.invoke('transport.go'))
+  await control.getByTestId('go').click()
   const clip = await instanceOf(control, 'cue-opening-clip')
   await expect
     .poll(async () => (await output.evaluate(() => (window as unknown as { __cueTest: OutputHooks }).__cueTest.layers())).find((l) => l.instanceId === clip)?.presented ?? false, {

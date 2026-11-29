@@ -437,9 +437,27 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   where `proof` says what was shown: `'sending'` for Art-Net/sACN, the OS took the packet and nothing
   confirms a receiver; `'port-accepting'` for Enttec, the port is open and a frame was written),
   `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
-- main -> control (events): `show.changed`, `show.dirty`, `engine.status`, `lighting.frame`
+- main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
+  `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
+  `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
   `ble.command`, `ble.devices` (the Web Bluetooth device chooser's scan results).
+- control -> main: `show.flushed { requestId, unapplied }`, the answer to `show.flushRequest`;
+  `show.pending { pending, unapplied }` whenever the control window starts or stops holding edits
+  main has not accepted (or a text field is being typed in), so a clean close needs no round trip.
+- `show.changed` with `cause: 'saveAs'` also carries `moved { from, to }` (the show file before and
+  after). The control window then re-points relative media paths in its whole undo history with
+  main's own rule through `show.mapMediaPaths({ paths, from, to })` (pure path arithmetic in
+  `src/main/show/paths.ts`, no file access).
+- `media.check` returns the loaded show's cues whose media file cannot be read (paths resolved in
+  main from the show; bounded, `src/main/mediaCheck.ts`). The control window calls it when a show
+  loads, after media edits and when it regains focus, and flags those cues before the show.
+- main -> control: `menu.command { command }` from the application menu (`src/main/appMenu.ts`):
+  File (New, Open, Save, Save As) and Edit (Undo, Redo) run through the control window's own
+  handlers and rules; Cut/Copy/Paste/Select All are the standard roles for text fields. The menu
+  shows the shortcuts but does not register them (the page handles them). Reload, Force Reload and
+  DevTools exist only in development builds, so a production window cannot be reloaded from the
+  keyboard.
 - control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
   (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
@@ -456,6 +474,18 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - Unsaved changes: `show.new`, `show.open` and closing the control window (which quits the app)
   first ask Save / Don't Save / Cancel in a native dialog. Save on an untitled show asks where;
   cancelling that cancels the whole action.
+- Closing: before deciding, main sends `show.flushRequest` and waits for `show.flushed` (at most
+  `CLOSE_FLUSH_TIMEOUT_MS`, 1 s, `src/main/closeFlush.ts`), so the control window's pending edits
+  are applied first and an edit made just before closing still counts as unsaved. With no answer
+  in time, main decides on what it has.
+- A running show (any live cue instance) is never stopped by New, Open, an open from the OS or
+  closing without asking, even when it is saved: "A show is running. Stop it and open <name>?" (or
+  "... and close Cue Control?"), Cancel by default. Every guard asks **one** question
+  (`src/main/showActions.ts`): running wins and also names unsaved changes (Save, Stop and ... /
+  Stop and ... Without Saving / Cancel); otherwise Save / Don't Save / Cancel; otherwise, when the
+  only problem is edits main rejected (`unapplied`), "Close without the changes that were never
+  applied?". Rejected edits are mentioned in whichever question is asked; they are never a second
+  dialog. The application menu's New and Open go through the same `show.new` / `show.open` paths.
 - `show.open` reads and validates the new file first. Only if that succeeds does main `stopAll()`
   the old show and then swap; a file that fails leaves the running show untouched. `show.new`
   likewise stops the old show just before swapping.
@@ -486,6 +516,11 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
   `{ ok: true, ref, error }` with the same path and kind (`ref` has nulls and `error` says why
   when it still cannot be read), or `{ ok: false, error }` when the cue has no media in the loaded
   show or its relative path cannot be resolved (an untitled show).
+  The control window offers it as "Read length again" on a cue whose length is unknown and adopts
+  a changed ref as one undo step (a result for a file the cue no longer has is dropped). While a
+  `media.pick` or `media.reprobe` is out, the button that started it is disabled and reads
+  "Reading the file…"; a second press of that control is ignored until it settles, and nothing
+  else waits for it (GO, Fade all and other edits go on).
 - `system.displays` is implemented by the foundation; `system.serialPorts` (it needs `serialport`)
   and `system.networkInterfaces` by lighting-io; `media.pick` by the media slice. `media.event` reaches the engine only through
   the media slice's router, which forwards an event only when it comes from the window the
@@ -514,7 +549,10 @@ Chromium exposes `navigator.bluetooth` only with `--enable-experimental-web-plat
 
 Editing model: the control window keeps a working copy of the show, edits it locally (with
 undo/redo), and sends `show.replace` debounced. Main validates and rejects a bad payload without
-touching the current show.
+touching the current show. Main echoes an accepted replace as `show.changed` with `cause:
+'replace'`, which the control window uses to keep its working copy and history; `new`, `open`
+and `launch` replace both; `save` / `saveAs` with re-pointed media paths are adopted into the
+working copy and its history.
 
 Media reaches renderers through a custom `cue-media://` protocol that serves only files referenced
 by the loaded show (looked up by an opaque token, never by a path taken from the URL), with HTTP
