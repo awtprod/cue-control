@@ -25,6 +25,8 @@ export interface LayerHooks {
   /** The media reached its natural end (never for images). */
   ended(): void
   error(message: string): void
+  /** The layer plays, but not as cued (its sound has no working output). Reported while it is live. */
+  warning(message: string): void
 }
 
 export interface LayerView {
@@ -160,6 +162,9 @@ export class OutputStack {
       presented: (durationMs) => this.onPresented(rec, durationMs),
       ended: () => this.onEnded(rec),
       error: (message) => this.finish(rec, { kind: 'error', instanceId: rec.id, message }),
+      warning: (message) => {
+        if (!rec.terminal) this.deps.emit({ kind: 'warning', instanceId: rec.id, message })
+      },
     }
     try {
       rec.view = this.deps.create(cmd, hooks)

@@ -147,6 +147,20 @@ describe('output stack: one layer', () => {
     expect(view('A').disposed).toBe(true)
   })
 
+  it('a warning is passed on while the layer is live and does not end it (audit finding 9)', () => {
+    play('A')
+    view('A').hooks.warning('No working audio output')
+    view('A').present()
+    expect(events).toEqual([
+      { kind: 'warning', instanceId: 'A', message: 'No working audio output' },
+      { kind: 'started', instanceId: 'A', durationMs: 4_000 },
+    ])
+    expect(alive()).toEqual(['A'])
+    stack.handle({ kind: 'stop', instanceId: 'A' })
+    view('A').hooks.warning('late')
+    expect(ev()).toEqual(['warning:A', 'started:A', 'stopped:A'])
+  })
+
   it('stop or fade-out before the first frame stops at once', () => {
     play('A', { fadeInMs: 500 })
     fadeOut('A', 1_000)
