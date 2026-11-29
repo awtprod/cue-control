@@ -3,6 +3,7 @@ import {
   AVAILABILITY_TIMEOUT_MS,
   BLACKOUT_FLASH_MESSAGE,
   BleBridge,
+  CONNECT_TIMEOUT_MS,
   MAX_RECONNECT_ATTEMPTS,
   MAX_WRITE_RETRIES,
   NO_ADAPTER_MESSAGE,
@@ -25,6 +26,11 @@ class FakeDevice extends EventTarget implements BleDevice {
   /** attempted.length at each connect. */
   attemptsAtConnect: number[] = []
   failConnect = false
+  /** connect() stays pending until comeUp(). */
+  holdConnect = false
+  /** The next this-many service lookups reject. */
+  failServiceLookups = 0
+  private held: Array<(g: BleGattServer) => void> = []
   private isConnected = false
   disconnects = 0
   constructor(
@@ -41,6 +47,7 @@ class FakeDevice extends EventTarget implements BleDevice {
       this.connects.push(this.clock.now())
       this.attemptsAtConnect.push(this.attempted.length)
       if (this.failConnect) return Promise.reject(new Error('out of range'))
+      if (this.holdConnect) return new Promise<BleGattServer>((resolve) => this.held.push(resolve))
       this.isConnected = true
       Object.assign(this.gatt, { connected: true })
       return Promise.resolve(this.gatt)
@@ -54,6 +61,10 @@ class FakeDevice extends EventTarget implements BleDevice {
     },
     getPrimaryService: (uuid) => {
       expect(uuid).toBe(NEEWER_SERVICE_UUID)
+      if (this.failServiceLookups > 0) {
+        this.failServiceLookups--
+        return Promise.reject(new Error('GATT Service not found'))
+      }
       return Promise.resolve({
         getCharacteristic: (c: string) => {
           expect(c).toBe(NEEWER_WRITE_UUID)
@@ -74,6 +85,12 @@ class FakeDevice extends EventTarget implements BleDevice {
         },
       })
     },
+  }
+  /** The radio link comes up: every connect() still pending resolves. */
+  comeUp(): void {
+    this.isConnected = true
+    Object.assign(this.gatt, { connected: true })
+    for (const resolve of this.held.splice(0)) resolve(this.gatt)
   }
   drop(): void {
     this.isConnected = false
@@ -410,6 +427,144 @@ describe('BleBridge', () => {
         expect(unitA.written).toEqual([])
         bridge.stop()
       }
+    })
+  })
+
+  describe('a connect attempt left behind by a reassignment never keeps its unit connected (PR 14 review R4, R5)', () => {
+    /** Fixture `key` starts connecting to `old` (connect() pending), then the show gives it `replacement`. */
+    async function reassigned() {
+      const clock = new FakeTimers()
+      const old = new FakeDevice(clock, 'NW-A', 'a')
+      const replacement = new FakeDevice(clock, 'NW-B', 'b')
+      old.holdConnect = true
+      const { api, sent, emit } = fakeApi()
+      const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(old), getDevices: () => Promise.resolve([old, replacement]) }, clock)
+      bridge.start()
+      const statesOf = (fixtureId: string) =>
+        sent.filter((s) => s.channel === 'ble.state' && (s.payload as { fixtureId: string }).fixtureId === fixtureId).map((s) => (s.payload as { connection: string }).connection)
+      emit('ble.command', { ...command(1), deviceName: old.name })
+      await clock.advance(0)
+      expect(old.connects).toHaveLength(1)
+      emit('ble.command', { ...command(0.8), deviceName: replacement.name })
+      await clock.advance(200)
+      expect(replacement.written.length).toBeGreaterThan(0)
+      expect(statesOf('key').at(-1)).toBe('connected')
+      return { clock, old, replacement, bridge, emit, statesOf }
+    }
+    /** The old unit is wanted again: by the same fixture, or by another fixture of the show. */
+    const owners = [
+      { who: 'the same fixture is given the old unit again', fixtureId: 'key' },
+      { who: 'another fixture is given the old unit', fixtureId: 'fill' },
+    ]
+
+    it('the old link comes up and its service lookup then fails: the old unit is disconnected', async () => {
+      const { clock, old, replacement, bridge, emit, statesOf } = await reassigned()
+      old.failServiceLookups = 1
+      const reported = statesOf('key').length
+      const before = replacement.written.length
+      old.comeUp()
+      await clock.advance(120_000)
+      expect(old.gatt.connected).toBe(false)
+      expect(old.connects).toHaveLength(1) // no reconnect to the retired unit
+      expect(old.attempted).toHaveLength(0)
+      // The replacement is untouched: still connected, nothing reported, and it gets the next cue.
+      expect(replacement.gatt.connected).toBe(true)
+      expect(replacement.disconnects).toBe(0)
+      expect(statesOf('key')).toHaveLength(reported)
+      emit('ble.command', { ...command(0.3), deviceName: replacement.name })
+      await clock.advance(200)
+      expect(replacement.written.length).toBeGreaterThan(before)
+      expect(old.attempted).toHaveLength(0)
+      expect(bridge.getSnapshot().lights['key']).toMatchObject({ deviceName: 'NW-B', connection: 'connected', message: null })
+      bridge.stop()
+    })
+
+    it('the old attempt times out and its connect() succeeds afterwards: the old unit is disconnected', async () => {
+      const { clock, old, replacement, bridge, emit, statesOf } = await reassigned()
+      await clock.advance(CONNECT_TIMEOUT_MS + 1_000)
+      const reported = statesOf('key').length
+      const before = replacement.written.length
+      old.comeUp() // the unit comes into range: the connect() nobody waits for any more resolves
+      await clock.advance(120_000)
+      expect(old.gatt.connected).toBe(false)
+      expect(old.connects).toHaveLength(1)
+      expect(old.attempted).toHaveLength(0)
+      expect(replacement.gatt.connected).toBe(true)
+      expect(replacement.disconnects).toBe(0)
+      expect(statesOf('key')).toHaveLength(reported)
+      emit('ble.command', { ...command(0.3), deviceName: replacement.name })
+      await clock.advance(200)
+      expect(replacement.written.length).toBeGreaterThan(before)
+      expect(bridge.getSnapshot().lights['key']).toMatchObject({ deviceName: 'NW-B', connection: 'connected', message: null })
+      bridge.stop()
+    })
+
+    it.each(owners)('$who before the old service lookup fails: the unit stays connected for its owner', async ({ fixtureId }) => {
+      const { clock, old, replacement, bridge, emit, statesOf } = await reassigned()
+      old.failServiceLookups = 1 // the retired attempt's lookup; the owner's own lookup succeeds
+      emit('ble.command', { ...command(0.6), fixtureId, deviceName: old.name })
+      await clock.advance(0)
+      expect(old.connects).toHaveLength(2) // the owner's attempt is pending next to the retired one
+      old.comeUp()
+      await clock.advance(120_000)
+      expect(old.gatt.connected).toBe(true)
+      expect(old.disconnects).toBe(0)
+      expect(old.connects).toHaveLength(2)
+      expect(old.written.length).toBeGreaterThan(0)
+      expect(statesOf(fixtureId).at(-1)).toBe('connected')
+      expect(statesOf(fixtureId)).not.toContain('error')
+      const before = old.written.length
+      emit('ble.command', { ...command(0.3), fixtureId, deviceName: old.name })
+      await clock.advance(200)
+      expect(old.written.length).toBeGreaterThan(before)
+      expect(bridge.getSnapshot().lights[fixtureId]).toMatchObject({ deviceName: 'NW-A', connection: 'connected', message: null })
+      if (fixtureId === 'fill') {
+        // `key` keeps the replacement: link, status and writes.
+        expect(replacement.gatt.connected).toBe(true)
+        expect(replacement.disconnects).toBe(0)
+        expect(statesOf('key').at(-1)).toBe('connected')
+        const kept = replacement.written.length
+        emit('ble.command', { ...command(0.4), deviceName: replacement.name })
+        await clock.advance(200)
+        expect(replacement.written.length).toBeGreaterThan(kept)
+      } else {
+        expect(replacement.gatt.connected).toBe(false) // `key` moved back: the replacement is let go
+      }
+      bridge.stop()
+    })
+
+    it.each(owners)('$who before the timed-out connect() succeeds: the unit stays connected for its owner', async ({ fixtureId }) => {
+      const { clock, old, replacement, bridge, emit, statesOf } = await reassigned()
+      await clock.advance(CONNECT_TIMEOUT_MS + 1_000)
+      old.holdConnect = false
+      emit('ble.command', { ...command(0.6), fixtureId, deviceName: old.name })
+      await clock.advance(200)
+      expect(old.gatt.connected).toBe(true)
+      const before = old.written.length
+      expect(before).toBeGreaterThan(0)
+      const reported = statesOf(fixtureId).length
+      old.comeUp() // the retired attempt's connect() resolves on the link its new owner is using
+      await clock.advance(120_000)
+      expect(old.gatt.connected).toBe(true)
+      expect(old.disconnects).toBe(0)
+      expect(old.connects).toHaveLength(2)
+      expect(statesOf(fixtureId)).toHaveLength(reported) // no drop, no reconnect
+      emit('ble.command', { ...command(0.3), fixtureId, deviceName: old.name })
+      await clock.advance(200)
+      expect(old.written.length).toBeGreaterThan(before)
+      expect(bridge.getSnapshot().lights[fixtureId]).toMatchObject({ deviceName: 'NW-A', connection: 'connected', message: null })
+      if (fixtureId === 'fill') {
+        expect(replacement.gatt.connected).toBe(true)
+        expect(replacement.disconnects).toBe(0)
+        expect(statesOf('key').at(-1)).toBe('connected')
+        const kept = replacement.written.length
+        emit('ble.command', { ...command(0.4), deviceName: replacement.name })
+        await clock.advance(200)
+        expect(replacement.written.length).toBeGreaterThan(kept)
+      } else {
+        expect(replacement.gatt.connected).toBe(false)
+      }
+      bridge.stop()
     })
   })
 

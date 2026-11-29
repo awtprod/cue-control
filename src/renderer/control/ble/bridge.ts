@@ -614,11 +614,20 @@ export class BleBridge {
     light.connectAttempt = attempt
     this.setState(light, 'connecting', light.attempts > 0 ? `Reconnecting (try ${light.attempts} of ${MAX_RECONNECT_ATTEMPTS})` : null)
     try {
-      const server = await withTimeout(gatt.connect(), CONNECT_TIMEOUT_MS, this.clock, 'Connecting')
+      const connecting = gatt.connect()
+      // connect() cannot be taken back: it may still succeed after this attempt timed out or the
+      // fixture was given another unit. Whenever it does, a link nobody wants is dropped.
+      connecting.then(
+        () => {
+          if (light.connectAttempt !== attempt) this.releaseUnowned(device, gatt)
+        },
+        () => undefined, // the failure is handled below
+      )
+      const server = await withTimeout(connecting, CONNECT_TIMEOUT_MS, this.clock, 'Connecting')
       const service = await withTimeout(server.getPrimaryService(NEEWER_SERVICE_UUID), CONNECT_TIMEOUT_MS, this.clock, 'Finding the light service')
       const char = await withTimeout(service.getCharacteristic(NEEWER_WRITE_UUID), CONNECT_TIMEOUT_MS, this.clock, 'Finding the write characteristic')
       if (light.connectAttempt !== attempt) {
-        if (![...this.lights.values()].some((l) => l.device === device && l.wanted)) gatt.disconnect()
+        this.releaseUnowned(device, gatt)
         return
       }
       light.char = char
@@ -648,7 +657,11 @@ export class BleBridge {
       this.setState(light, 'connected', null)
       this.apply(light)
     } catch (err) {
-      if (light.connectAttempt !== attempt) return
+      if (light.connectAttempt !== attempt) {
+        // The link may have come up before the failure (a service lookup that rejected).
+        this.releaseUnowned(device, gatt)
+        return
+      }
       try {
         gatt.disconnect()
       } catch (e) {
@@ -658,6 +671,19 @@ export class BleBridge {
       this.scheduleReconnect(light)
     } finally {
       if (light.connectAttempt === attempt) light.connectAttempt = null
+    }
+  }
+
+  /**
+   * Disconnect a unit that a retired connect attempt reached, unless a light holds it and wants
+   * it connected: the same fixture bound to it again, or another fixture given it since.
+   */
+  private releaseUnowned(device: BleDevice, gatt: { disconnect(): void }): void {
+    if ([...this.lights.values()].some((l) => l.device === device && l.wanted)) return
+    try {
+      gatt.disconnect()
+    } catch (err) {
+      console.warn('bluetooth disconnect of a retired connect attempt threw', err)
     }
   }
 
