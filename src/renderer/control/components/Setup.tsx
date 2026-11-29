@@ -18,7 +18,7 @@ import {
 } from '../../../shared/schema'
 import * as E from '../model/edits'
 import { errorMessage } from '../../../shared/errorMessage'
-import { describeHealth, describeTest, fixturePatchProblems } from '../model/lighting'
+import { describeHealth, describeIdentify, describeTest, fixturePatchProblems } from '../model/lighting'
 import { DMX_KIND_LABEL, dmxOutputOfKind, enttecOutput, sendTarget, footprint, newBleFixture, newDmxFixture, newProfile, type DmxKind } from '../model/setup'
 import { useLightingFrame } from '../state/frames'
 import { useController, useSession, useUi } from '../state/hooks'
@@ -84,10 +84,29 @@ function usePorts() {
  * Choose an Enttec USB port from the list or by typing it. Nothing is created or changed until a
  * port is chosen and confirmed, so the show never holds an Enttec output without a port.
  */
-function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: string; submitLabel: string; onChoose: (port: string) => void; onCancel?: () => void }) {
+function PortChooser({
+  initial,
+  initialSerial = null,
+  submitLabel,
+  onChoose,
+  onCancel,
+}: {
+  initial: string
+  /** The serial number saved with `initial`, null when the output is saved by port name only. */
+  initialSerial?: string | null
+  submitLabel: string
+  /** `serialNumber`: the USB serial number the system reports for that port now, null for a typed port or when there is none. */
+  onChoose: (port: string, serialNumber: string | null) => void
+  onCancel?: () => void
+}) {
   const { ports, error, refresh } = usePorts()
   const [draft, setDraft] = useState(initial)
   const port = draft.trim()
+  const listed = (ports ?? []).find((p) => p.path === port)
+  const serialNumber = listed?.serialNumber ?? null
+  // The same port can be confirmed again when that saves which interface is on it (a show from
+  // before serial numbers were saved). An unlisted port never clears a saved serial number.
+  const unchanged = port === initial.trim() && (listed === undefined || serialNumber === initialSerial)
   return (
     <div className="serial-picker" data-testid="port-chooser">
       <div className="pair">
@@ -95,7 +114,7 @@ function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: st
           label="USB port"
           value={port}
           options={[
-            ...(ports ?? []).map((p) => ({ value: p.path, label: p.label || p.path })),
+            ...(ports ?? []).map((p) => ({ value: p.path, label: `${p.label || p.path}${p.serialNumber === null ? '' : ` · serial ${p.serialNumber}`}` })),
             // A typed port that the system does not list stays visible and selected.
             ...(port !== '' && !(ports ?? []).some((p) => p.path === port) ? [{ value: port, label: `${port} (typed, not listed now)` }] : []),
           ]}
@@ -119,7 +138,7 @@ function PortChooser({ initial, submitLabel, onChoose, onCancel }: { initial: st
             />
           </label>
         </div>
-        <button type="button" className="primary-soft" disabled={port === '' || port === initial.trim()} onClick={() => onChoose(port)} data-testid="port-confirm">
+        <button type="button" className="primary-soft" disabled={port === '' || unchanged} onClick={() => onChoose(port, serialNumber)} data-testid="port-confirm">
           {submitLabel}
         </button>
         {onCancel && (
@@ -223,8 +242,8 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: OutputHea
           initial=""
           submitLabel="Switch to Enttec on this port"
           onCancel={() => setToEnttec(false)}
-          onChoose={(port) => {
-            const next = enttecOutput(port, output)
+          onChoose={(port, serialNumber) => {
+            const next = enttecOutput(port, output, serialNumber)
             if (next) set(() => next)
             setToEnttec(false)
           }}
@@ -256,7 +275,17 @@ function OutputEditor({ output, health }: { output: DmxOutput; health: OutputHea
             <span>
               Port <strong>{output.portPath}</strong>
             </span>
-            <PortChooser initial={output.portPath} submitLabel="Use this port" onChoose={(portPath) => set((o) => ({ ...o, portPath }) as DmxOutput)} />
+            <span className="muted" data-testid="port-identity">
+              {output.serialNumber !== null
+                ? `Locked to the interface with serial number ${output.serialNumber}: it is found again if its port name changes, and no other device is used.`
+                : 'Saved by port name only. If USB devices are plugged in a different order, this name can belong to another device. Choosing the port from the list locks this output to the interface, when the interface reports a serial number.'}
+            </span>
+            <PortChooser
+              initial={output.portPath}
+              initialSerial={output.serialNumber}
+              submitLabel="Use this port"
+              onChoose={(portPath, serialNumber) => set((o) => (o.kind === 'enttec-pro' ? { ...o, portPath, serialNumber } : o))}
+            />
           </div>
         )}
       </div>
@@ -322,8 +351,8 @@ function OutputsTab() {
             initial=""
             submitLabel="Add Enttec output"
             onCancel={() => setAddingEnttec(false)}
-            onChoose={(port) => {
-              const o = enttecOutput(port)
+            onChoose={(port, serialNumber) => {
+              const o = enttecOutput(port, undefined, serialNumber)
               if (o) add(o)
               setAddingEnttec(false)
             }}
@@ -348,9 +377,9 @@ function OutputsTab() {
 // ---------- fixtures ----------
 
 function FixtureEditor({ fixture, show, backend }: { fixture: Fixture; show: Show; backend: readonly PatchProblem[] | null }) {
-  const [identify, setIdentify] = useState<string | null>(null)
+  const [identify, setIdentify] = useState<{ bad: boolean; text: string } | null>(null)
   useEffect(() => {
-    if (identify === null || identify.startsWith('Identify failed')) return
+    if (identify === null || identify.bad) return
     const t = setTimeout(() => setIdentify(null), 3_500)
     return () => clearTimeout(t)
   }, [identify])
@@ -390,11 +419,11 @@ function FixtureEditor({ fixture, show, backend }: { fixture: Fixture; show: Sho
             data-testid="identify"
             title="Flash this light for 3 seconds"
             onClick={() => {
-              setIdentify('Flashing…')
+              setIdentify({ bad: false, text: 'Asking…' })
               void c
                 .ready('Identify')
-                .then((ok) => (ok ? c.api.invoke('lighting.identify', { fixtureId: fixture.id }).then(() => setIdentify('Identify: flashing at full for 3 s.')) : setIdentify(null)))
-                .catch((err: unknown) => setIdentify(`Identify failed: ${errText(err)}`))
+                .then((ok) => (ok ? c.api.invoke('lighting.identify', { fixtureId: fixture.id }).then((r) => setIdentify(describeIdentify(r))) : setIdentify(null)))
+                .catch((err: unknown) => setIdentify({ bad: true, text: `Identify failed: ${errText(err)}` }))
             }}
           >
             Identify
@@ -411,8 +440,8 @@ function FixtureEditor({ fixture, show, backend }: { fixture: Fixture; show: Sho
         </span>
       </div>
       {identify !== null && (
-        <span className={`test-result ${identify.startsWith('Identify failed') ? 'bad' : ''}`} role="status" data-testid="identify-result">
-          {identify}
+        <span className={`test-result ${identify.bad ? 'bad' : ''}`} role="status" data-testid="identify-result">
+          {identify.text}
         </span>
       )}
       {fixture.kind === 'ble' && <BleFixtureSlot fixtureId={fixture.id} />}

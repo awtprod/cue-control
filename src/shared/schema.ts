@@ -195,6 +195,13 @@ export const DmxOutputSchema = z.discriminatedUnion('kind', [
     kind: z.literal('enttec-pro'),
     enabled: z.boolean().default(true),
     portPath: z.string().min(1),
+    /**
+     * USB serial number of the interface that was on `portPath` when the port was chosen. When set,
+     * the driver only opens a port that reports this serial number (a port name can move to another
+     * device when USB is re-enumerated). null = port name only: files without it, typed ports, and
+     * interfaces that report no serial number.
+     */
+    serialNumber: z.string().min(1).nullable().default(null),
   }),
 ])
 export type DmxOutput = z.infer<typeof DmxOutputSchema>
@@ -216,6 +223,12 @@ export const FixtureSchema = z.discriminatedUnion('kind', [
     kind: z.literal('ble'),
     driver: z.literal('neewer'),
     deviceName: z.string().nullable().default(null),
+    /**
+     * The system's Bluetooth id (address) of the unit the operator picked, as the device chooser
+     * reported it. Tells apart lights that advertise the same name. null = name only: files without
+     * it, which need the operator to pick the unit once.
+     */
+    deviceId: z.string().min(1).nullable().default(null),
     variant: z.string().nullable().default(null),
   }),
 ])

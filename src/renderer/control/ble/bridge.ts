@@ -3,10 +3,17 @@
 // with bounded backoff, and reports `ble.state`. Devices are chosen by the operator with
 // navigator.bluetooth.requestDevice() (a user gesture), through the chooser main forwards as
 // `ble.devices`. Unverified against real lights.
+//
+// Which unit a fixture drives is the show's decision (the saved name, and the saved Bluetooth id
+// when the operator picked the unit on this computer). The bridge follows it: when a command
+// brings a different saved unit (another show was opened, or the patch was edited) the link to the
+// old one is dropped, and `ble.fixtures` retires the lights of fixtures that left the show. A
+// unit is only bound without a click when its saved id proves which one it is, or when its name
+// is the only one of its kind; lights that share a name are picked by the operator.
 
 import { errorMessage } from '../../../shared/errorMessage'
 import type { FixtureState } from '../../../shared/engine'
-import type { BleCommand, BleConnection, BleDeviceList, EventChannel, EventPayload, SendChannel, SendPayload } from '../../../shared/ipc'
+import type { BleCommand, BleConnection, BleDeviceList, BleFixtureRoster, EventChannel, EventPayload, SendChannel, SendPayload } from '../../../shared/ipc'
 import { encodeSetting, isNeewerLight, NEEWER_SERVICE_UUID, NEEWER_WRITE_UUID, needsMac, profileForAdvertisedName, profileForModel, type NeewerProfile } from './neewer'
 import { stateToSetting, WHITE_K } from './setting'
 import { writeFrame, type BleCharacteristic, type BleDevice, type BluetoothLike } from './webBluetooth'
@@ -26,9 +33,20 @@ export const MAX_WRITE_RETRIES = 6
 export const WRITE_RETRY_MS = 250
 export const MAX_WRITE_RETRY_MS = 4_000
 
+export const BLACKOUT_FLASH_MESSAGE = 'Blackout is on, so the light is not flashed. Switch Blackout off to test it.'
+
 const NO_DEVICE = 'No Bluetooth device chosen.'
 const needsReselectMessage = (name: string) =>
   `Needs re-selecting: "${name}" was chosen before, but this window cannot reconnect to it on its own after a reload or restart. Click Re-select.`
+/** Only the name is saved (an older show file) or several lights share it: the operator says which unit. */
+const needsPickingMessage = (name: string) =>
+  `Needs re-selecting: only the name "${name}" is saved for this light, and a name can belong to more than one unit. Click Re-select and pick the light; Test flash shows which one it is.`
+
+/** What the operator chose: the advertised name and the system's Bluetooth id of that unit (null when not known). */
+export interface ChosenDevice {
+  deviceName: string | null
+  deviceId: string | null
+}
 
 /** The part of window.cue the bridge uses. */
 export interface BridgeApi {
@@ -51,9 +69,12 @@ export interface LightView {
 export interface ChooserView {
   fixtureId: string
   requestId: number | null
-  devices: Array<{ deviceId: string; deviceName: string; neewer: boolean }>
-  /** Re-select: the saved device name, picked automatically as soon as the scan finds it. */
+  /** `label`: the name, with the end of the id added when several found devices share the name. */
+  devices: Array<{ deviceId: string; deviceName: string; label: string; neewer: boolean }>
+  /** Re-select: the saved device name the scan looks for. */
   preselect: string | null
+  /** Re-select: the saved Bluetooth id. The unit with this id is picked as soon as the scan finds it; without one the operator picks. */
+  preselectId: string | null
 }
 
 export type BleAvailability = 'checking' | 'available' | 'unavailable' | 'unknown'
@@ -70,9 +91,19 @@ export interface BridgeSnapshot {
 
 interface Light {
   fixtureId: string
+  /** The name to show and look for: the bound device's, else the saved one (null after Forget). */
   deviceName: string | null
+  /** The unit the show saved for this fixture, as the last command said. */
+  savedName: string | null
+  savedId: string | null
   variant: string | null
   device: BleDevice | null
+  /** The system's Bluetooth id of `device`, when the operator picked it in this window; else null. */
+  address: string | null
+  /** Bound without a click on the strength of its name alone (see lookUpGranted). */
+  nameOnly: boolean
+  /** The engine's blackout, as the last command said. */
+  blackout: boolean
   char: BleCharacteristic | null
   queue: LightWriteQueue | null
   connection: BleConnection
@@ -117,6 +148,10 @@ export class BleBridge {
   private chooser: ChooserView | null = null
   /** The request id already answered by a re-select auto-pick (so it is answered once). */
   private autoPicked: number | null = null
+  /** The id answered to the pending chooser request (by the operator or the re-select auto-pick). */
+  private picked: string | null = null
+  /** Web Bluetooth device.id -> the system's Bluetooth id, for devices picked in this window. */
+  private readonly addresses = new Map<string, string>()
   private snapshot: BridgeSnapshot
   private readonly listeners = new Set<() => void>()
   private unsubscribe: Array<() => void> = []
@@ -138,6 +173,7 @@ export class BleBridge {
 
   start(): void {
     this.unsubscribe.push(this.api.on('ble.command', (cmd) => this.onCommand(cmd)))
+    this.unsubscribe.push(this.api.on('ble.fixtures', (roster) => this.onRoster(roster)))
     this.unsubscribe.push(this.api.on('ble.devices', (list) => this.onDevices(list)))
     const bt = this.bluetooth
     if (bt?.addEventListener && bt.removeEventListener) {
@@ -199,25 +235,29 @@ export class BleBridge {
   }
 
   /** Ask the operator to choose a device for a fixture. Call from a click handler (user gesture). */
-  choose(fixtureId: string): Promise<string | null> {
-    return this.request(fixtureId, null)
+  choose(fixtureId: string): Promise<ChosenDevice | null> {
+    return this.request(fixtureId, null, null)
   }
 
   /**
-   * One-click re-select of the fixture's saved device after a reload or restart: the scan only
-   * looks for that name and the first match is picked without a second click. Call from a click
-   * handler (user gesture). Falls back to the full chooser when there is no saved name.
+   * Re-select the fixture's saved device after a reload or restart: the scan only looks for that
+   * name. When the show saved the unit's Bluetooth id, that unit is picked without a second click
+   * once the scan finds it, in whatever order units are found. With only a name saved the
+   * operator picks from the list: the first unit found with that name may be the wrong one. Call
+   * from a click handler (user gesture). Falls back to the full chooser when there is no saved name.
    */
-  reselect(fixtureId: string): Promise<string | null> {
-    const name = this.lights.get(fixtureId)?.deviceName ?? null
-    return this.request(fixtureId, name)
+  reselect(fixtureId: string): Promise<ChosenDevice | null> {
+    const light = this.lights.get(fixtureId)
+    const name = light?.deviceName ?? null
+    return this.request(fixtureId, name, name === null ? null : (light?.savedId ?? null))
   }
 
-  private async request(fixtureId: string, preselect: string | null): Promise<string | null> {
+  private async request(fixtureId: string, preselect: string | null, preselectId: string | null): Promise<ChosenDevice | null> {
     const bt = this.bluetooth
     if (bt === null) throw new Error(NOT_SUPPORTED_MESSAGE)
     const light = this.light(fixtureId)
-    this.chooser = { fixtureId, requestId: null, devices: [], preselect }
+    this.chooser = { fixtureId, requestId: null, devices: [], preselect, preselectId }
+    this.picked = null
     this.notify()
     // Re-check availability every time (an adapter may have appeared since start). requestDevice()
     // runs straight away inside the operator's click unless no adapter was seen; then it waits for
@@ -252,14 +292,23 @@ export class BleBridge {
       throw new Error(`Could not choose a Bluetooth device: ${text}`, { cause: err })
     }
     if (this.chooser?.fixtureId === fixtureId) this.chooser = null
-    this.bind(light, device)
-    return device.name ?? null
+    const address = this.picked ?? this.addresses.get(device.id) ?? null
+    this.picked = null
+    // The fixture left the show (or the bridge stopped) while the chooser was open: bind nothing.
+    if (this.stopped || this.lights.get(fixtureId) !== light) {
+      this.notify()
+      return null
+    }
+    if (address !== null) this.addresses.set(device.id, address)
+    this.bind(light, device, address)
+    return { deviceName: device.name ?? null, deviceId: address }
   }
 
   /** The operator picked from the chooser list (null = cancel). */
   pick(deviceId: string | null): void {
     const c = this.chooser
     if (c === null || c.requestId === null) return
+    this.picked = deviceId
     this.api.send('ble.chooseDevice', { requestId: c.requestId, deviceId })
   }
 
@@ -273,28 +322,37 @@ export class BleBridge {
     void this.connect(light)
   }
 
-  /** Drop the device bound to a fixture and disconnect. */
+  /**
+   * Drop the device bound to a fixture (or the saved one waiting to be re-selected) and disconnect.
+   * The show still holds the saved device until the caller clears it there (the panel's
+   * onDeviceForgotten); until that edit comes back, commands with the old saved device are ignored.
+   */
   forget(fixtureId: string): void {
     const light = this.lights.get(fixtureId)
     if (!light) return
-    this.teardown(light, true)
-    light.device = null
-    light.lookedUp = light.deviceName
+    this.unbind(light)
+    light.deviceName = null
+    light.lookedUp = null
     light.needsReselect = false
     this.setState(light, 'disconnected', NO_DEVICE)
+    this.notify()
   }
 
-  /** Full white for a moment, then back to the cue state. */
-  testFlash(fixtureId: string): void {
+  /**
+   * Full white for a moment, then back to the cue state. Returns why nothing was flashed, null
+   * when the flash was queued. Never lights a fixture while blackout is on.
+   */
+  testFlash(fixtureId: string): string | null {
     const light = this.lights.get(fixtureId)
-    if (!light?.queue) return
+    if (!light?.queue) return 'This light is not connected.'
+    if (light.blackout) return BLACKOUT_FLASH_MESSAGE
     const profile = this.profile(light)
     try {
       light.queue.submit(encodeSetting({ power: true, mode: 'cct', brightness: 100, cctK: WHITE_K }, profile))
       light.lastPower = true
     } catch (err) {
       this.setState(light, 'error', message(err))
-      return
+      return message(err)
     }
     this.clock.clearTimeout(light.flashTimer)
     light.flashTimer = this.clock.setTimeout(() => {
@@ -302,6 +360,7 @@ export class BleBridge {
       light.lastPower = null
       this.apply(light)
     }, TEST_FLASH_MS)
+    return null
   }
 
   // ---------- internals ----------
@@ -312,8 +371,13 @@ export class BleBridge {
       light = {
         fixtureId,
         deviceName: null,
+        savedName: null,
+        savedId: null,
         variant: null,
         device: null,
+        address: null,
+        nameOnly: false,
+        blackout: false,
         char: null,
         queue: null,
         connection: 'disconnected',
@@ -348,13 +412,39 @@ export class BleBridge {
     if (this.stopped || cmd.driver !== 'neewer' || typeof cmd.fixtureId !== 'string') return
     const light = this.light(cmd.fixtureId)
     light.variant = cmd.variant
-    if (cmd.deviceName !== light.deviceName && light.device === null) {
-      light.deviceName = cmd.deviceName
-      light.lookedUp = null
-      if (light.needsReselect) {
-        light.needsReselect = false
-        this.setState(light, 'disconnected', NO_DEVICE)
+    const deviceName = typeof cmd.deviceName === 'string' ? cmd.deviceName : null
+    const deviceId = typeof cmd.deviceId === 'string' ? cmd.deviceId : null
+    // Only a CHANGE of the saved unit is acted on. A command that repeats the old one says nothing
+    // new: it can be on its way while the operator's Choose or Forget is still being saved.
+    if (deviceName !== light.savedName || deviceId !== light.savedId) {
+      light.savedName = deviceName
+      light.savedId = deviceId
+      // The show now names another unit for this fixture (another show with the same fixture id,
+      // or an edited patch): the bound one must not get this fixture's cues any more.
+      if (light.device !== null && !this.boundIsSaved(light)) this.unbind(light)
+      if (light.device === null) {
+        light.deviceName = deviceName
+        light.lookedUp = null
+        if (light.needsReselect || light.connection !== 'disconnected') {
+          light.needsReselect = false
+          this.setState(light, 'disconnected', NO_DEVICE)
+        }
       }
+      // A second fixture turns out to be saved under a name that another light was bound on
+      // alone: that name no longer says which unit is whose, so the operator picks.
+      for (const other of this.lights.values()) {
+        if (other === light || !other.nameOnly || deviceName === null || other.device?.name !== deviceName) continue
+        this.unbind(other)
+        other.lookedUp = null
+        void this.lookUpGranted(other)
+      }
+    }
+    light.blackout = cmd.blackout === true
+    if (light.blackout && light.flashTimer !== null) {
+      // Blackout during a test flash: end the flash now; apply() below writes the dark state.
+      this.clock.clearTimeout(light.flashTimer)
+      light.flashTimer = null
+      light.lastPower = null
     }
     light.latest = cmd.state
     if (light.device === null) {
@@ -372,12 +462,15 @@ export class BleBridge {
    */
   private async lookUpGranted(light: Light): Promise<void> {
     const name = light.deviceName
+    const savedId = light.savedId
     if (name === null || light.lookedUp === name) return
     light.lookedUp = name
+    const current = () => this.lights.get(light.fixtureId) === light && light.device === null && !this.stopped && light.deviceName === name && light.savedId === savedId
     const needsReselect = (why: string | null) => {
-      if (light.device !== null || this.stopped || light.deviceName !== name) return
+      if (!current()) return
       light.needsReselect = true
-      this.setState(light, 'disconnected', why === null ? needsReselectMessage(name) : `${needsReselectMessage(name)} (${why})`)
+      const text = savedId === null ? needsPickingMessage(name) : needsReselectMessage(name)
+      this.setState(light, 'disconnected', why === null ? text : `${text} (${why})`)
     }
     if (!this.bluetooth?.getDevices) {
       needsReselect(null)
@@ -385,12 +478,70 @@ export class BleBridge {
     }
     try {
       const devices = await withTimeout(this.bluetooth.getDevices(), 5_000, this.clock, 'Looking up Bluetooth devices')
-      const match = devices.find((d) => d.name === name)
-      if (match && light.device === null && !this.stopped) this.bind(light, match)
-      else needsReselect(null)
+      if (!current()) return
+      // A unit another fixture already drives is never given to a second fixture on its own.
+      const free = devices.filter((d) => d.name === name && ![...this.lights.values()].some((l) => l !== light && l.device === d))
+      let match: BleDevice | undefined
+      if (savedId !== null) {
+        // The saved id decides, whatever order the devices come in.
+        match = free.find((d) => this.addresses.get(d.id) === savedId)
+      } else if (free.length === 1 && !this.nameIsShared(light, name)) {
+        // Only a name is saved: good enough only while nothing else here could be meant by it.
+        match = free[0]
+      }
+      if (match) {
+        this.bind(light, match, this.addresses.get(match.id) ?? null)
+        light.nameOnly = savedId === null
+      } else needsReselect(null)
     } catch (err) {
       needsReselect(message(err))
     }
+  }
+
+  /** Another Bluetooth fixture of the show is saved under (or bound to) the same name. */
+  private nameIsShared(light: Light, name: string): boolean {
+    for (const other of this.lights.values()) {
+      if (other !== light && (other.savedName === name || other.deviceName === name || other.device?.name === name)) return true
+    }
+    return false
+  }
+
+  /** Whether the bound device is the unit the show saved: by id when the show saved one, else by name. */
+  private boundIsSaved(light: Light): boolean {
+    // A saved id that cannot be checked against this device (bound on its name alone) is not a match.
+    if (light.savedId !== null) return light.savedId === light.address
+    return light.savedName !== null && light.savedName === (light.device?.name ?? light.deviceName)
+  }
+
+  /** Disconnect and drop the bound device; the light keeps its fixture, state and saved names. */
+  private unbind(light: Light): void {
+    this.teardown(light, true)
+    light.device = null
+    light.address = null
+    light.nameOnly = false
+  }
+
+  /** `ble.fixtures`: disconnect and forget the light of every fixture that is not in the show any more. */
+  private onRoster(roster: BleFixtureRoster): void {
+    if (this.stopped || !Array.isArray(roster?.fixtureIds)) return
+    const ids = new Set(roster.fixtureIds.filter((id): id is string => typeof id === 'string'))
+    let retired = false
+    for (const [id, light] of [...this.lights]) {
+      if (ids.has(id)) continue
+      // Timers (reconnect, write retry, test flash) and the link go; a connect or a lookup still
+      // in flight sees the light is gone and lets go of its device.
+      this.unbind(light)
+      this.lights.delete(id)
+      retired = true
+    }
+    const c = this.chooser
+    if (c !== null && !ids.has(c.fixtureId)) {
+      if (c.requestId !== null) this.api.send('ble.chooseDevice', { requestId: c.requestId, deviceId: null })
+      this.picked = null
+      this.chooser = null
+      retired = true
+    }
+    if (retired) this.notify()
   }
 
   private onDevices(list: BleDeviceList): void {
@@ -407,26 +558,40 @@ export class BleBridge {
       return
     }
     const preselect = this.chooser?.preselect ?? null
+    const preselectId = this.chooser?.preselectId ?? null
+    const sameName = (name: string) => list.devices.filter((d) => d.deviceName === name).length > 1
     const devices = list.devices
-      .map((d) => ({ ...d, neewer: isNeewerLight(d.deviceName) }))
+      .map((d) => ({
+        ...d,
+        // Units that share a name are told apart by the end of their id.
+        label: sameName(d.deviceName) ? `${d.deviceName} (…${d.deviceId.slice(-5)})` : d.deviceName,
+        neewer: isNeewerLight(d.deviceName),
+      }))
       .sort(
         (a, b) =>
+          Number(b.deviceId === preselectId) - Number(a.deviceId === preselectId) ||
           Number(b.deviceName === preselect) - Number(a.deviceName === preselect) ||
           Number(b.neewer) - Number(a.neewer) ||
-          a.deviceName.localeCompare(b.deviceName),
+          a.deviceName.localeCompare(b.deviceName) ||
+          a.deviceId.localeCompare(b.deviceId),
       )
-    this.chooser = { fixtureId, requestId: list.requestId, devices, preselect }
+    this.chooser = { fixtureId, requestId: list.requestId, devices, preselect, preselectId }
     this.notify()
-    const match = preselect === null ? undefined : devices.find((d) => d.deviceName === preselect)
+    // Picked without a click only on the saved id. A name alone never picks: the first unit found
+    // with that name is whichever advertised first, not necessarily this fixture's.
+    const match = preselectId === null ? undefined : devices.find((d) => d.deviceId === preselectId)
     if (match && this.autoPicked !== list.requestId) {
       this.autoPicked = list.requestId
+      this.picked = match.deviceId
       this.api.send('ble.chooseDevice', { requestId: list.requestId, deviceId: match.deviceId })
     }
   }
 
-  private bind(light: Light, device: BleDevice): void {
+  private bind(light: Light, device: BleDevice, address: string | null): void {
     this.teardown(light, true)
     light.device = device
+    light.address = address
+    light.nameOnly = false
     light.deviceName = device.name ?? light.deviceName
     light.needsReselect = false
     light.wanted = true

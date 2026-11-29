@@ -1,9 +1,11 @@
 // Main side of the Bluetooth bridge: sends the state of each `kind: 'ble'` fixture to the control
 // window as `ble.command` when it changes, and keeps the connection state the bridge reports with
 // `ble.state`. The bridge rate-limits and coalesces per light; this side only drops repeats.
+// It also tells the bridge which Bluetooth fixtures the show has (`ble.fixtures`), so a light of a
+// fixture that left the show (removed, or another show was opened) is disconnected over there.
 
 import type { FixtureState } from '../../shared/engine'
-import type { BleCommand, BleConnection, LightingFrame } from '../../shared/ipc'
+import type { BleCommand, BleConnection, BleFixtureRoster, LightingFrame } from '../../shared/ipc'
 import type { Show } from '../../shared/schema'
 import type { BleSink } from './service'
 
@@ -23,19 +25,40 @@ export function bleStateKey(s: FixtureState): string {
 export class BleCommandSender implements BleSink {
   private readonly lastKey = new Map<string, string>()
   private readonly state = new Map<string, { connection: BleConnection; message: string | null }>()
+  /** The roster the control window was last told, null when it has to be sent (again). */
+  private lastRoster: string | null = null
 
-  /** `send` delivers to the control window and returns false when there is none (nothing is remembered then). */
-  constructor(private readonly send: (cmd: BleCommand) => boolean) {}
+  /**
+   * `send` and `sendRoster` deliver to the control window and return false when there is none
+   * (nothing is remembered then, so it is sent again once there is one).
+   */
+  constructor(
+    private readonly send: (cmd: BleCommand) => boolean,
+    private readonly sendRoster: (roster: BleFixtureRoster) => boolean = () => true,
+  ) {}
 
-  update(show: Show, states: ReadonlyMap<string, FixtureState>): void {
+  update(show: Show, states: ReadonlyMap<string, FixtureState>, blackout = false): void {
     const seen = new Set<string>()
+    for (const fixture of show.lighting.fixtures) if (fixture.kind === 'ble') seen.add(fixture.id)
+    // The roster goes first: the bridge drops the lights of fixtures that left the show before it
+    // gets commands for the ones that are in it.
+    const roster = JSON.stringify([...seen])
+    if (roster !== this.lastRoster && this.sendRoster({ fixtureIds: [...seen] })) this.lastRoster = roster
     for (const fixture of show.lighting.fixtures) {
       if (fixture.kind !== 'ble') continue
-      seen.add(fixture.id)
       const s = states.get(fixture.id) ?? DARK
-      const key = `${fixture.deviceName ?? ''}|${fixture.variant ?? ''}|${bleStateKey(s)}`
+      // JSON keeps the saved identity unambiguous whatever characters a name holds.
+      const key = `${JSON.stringify([fixture.deviceName, fixture.deviceId, fixture.variant, blackout])}|${bleStateKey(s)}`
       if (this.lastKey.get(fixture.id) === key) continue
-      const delivered = this.send({ fixtureId: fixture.id, driver: fixture.driver, deviceName: fixture.deviceName, variant: fixture.variant, state: { ...s } })
+      const delivered = this.send({
+        fixtureId: fixture.id,
+        driver: fixture.driver,
+        deviceName: fixture.deviceName,
+        deviceId: fixture.deviceId,
+        variant: fixture.variant,
+        state: { ...s },
+        blackout,
+      })
       if (delivered) this.lastKey.set(fixture.id, key)
     }
     for (const id of [...this.lastKey.keys()]) if (!seen.has(id)) this.lastKey.delete(id)
@@ -52,6 +75,12 @@ export class BleCommandSender implements BleSink {
   resetAll(): void {
     this.lastKey.clear()
     this.state.clear()
+    this.lastRoster = null
+  }
+
+  /** What the bridge last reported for a fixture, null when it has reported nothing. */
+  connection(fixtureId: string): BleConnection | null {
+    return this.state.get(fixtureId)?.connection ?? null
   }
 
   connections(): LightingFrame['ble'] {

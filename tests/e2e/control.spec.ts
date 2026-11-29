@@ -794,7 +794,9 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   // Fixtures: Identify completes; a deliberate overlap shows once on each fixture, by name.
   await page.getByTestId('setup-tab-fixtures').click()
   await page.locator('[data-fixture-id="fx-back"]').getByTestId('identify').click()
-  await expect(page.locator('[data-fixture-id="fx-back"]').getByTestId('identify-result')).toHaveText('Identify: flashing at full for 3 s.')
+  await expect(page.locator('[data-fixture-id="fx-back"]').getByTestId('identify-result')).toHaveText(
+    'Identify requested. Sent to output "Art-Net universe 0": flash at full for 3 s. Nothing confirms that the light received it.',
+  )
   const address = page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address')
   await address.fill('1')
   await address.press('Enter')
