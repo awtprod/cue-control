@@ -27,9 +27,14 @@ async function launch(showPath: string): Promise<Page> {
   await sizeControl(1440, 900)
   // The resize lands asynchronously: wait for the page to have it, so later clicks and drags are
   // aimed at the final layout (a drag measured before it can miss its drop target).
-  // (Compared with the size main applied: a small screen may clamp the window.)
-  const applied = await launched.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('/renderer/control/'))?.getContentSize() ?? [0, 0])
-  await expect.poll(() => page.evaluate(() => [window.innerWidth, window.innerHeight]), { timeout: 10_000 }).toEqual(applied)
+  // (Compared with the window's size as it is now: a small screen clamps it, on macOS a moment later.)
+  await expect
+    .poll(async () => {
+      const win = await launched.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('/renderer/control/'))?.getContentSize() ?? [0, 0])
+      const inner = await page.evaluate(() => [window.innerWidth, window.innerHeight])
+      return inner[0] === win[0] && inner[1] === win[1]
+    }, { timeout: 10_000, message: 'the page has the window size' })
+    .toBe(true)
   await expect(page.getByTestId('show-name')).toBeVisible()
   // The audio window and the show's output windows open just after the control window. Wait for
   // them: a window appearing while a drag is starting makes Chromium drop the drag (a row dragged
@@ -967,6 +972,10 @@ test('a rejected and unsaved show asks one question when closing (item 9)', asyn
 
 test('while cues run, File > New Show and closing ask the running-show question; with refused, unsaved edits it is still one question', async () => {
   const showPath = tempDemo()
+  // House music loops here, so it is still running however long the steps below take.
+  const looped = JSON.parse(readFileSync(showPath, 'utf8')) as { scenes: Array<{ cues: Array<{ id: string; loop?: boolean }> }> }
+  for (const sc of looped.scenes) for (const q of sc.cues) if (q.id === 'cue-house-music') q.loop = true
+  writeFileSync(showPath, JSON.stringify(looped, null, 2))
   const before = readFileSync(showPath, 'utf8')
   const page = await launch(showPath)
   const a = app as ElectronApplication
