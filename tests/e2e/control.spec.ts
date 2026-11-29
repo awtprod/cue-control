@@ -31,6 +31,21 @@ async function launch(showPath: string): Promise<Page> {
   const applied = await launched.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('/renderer/control/'))?.getContentSize() ?? [0, 0])
   await expect.poll(() => page.evaluate(() => [window.innerWidth, window.innerHeight]), { timeout: 10_000 }).toEqual(applied)
   await expect(page.getByTestId('show-name')).toBeVisible()
+  // The audio window and the show's output windows open just after the control window. Wait for
+  // them: a window appearing while a drag is starting makes Chromium drop the drag (a row dragged
+  // within the first second after launch never moved).
+  const outputs = await page.evaluate(async () => (await (window as unknown as { cue: { invoke(c: 'show.get'): Promise<{ show: { videoOutputs: unknown[] } }> } }).cue.invoke('show.get')).show.videoOutputs.length)
+  await expect
+    .poll(
+      () =>
+        launched.evaluate(({ BrowserWindow }) => {
+          const open = BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed() && !w.webContents.isLoading())
+          const urls = open.map((w) => w.webContents.getURL())
+          return [urls.some((u) => u.includes('/renderer/audio/')), urls.filter((u) => u.includes('/renderer/output/')).length]
+        }),
+      { timeout: 15_000, message: 'audio and output windows open' },
+    )
+    .toEqual([true, outputs])
   return page
 }
 
@@ -299,11 +314,6 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
 test('moves cues between scenes by dragging, copies and pastes, and opens setup and the monitor gracefully', async () => {
   const page = await launch(tempDemo())
   await selectScene(page, 'Act One')
-  // Select it first: dragging an unselected row selects it at dragstart, which opens the inspector
-  // and moves the layout after Playwright has measured the drop target (it moves in one jump; a
-  // hand on the mouse would follow).
-  await row(page, 'Door chime').click()
-  await expect(page.getByTestId('cue-name-input')).toHaveValue('Door chime')
   await row(page, 'Door chime').dragTo(scene(page, 'Curtain call'))
   await expect(rows(page)).toHaveCount(4)
   await expect(scene(page, 'Curtain call').getByTestId('scene-count')).toHaveText('4 cues')
