@@ -6,6 +6,7 @@
 // Then save, relaunch with --show, and run it again.
 // Only the native open/save dialogs are replaced (in main); probing, playback and output are real.
 
+import { spawnSync } from 'node:child_process'
 import { createSocket, type Socket } from 'node:dgram'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -89,9 +90,16 @@ async function kill(): Promise<void> {
   const a = app
   app = undefined
   if (!a) return
-  const exited = new Promise<void>((done) => a.process().once('exit', () => done()))
-  a.process().kill('SIGKILL')
-  await exited
+  const proc = a.process()
+  // 'close' (not 'exit'): Playwright waits for the process's pipes to close, and on Windows the
+  // renderer, GPU and utility processes keep them (and files in the profile) open after the main
+  // process dies. Kill the whole tree there, as Playwright itself does.
+  const closed = new Promise<void>((done) => proc.once('close', () => done()))
+  if (proc.exitCode === null && proc.signalCode === null) {
+    if (process.platform === 'win32' && proc.pid !== undefined) spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true })
+    else proc.kill('SIGKILL')
+  }
+  await Promise.race([closed, new Promise<void>((r) => setTimeout(r, 15_000))])
 }
 
 test.afterEach(kill)
