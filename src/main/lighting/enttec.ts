@@ -85,18 +85,17 @@ export const listRealSerial: SerialLister = () => listSerialPorts(() => SerialPo
 
 /**
  * The port to open for an output that saved its interface's serial number: the one port that
- * reports it. Clone interfaces can share a serial number; then the saved port name decides, and
- * if it is not among them nothing is opened. Throws, in words for the operator, when the saved
+ * reports it. Clone interfaces can share a serial number; when several matches exist, nothing is opened. Throws, in words for the operator, when the saved
  * interface is not connected.
  */
 export function portForSerial(ports: readonly SerialPortInfo[], serialNumber: string, savedPath: string): string {
   // Without case: Windows reports USB serial numbers in upper case, other systems as the device has them.
   const wanted = serialNumber.toLowerCase()
   const matches = ports.filter((p) => p.serialNumber?.toLowerCase() === wanted)
-  const only = matches.length === 1 ? matches[0] : matches.find((p) => p.path === savedPath)
+  const only = matches.length === 1 ? matches[0] : undefined
   if (only !== undefined) return only.path
   if (matches.length > 1) {
-    throw new Error(`${matches.length} connected USB interfaces report serial number ${serialNumber} and none is on ${savedPath}. Choose the port again in Setup.`)
+    throw new Error(`${matches.length} connected USB interfaces report serial number ${serialNumber} and cannot be distinguished. Disconnect the duplicate or explicitly configure a port path in Setup.`)
   }
   const there = ports.find((p) => p.path === savedPath)
   throw new Error(

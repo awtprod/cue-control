@@ -597,7 +597,7 @@ output -> send. Drivers:
   that serial number (compared without case), opens that port even when its name changed, and
   fails with a health error when it is not connected or the port list cannot be read; it never
   falls back to the saved name. When several connected interfaces report the same serial number
-  (clones do), the saved port name decides. Without a saved serial number (older files, typed
+  (clones do), the output reports the ambiguity and stays closed. Without a saved serial number (older files, typed
   ports, interfaces that report none) the port name is all there is, as before.
 - **Bluetooth (Neewer)**: main sends changed fixture states to the control window's BLE bridge,
   which writes GATT over Web Bluetooth. Rate-limited per light with newest-wins coalescing.
@@ -656,8 +656,7 @@ click; nothing survives an app restart. Otherwise a fixture with a saved `device
 that name only.
 
 Lights that share a name: a pick in the chooser saves the unit's `deviceId` (the id Electron's
-`select-bluetooth-device` lists: the Bluetooth address on Windows and Linux, a per-computer id on
-macOS) next to its name. Re-select answers the chooser on its own only for the unit with the saved
+`select-bluetooth-device` lists) next to its name. Re-select answers the chooser on its own only for the unit with the saved
 id, in whatever order the scan finds units. With only a name saved (older files) nothing is picked
 for the operator; the list marks same-named units with the end of their id. `getDevices()` restores
 a light without a click only by the saved id (known for units picked in this run), or, with no id

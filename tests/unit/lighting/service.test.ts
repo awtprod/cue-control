@@ -104,11 +104,13 @@ describe('LightingService', () => {
   it('panic sends a blackout frame immediately (and to bluetooth) and cancels identify', async () => {
     const h = await setup()
     h.service.frame(0)
+    h.setStates(new Map([['dim', lit(1)]]))
+    h.service.frame(5)
     h.service.identify('dim', 10)
     h.service.blackout(12)
     const last = h.sent.get('a')?.at(-1) as Uint8Array
     expect([...last.subarray(0, 4)]).toEqual([0, 0, 0, 0])
-    expect(h.bleCommands.at(-1)?.state.intensity).toBe(0)
+    expect(h.bleCommands.at(-1)).toMatchObject({ blackout: true, state: { intensity: 0 } })
     expect(h.frames.at(-1)?.timeMs).toBe(12) // pushed to subscribers at once, not at the next 10 Hz slot
     h.setStates(new Map())
     h.service.frame(20)

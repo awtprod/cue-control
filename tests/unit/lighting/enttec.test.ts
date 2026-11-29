@@ -290,8 +290,8 @@ describe('which dongle: the saved serial number decides, not the port name (revi
     expect(opened).toEqual([])
   })
 
-  it('clones that share a serial number: the saved port name decides, and without it nothing is opened', () => {
-    expect(portForSerial([port(OTHER, 'A50285BI'), port(PATH, 'A50285BI')], 'A50285BI', PATH)).toBe(PATH)
+  it('clones that share a serial number: even the saved port name cannot identify the unit', () => {
+    expect(() => portForSerial([port(OTHER, 'A50285BI'), port(PATH, 'A50285BI')], 'A50285BI', PATH)).toThrow(/cannot be distinguished/)
     // Windows reports the same serial number in upper case: still the same interface.
     expect(portForSerial([port(PATH, 'OTHER'), port(OTHER, 'AB12CD')], 'ab12cd', PATH)).toBe(OTHER)
     expect(() => portForSerial([port(OTHER, 'A50285BI'), port('/dev/ttyACM-third', 'A50285BI')], 'A50285BI', PATH)).toThrow(/2 connected USB interfaces report serial number A50285BI/)

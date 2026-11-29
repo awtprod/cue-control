@@ -80,7 +80,8 @@ export class LightingService {
     const mixed = this.deps.engine.lightFrame(nowMs)
     const dark = new Map<string, FixtureState>()
     for (const [id, s] of mixed) dark.set(id, { ...s, intensity: 0 })
-    this.output(dark, nowMs, true, this.deps.engine.status().blackout)
+    // Force the bridge to cancel local test flashes even when the last cue was already dark.
+    this.output(dark, nowMs, true, true)
   }
 
   /**
