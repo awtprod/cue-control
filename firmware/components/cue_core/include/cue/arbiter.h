@@ -69,11 +69,12 @@ void cue_arb_init(cue_arbiter_t *a);
 void cue_arb_usb_frame(cue_arbiter_t *a, const uint8_t *slots, size_t n, uint64_t now_ms);
 
 /*
- * Offers a network frame. `seq` is the sACN sequence number, or -1 when the
- * protocol has none in use. Returns true if the frame was accepted (the source
- * holds, or has just taken, the network slot). A frame from the slot holder
- * whose sequence number is out of order (see sacn_sequence_is_newer) is
- * rejected but does not refresh the holder.
+ * Offers a network frame. `seq` is the packet's sequence number (sACN 0..255;
+ * Art-Net 1..255, where 0 means the sender does not sequence), or -1 for no
+ * sequence. Returns true if the frame was accepted (the source holds, or has
+ * just taken, the network slot). A frame from the slot holder whose sequence
+ * number is out of order (see sacn_sequence_is_newer and
+ * artnet_sequence_is_newer) is rejected and does not refresh the holder.
  */
 bool cue_arb_net_frame(cue_arbiter_t *a, const cue_src_id_t *src, const uint8_t *slots, size_t n, int seq,
                        uint64_t now_ms);

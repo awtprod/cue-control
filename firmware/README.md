@@ -221,7 +221,11 @@ One universe, three possible sources. The rules, implemented in
 
 sACN packets from the holder whose sequence number is a duplicate or up to
 19 behind the previous one are dropped (E1.31 §6.7.2). Preview-data packets
-are ignored. Art-Net sequence numbers are not used.
+are ignored. Art-Net packets from the holder that arrive 1 to 19 behind the
+previous sequence number (which runs 1–255 and wraps to 1) are dropped the
+same way, so a late packet cannot bring back an older look. Art-Net sequence 0
+means the sender does not sequence its packets; those are always accepted.
+A dropped packet does not count as activity from the holder.
 
 ## Network
 
