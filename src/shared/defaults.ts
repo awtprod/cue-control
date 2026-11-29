@@ -51,8 +51,8 @@ export function createSacnOutput(name = 'sACN'): Extract<DmxOutput, { kind: 'sac
   return { id: newId(), name, kind: 'sacn', enabled: false, universe: 1, host: null, priority: 100, interfaceAddress: null }
 }
 
-export function createEnttecOutput(portPath: string, name = 'USB DMX'): Extract<DmxOutput, { kind: 'enttec-pro' }> {
-  return { id: newId(), name, kind: 'enttec-pro', enabled: false, portPath }
+export function createEnttecOutput(portPath: string, name = 'USB DMX', serialNumber: string | null = null): Extract<DmxOutput, { kind: 'enttec-pro' }> {
+  return { id: newId(), name, kind: 'enttec-pro', enabled: false, portPath, serialNumber }
 }
 
 export function createScene(name = 'Scene 1'): Scene {

@@ -6,13 +6,20 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, wri
 import { randomInt } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
+import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 
 import type { CueApi } from '../../src/shared/ipc'
 
 const root = join(__dirname, '../..')
 /** window.cue as the preload exposes it (the renderer's global typing is not part of the test build). */
-type CueWindow = Window & { cue: CueApi; __frames: number; __lastUniverse?: number[] }
+type CueWindow = Window & {
+  cue: CueApi
+  __frames: number
+  __lastUniverse?: number[]
+  __ble: Array<{ fixtureId: string; deviceName: string | null; deviceId: string | null; blackout: boolean; intensity: number }>
+  __rosters: string[][]
+  __usbError?: string | null
+}
 let app: ElectronApplication | undefined
 let socket: Socket | undefined
 let noise: Socket | undefined
@@ -242,4 +249,169 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
     join(root, 'artifacts/lighting-e2e.json'),
     JSON.stringify({ listenOn, universe, foreignPacketsIgnored: foreign, mediaWindowsReadyMs, idlePacketsPerSecond: idle.length, riseMs, intermediateSteps: intermediate.length, panicToDarkMs: dark.at - panicAt }, null, 2),
   )
+})
+
+// Review findings 1, 4, 11, 16 and 17 on the live path: the built app, real IPC, the real Setup
+// dialog, a UDP listener for what actually leaves the computer. No light or dongle is involved:
+// the Bluetooth fixture has no device and the USB output names an interface that does not exist.
+test('blackout holds against Identify; Identify says what it did; Forget clears the saved light; a removed fixture is retired', async () => {
+  dir = realpathSync(mkdtempSync(join(tmpdir(), 'cue-lighting-e2e-')))
+  cpSync(join(root, 'examples'), dir, { recursive: true })
+  const showPath = join(dir, 'demo.cueshow')
+  const show = JSON.parse(readFileSync(showPath, 'utf8')) as {
+    lighting: {
+      outputs: Array<Record<string, unknown>>
+      fixtures: Array<Record<string, unknown>>
+    }
+  }
+  const output = show.lighting.outputs.find((o) => o['kind'] === 'artnet')
+  if (!output) throw new Error('demo show has no Art-Net output')
+  const universe = 1 + randomInt(32_767)
+  const listenOn = await bindUnique(6454)
+  Object.assign(output, { host: listenOn, enabled: true, universe, interfaceAddress: '127.0.0.1' })
+  // A USB output locked to an interface that is not connected (finding 11): it must never open.
+  show.lighting.outputs.push({ id: 'usb-e2e', name: 'USB', kind: 'enttec-pro', enabled: true, portPath: process.platform === 'win32' ? 'COM250' : '/dev/cue-e2e-missing', serialNumber: 'CUE-E2E-NONE' })
+  // The Bluetooth fixture as an older show file has it: a saved name and no `deviceId` key.
+  const key = show.lighting.fixtures.find((f) => f['id'] === 'fx-key')
+  if (!key) throw new Error('demo show has no Bluetooth fixture')
+  key['deviceName'] = 'NW-OLD-SHOW'
+  delete key['deviceId']
+  writeFileSync(showPath, JSON.stringify(show, null, 2))
+
+  const packets: Packet[] = []
+  socket?.on('message', (msg) => {
+    if (msg.length < 18 || msg.toString('latin1', 0, 8) !== 'Art-Net\0' || msg[8] !== 0x00 || msg[9] !== 0x50) return
+    if (((msg[14] as number) | ((msg[15] as number) << 8)) !== universe) return
+    packets.push({ at: performance.now(), seq: msg[12] as number, portAddress: universe, data: msg.subarray(18) })
+  })
+
+  app = await electron.launch({
+    args: isolatedLaunchArgs(join(dir, 'profile'), '--show', showPath),
+    cwd: root,
+    env: { ...process.env, ELECTRON_ENABLE_LOGGING: '1' },
+  })
+  const launched = app
+  await expect.poll(() => launched.windows().some((w) => w.url().includes('/renderer/control/')), { timeout: 15_000 }).toBe(true)
+  const page = launched.windows().find((w) => w.url().includes('/renderer/control/')) as Page
+  await page.waitForFunction(() => typeof (window as unknown as Partial<CueWindow>).cue?.invoke === 'function')
+  await expect(page.getByTestId('show-name')).toBeVisible()
+  await page.evaluate(() => {
+    const w = window as unknown as CueWindow
+    w.__ble = []
+    w.__rosters = []
+    w.cue.on('ble.command', (c) => w.__ble.push({ fixtureId: c.fixtureId, deviceName: c.deviceName, deviceId: c.deviceId, blackout: c.blackout, intensity: c.state.intensity }))
+    w.cue.on('ble.fixtures', (r) => w.__rosters.push(r.fixtureIds))
+    w.cue.on('lighting.frame', (f) => (w.__usbError = f.outputs['usb-e2e']?.error ?? null))
+    return w.cue.invoke('lighting.subscribeFrames', { on: true })
+  })
+  const invoke = <C extends 'lighting.identify' | 'transport.setBlackout' | 'show.get' | 'show.save'>(channel: C, payload?: unknown) =>
+    page.evaluate(([c, p]) => (window as unknown as { cue: { invoke(c: string, p?: unknown): Promise<unknown> } }).cue.invoke(c as string, p), [channel, payload] as const)
+  const ch1 = () => packets.at(-1)?.data[0]
+  await expect.poll(() => packets.length, { timeout: 10_000 }).toBeGreaterThan(5)
+  expect(ch1()).toBe(0)
+
+  // ---- finding 1: Identify, then Blackout. The flash stops and stays stopped for its whole 3 s.
+  expect(await invoke('lighting.identify', { fixtureId: 'fx-front-l' })).toEqual({
+    ok: true,
+    message: 'Sent to output "Art-Net universe 0": flash at full for 3 s. Nothing confirms that the light received it.',
+  })
+  await expect.poll(ch1, { timeout: 2_000 }).toBe(255)
+  const blackoutAt = performance.now()
+  await invoke('transport.setBlackout', { on: true })
+  await expect.poll(ch1, { timeout: 2_000 }).toBe(0)
+  const firstDark = packets.findIndex((p) => p.at >= blackoutAt && p.data[0] === 0)
+  expect((packets[firstDark] as Packet).at - blackoutAt).toBeLessThan(250)
+  await page.waitForTimeout(3_300)
+  const underBlackout = packets.slice(firstDark)
+  expect(underBlackout.length).toBeGreaterThan(100)
+  expect(underBlackout.filter((p) => p.data[0] !== 0)).toHaveLength(0)
+
+  // ---- finding 1: Blackout, then Identify, from the Setup dialog. Refused with the reason; still dark.
+  await page.getByTestId('open-setup').click()
+  await page.getByTestId('setup-tab-fixtures').click()
+  const front = page.locator('[data-testid="fixture"][data-fixture-id="fx-front-l"]')
+  const afterRefusal = packets.length
+  await front.getByTestId('identify').click()
+  await expect(front.getByTestId('identify-result')).toHaveText('Identify not sent: Blackout is on, so nothing is flashed. Switch Blackout off to identify a light.')
+  await page.waitForTimeout(700)
+  expect(packets.slice(afterRefusal).length).toBeGreaterThan(15)
+  expect(packets.slice(afterRefusal).filter((p) => p.data[0] !== 0)).toHaveLength(0)
+  // The Bluetooth bridge was told about the blackout, with the saved light as the old file has it.
+  expect(await page.evaluate(() => (window as unknown as CueWindow).__ble.at(-1))).toEqual({ fixtureId: 'fx-key', deviceName: 'NW-OLD-SHOW', deviceId: null, blackout: true, intensity: 0 })
+  await invoke('transport.setBlackout', { on: false })
+  await expect.poll(() => page.evaluate(() => (window as unknown as CueWindow).__ble.at(-1)?.blackout)).toBe(false)
+
+  // ---- finding 17: Identify reports what it knows. A Bluetooth light without a connection:
+  const ble = page.locator('[data-testid="fixture"][data-fixture-id="fx-key"]')
+  await ble.getByTestId('identify').click()
+  await expect(ble.getByTestId('identify-result')).toHaveText('Identify not sent: This Bluetooth light is not connected, so it cannot flash.')
+  // ...and a DMX fixture on an output that is switched off: nothing leaves the computer.
+  await page.getByTestId('setup-tab-outputs').click()
+  await page.getByTestId('output-enabled').first().uncheck()
+  await expect(page.getByTestId('output-health').first()).toHaveText('Off: nothing is sent')
+  // ---- finding 11: the USB output saved with a serial number that is not connected never opens.
+  await expect.poll(() => page.evaluate(() => (window as unknown as CueWindow).__usbError), { timeout: 10_000 }).toBe('The USB interface saved for this output (serial number CUE-E2E-NONE) is not connected.')
+  await expect(page.getByTestId('port-identity')).toContainText('Locked to the interface with serial number CUE-E2E-NONE')
+  // Two identical serials cannot identify a physical unit. Test operator-selected path mode with sending off.
+  await page.getByTestId('output-enabled').last().uncheck()
+  await launched.evaluate(({ ipcMain }) => {
+    ipcMain.removeHandler('system.serialPorts')
+    ipcMain.handle('system.serialPorts', () => ['port-a', 'port-b'].map((path) => ({
+      path, label: path, serialNumber: 'CLONE', manufacturer: null, vendorId: null, productId: null,
+    })))
+  })
+  const chooser = page.getByTestId('port-chooser')
+  await chooser.getByRole('button', { name: 'Refresh' }).click()
+  await chooser.locator('select').selectOption('port-b')
+  await chooser.getByRole('checkbox', { name: /Use this port by name only/ }).check()
+  await chooser.getByTestId('port-confirm').click()
+  await expect(page.getByTestId('port-identity')).toContainText('Saved by port name only')
+  await page.getByTestId('setup-tab-fixtures').click()
+  await page.getByTestId('setup-tab-outputs').click()
+  const byName = chooser.getByRole('checkbox', { name: /Use this port by name only/ })
+  await expect(byName).toBeChecked()
+  await expect(chooser.getByTestId('port-confirm')).toBeDisabled()
+  await chooser.locator('select').selectOption('port-a')
+  await expect(byName).not.toBeChecked()
+  await chooser.locator('select').selectOption('port-b')
+  await expect(byName).toBeChecked()
+  await page.screenshot({ path: join(root, 'artifacts', 'usb-path-selection.png') })
+
+  await page.getByTestId('setup-tab-fixtures').click()
+  const whileOff = packets.length
+  await front.getByTestId('identify').click()
+  await expect(front.getByTestId('identify-result')).toHaveText('Identify not sent: Output "Art-Net universe 0" is switched off, so nothing is sent. Switch Sending on to identify this light.')
+  await page.waitForTimeout(400)
+  expect(packets.length).toBe(whileOff)
+
+  // ---- finding 16: Forget clears the saved light in the show, and it stays cleared in the saved file.
+  await expect(ble.getByTestId('ble-panel')).toBeVisible()
+  if (await page.evaluate(() => 'bluetooth' in navigator)) {
+    await expect(ble.getByTestId('ble-panel')).toContainText('only the name "NW-OLD-SHOW" is saved')
+    await ble.getByTestId('ble-forget').click()
+    await expect(ble.getByTestId('ble-forget')).toHaveCount(0)
+    await expect(ble.getByTestId('ble-panel')).toContainText('None chosen')
+    type Got = { show: { lighting: { fixtures: Array<{ id: string; deviceName?: string | null; deviceId?: string | null }> } } }
+    await expect.poll(async () => ((await invoke('show.get')) as Got).show.lighting.fixtures.find((f) => f.id === 'fx-key')).toMatchObject({ deviceName: null, deviceId: null })
+    await expect.poll(() => page.evaluate(() => (window as unknown as CueWindow).__ble.at(-1)?.deviceName)).toBeNull()
+    await page.keyboard.press('Escape')
+    await expect(page.getByTestId('setup')).toHaveCount(0)
+    expect(await invoke('show.save')).toMatchObject({ ok: true })
+    const savedKey = (JSON.parse(readFileSync(showPath, 'utf8')) as typeof show).lighting.fixtures.find((f) => f['id'] === 'fx-key')
+    expect(savedKey).toMatchObject({ deviceName: null, deviceId: null })
+    await page.getByTestId('open-setup').click()
+    await page.getByTestId('setup-tab-fixtures').click()
+  } else {
+    // No Web Bluetooth in this window at all (the panel only explains that): nothing to press.
+    await expect(ble.getByTestId('ble-availability')).toBeVisible()
+  }
+
+  // ---- finding 4: removing the fixture tells the bridge to retire its light.
+  await ble.getByRole('button', { name: 'Remove Key light (Bluetooth)' }).click()
+  await expect.poll(() => page.evaluate(() => (window as unknown as CueWindow).__rosters.at(-1))).toEqual([])
+  // Saved, so that closing the app asks nothing.
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('setup')).toHaveCount(0)
+  expect(await invoke('show.save')).toMatchObject({ ok: true })
+  expect((JSON.parse(readFileSync(showPath, 'utf8')) as typeof show).lighting.fixtures.some((f) => f['id'] === 'fx-key')).toBe(false)
 })

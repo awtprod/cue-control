@@ -79,6 +79,14 @@ export type TestOutputProof = 'sending' | 'port-accepting'
 
 export type TestOutputResult = { ok: true; proof: TestOutputProof; message: string } | { ok: false; error: string }
 
+/**
+ * lighting.identify. `ok: true` only says the flash was requested: nothing confirms that the light
+ * showed it. `ok: false`: something known here stops it (blackout, an output that is off or not
+ * working, a fixture that is not patched, a Bluetooth light that is not connected) and nothing was
+ * requested.
+ */
+export type IdentifyResult = { ok: true; message: string } | { ok: false; error: string }
+
 // ---------- invoke: request schemas ----------
 
 const none = z.undefined()
@@ -154,7 +162,7 @@ export interface InvokeResults {
   'system.serialPorts': SerialPortInfo[]
   'system.networkInterfaces': NetworkInterfaceInfo[]
   'lighting.testOutput': TestOutputResult
-  'lighting.identify': void
+  'lighting.identify': IdentifyResult
   'lighting.subscribeFrames': void
   /** stored path -> stored path relative to `to` (unchanged when it cannot be resolved). */
   'show.mapMediaPaths': Record<string, string>
@@ -273,8 +281,20 @@ export interface BleCommand {
   fixtureId: string
   driver: 'neewer'
   deviceName: string | null
+  /** The saved Bluetooth id of the unit (see FixtureSchema), null when only the name is known. */
+  deviceId: string | null
   variant: string | null
   state: FixtureState
+  /** The engine's blackout is on: the bridge must not light this fixture for a test flash either. */
+  blackout: boolean
+}
+
+/**
+ * Main -> control: the ids of every Bluetooth fixture in the loaded show, sent whenever that set
+ * changes (and after the window loads). The bridge disconnects and forgets every other light.
+ */
+export interface BleFixtureRoster {
+  fixtureIds: string[]
 }
 
 /** Main -> control: devices found by a pending `navigator.bluetooth.requestDevice()` scan. */
@@ -323,6 +343,7 @@ export interface EventPayloads {
   'engine.status': EngineStatus
   'lighting.frame': LightingFrame
   'ble.command': BleCommand
+  'ble.fixtures': BleFixtureRoster
   'ble.devices': BleDeviceList
   'media.command': RendererMediaCommand
   'media.probe': MediaProbeRequest

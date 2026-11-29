@@ -8,8 +8,13 @@ import './ble.css'
 
 export interface BleFixturePanelProps {
   fixtureId: string
-  /** Called with the chosen device's advertised name, so the UI can store it as the fixture's `deviceName`. */
-  onDeviceChosen?: (deviceName: string) => void
+  /**
+   * Called with the chosen device's advertised name and the system's Bluetooth id of that unit
+   * (null when not known), so the UI can store them as the fixture's `deviceName` and `deviceId`.
+   */
+  onDeviceChosen?: (deviceName: string, deviceId: string | null) => void
+  /** Forget was pressed: clear the fixture's saved `deviceName` and `deviceId`, or a reload brings the device back. */
+  onDeviceForgotten?: () => void
 }
 
 const CONNECTION_LABEL = {
@@ -23,7 +28,7 @@ function useBridge(): BridgeSnapshot | null {
   return useSyncExternalStore(subscribeBleBridge, bleBridgeSnapshot)
 }
 
-export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelProps) {
+export function BleFixturePanel({ fixtureId, onDeviceChosen, onDeviceForgotten }: BleFixturePanelProps) {
   const snapshot = useBridge()
   const [error, setError] = useState<string | null>(null)
   const bridge = getBleBridge()
@@ -37,8 +42,8 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
     if (bridge === null) return
     setError(null)
     ;(how === 'reselect' ? bridge.reselect(fixtureId) : bridge.choose(fixtureId)).then(
-      (name) => {
-        if (name !== null) onDeviceChosen?.(name)
+      (chosen) => {
+        if (chosen !== null && chosen.deviceName !== null) onDeviceChosen?.(chosen.deviceName, chosen.deviceId)
       },
       (err: unknown) => setError(errorMessage(err)),
     )
@@ -92,11 +97,19 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
                 Reconnect
               </button>
             ) : null}
-            <button type="button" onClick={() => bridge?.testFlash(fixtureId)} disabled={connection !== 'connected'}>
+            <button type="button" onClick={() => setError(bridge?.testFlash(fixtureId) ?? null)} disabled={connection !== 'connected'} data-testid="ble-test-flash">
               Test flash
             </button>
-            {light?.hasDevice ? (
-              <button type="button" className="ble-panel__quiet" onClick={() => bridge?.forget(fixtureId)}>
+            {light?.hasDevice || light?.deviceName ? (
+              <button
+                type="button"
+                className="ble-panel__quiet"
+                data-testid="ble-forget"
+                onClick={() => {
+                  bridge?.forget(fixtureId)
+                  onDeviceForgotten?.()
+                }}
+              >
                 Forget
               </button>
             ) : null}
@@ -105,11 +118,15 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
           {chooser !== null ? (
             <div className="ble-panel__chooser" role="dialog" aria-label="Choose a Bluetooth device">
               <p className="ble-panel__chooser-title">
-                {chooser.preselect !== null
-                  ? `Looking for ${chooser.preselect}…`
+                {chooser.preselectId !== null
+                  ? `Looking for the saved ${chooser.preselect ?? 'light'}…`
                   : chooser.devices.length === 0
-                    ? 'Scanning for lights…'
-                    : 'Choose the light'}
+                    ? chooser.preselect !== null
+                      ? `Looking for ${chooser.preselect}…`
+                      : 'Scanning for lights…'
+                    : chooser.preselect !== null
+                      ? `Pick which ${chooser.preselect} this is`
+                      : 'Choose the light'}
               </p>
               <ul className="ble-panel__devices">
                 {chooser.devices.map((d) => (
@@ -117,7 +134,7 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
                     <button
                       type="button"
                       className={
-                        d.deviceName === chooser.preselect
+                        (chooser.preselectId !== null ? d.deviceId === chooser.preselectId : d.deviceName === chooser.preselect)
                           ? 'ble-panel__device ble-panel__device--preselected'
                           : d.neewer
                             ? 'ble-panel__device'
@@ -125,7 +142,7 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
                       }
                       onClick={() => bridge?.pick(d.deviceId)}
                     >
-                      {d.deviceName}
+                      {d.label}
                     </button>
                   </li>
                 ))}
@@ -141,8 +158,9 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
       <p className="ble-panel__help">
         Neewer lights over Bluetooth. Unverified against real lights: if a light ignores changes, set its model in the fixture
         settings. Keep the light out of the Neewer phone app while the show runs. After the app restarts or this window
-        reloads, a light usually has to be re-selected once (one click on Re-select): this version of the app cannot
-        restore Bluetooth permissions on its own.
+        reloads, a light usually has to be re-selected once (Re-select): this version of the app cannot restore Bluetooth
+        permissions on its own. A light chosen here is remembered by its own Bluetooth id, so Re-select finds that unit
+        again even when several lights share a name; a light saved by name only has to be picked from the list once.
       </p>
     </section>
   )

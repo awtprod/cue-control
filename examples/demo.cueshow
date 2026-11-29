@@ -67,6 +67,7 @@
         "kind": "ble",
         "driver": "neewer",
         "deviceName": null,
+        "deviceId": null,
         "variant": null
       }
     ],

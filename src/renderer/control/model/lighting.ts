@@ -2,7 +2,7 @@
 // and what colour a fixture can take.
 
 import { findProfile } from '../../../shared/fixtures'
-import type { OutputHealth, PatchProblem, TestOutputResult } from '../../../shared/ipc'
+import type { IdentifyResult, OutputHealth, PatchProblem, TestOutputResult } from '../../../shared/ipc'
 import { findProblems } from '../../../shared/problems'
 import { CCT_CHANNEL_COOL_K, CCT_CHANNEL_DEFAULT_K, CCT_CHANNEL_WARM_K } from '../../../shared/cct'
 import { CCT_MAX_K, CCT_MIN_K, type DmxOutput, type Fixture, type LookEntry, type Show } from '../../../shared/schema'
@@ -58,6 +58,11 @@ export function describeTest(r: TestOutputResult): { ok: boolean; text: string }
   return r.proof === 'port-accepting'
     ? { ok: true, text: 'Test passed: the USB port is open and took a frame.' }
     : { ok: true, text: 'Test passed: a frame left this computer (nothing confirms a receiver got it).' }
+}
+
+/** The Identify button's result: a request that went out (never "it flashed"), or why none did. */
+export function describeIdentify(r: IdentifyResult): { bad: boolean; text: string } {
+  return r.ok ? { bad: false, text: `Identify requested. ${r.message}` } : { bad: true, text: `Identify not sent: ${r.error}` }
 }
 
 // ---------- colour ----------

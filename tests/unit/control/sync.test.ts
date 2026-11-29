@@ -21,7 +21,7 @@ const rename = (name: string) => (s: Show) => E.updateCue(s, 'cue-house-music', 
 /** What the old "+ Enttec USB" made: an output main's schema rejects. */
 const badEnttec = (s: Show): Show => ({
   ...s,
-  lighting: { ...s.lighting, outputs: [...s.lighting.outputs, { id: 'enttec-1', name: 'Enttec USB', kind: 'enttec-pro', enabled: false, portPath: '' }] },
+  lighting: { ...s.lighting, outputs: [...s.lighting.outputs, { id: 'enttec-1', name: 'Enttec USB', kind: 'enttec-pro', enabled: false, portPath: '', serialNumber: null }] },
 })
 
 /** A session wired to a real ShowStore, as main wires show.replace. */
