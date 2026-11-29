@@ -177,9 +177,12 @@ async function goAndMeasure(control: Page, ids: { audio: string; video: string; 
   // Sound: the level 'now' over the first moments is well below the level once the 1 s fade-in is done.
   const audioId = await instanceOf(control, ids.audio)
   const trace = await audio.evaluate(([id, ms]) => (window as unknown as { __cueTest: AudioHooks }).__cueTest.trace(id, ms as number), [audioId, 1_400] as const)
-  const levels = trace.map((t) => t.now ?? 0)
-  const early = Math.max(...levels.slice(0, 20))
-  const late = Math.max(...levels.slice(-40))
+  // By time, not by sample count: the trace asks for a sample every 5 ms, but page timers in the
+  // hidden audio window can run much coarser (every ~25 ms on macOS runners).
+  const start = trace[0]?.at ?? 0
+  const end = trace[trace.length - 1]?.at ?? 0
+  const early = Math.max(...trace.filter((t) => t.at - start <= 100).map((t) => t.now ?? 0)) // the first 100 ms
+  const late = Math.max(...trace.filter((t) => end - t.at <= 200).map((t) => t.now ?? 0)) // the last 200 ms
   console.log(`audio level: early ${early.toFixed(3)}, after the fade-in ${late.toFixed(3)}`)
   // e2e-tone.ogg peaks at 1/16 (ffmpeg sine x0.5), ~0.031 RMS per channel at full: see media.spec.
   expect(late).toBeGreaterThan(0.02)
