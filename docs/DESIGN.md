@@ -146,7 +146,7 @@ type DmxOutput =
       interfaceAddress: string | null }
   | { id: string; name: string; kind: 'sacn'; universe: number; host: string | null; priority: number // null host = multicast
       interfaceAddress: string | null }
-  | { id: string; name: string; kind: 'enttec-pro'; portPath: string }
+  | { id: string; name: string; kind: 'enttec-pro'; portPath: string; serialNumber: string | null }  // USB serial number of the interface, null = port name only
 // one output = one DMX universe
 // Every DMX output also has `enabled: boolean`. Off = no socket or port is opened and nothing is
 // sent. Files without it load as on (shows written before it existed keep working); outputs made by
@@ -158,7 +158,7 @@ type DmxOutput =
 
 type Fixture =
   | { id: string; name: string; kind: 'dmx'; outputId: string; address: number /* 1..512 */; profileId: string }
-  | { id: string; name: string; kind: 'ble'; driver: 'neewer'; deviceName: string | null; variant: string | null }
+  | { id: string; name: string; kind: 'ble'; driver: 'neewer'; deviceName: string | null; deviceId: string | null; variant: string | null }  // deviceId: the system's Bluetooth id of the chosen unit
 
 type ChannelRole = 'intensity' | 'red' | 'green' | 'blue' | 'white' | 'amber' | 'cct' | { fixed: number }
 interface FixtureProfile { id: string; name: string; channels: ChannelRole[] }
@@ -437,12 +437,17 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   (opens a failed output now and sends the current frame; on success `{ ok: true, proof, message }`
   where `proof` says what was shown: `'sending'` for Art-Net/sACN, the OS took the packet and nothing
   confirms a receiver; `'port-accepting'` for Enttec, the port is open and a frame was written),
-  `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
+  `lighting.identify(fixtureId)` (`{ ok: true, message }` when the flash was requested, which is
+  not proof that the light showed it; `{ ok: false, error }` and nothing requested when something
+  known here stops it: blackout, an output that is off or not working, an unpatched fixture, a
+  Bluetooth light that is not connected), `lighting.subscribeFrames({ on })`.
 - main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
   `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
   `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
-  `ble.command`, `ble.devices` (the Web Bluetooth device chooser's scan results).
+  `ble.command` (a Bluetooth fixture's state, its saved device and whether blackout is on),
+  `ble.fixtures` (the ids of the show's Bluetooth fixtures, whenever that set changes),
+  `ble.devices` (the Web Bluetooth device chooser's scan results).
 - control -> main: `show.flushed { requestId, unapplied }`, the answer to `show.flushRequest`;
   `show.pending { pending, unapplied }` whenever the control window starts or stops holding edits
   main has not accepted (or a text field is being typed in), so a clean close needs no round trip.
@@ -588,7 +593,13 @@ output -> send. Drivers:
   for timing: the Pro's FTDI FIFO interface and native-USB CDC devices (e.g. an ESP32-S3 dongle)
   are baud-independent. Interfaces built on a plain USB-UART bridge (CP210x, CH340 and similar),
   whose line actually runs at the configured baud rate, are **not supported** by the `enttec-pro`
-  output.
+  output. A port chosen from the list saves the interface's USB `serialNumber` with the port name.
+  With one saved, every open (the first and each reconnect) asks the system which port carries
+  that serial number (compared without case), opens that port even when its name changed, and
+  fails with a health error when it is not connected or the port list cannot be read; it never
+  falls back to the saved name. When several connected interfaces report the same serial number
+  (clones do), the output reports the ambiguity and stays closed. Without a saved serial number (older files, typed
+  ports, interfaces that report none) the port name is all there is, as before.
 - **Bluetooth (Neewer)**: main sends changed fixture states to the control window's BLE bridge,
   which writes GATT over Web Bluetooth. Rate-limited per light with newest-wins coalescing.
   Unverified against real hardware so far.
@@ -606,6 +617,18 @@ other outputs. A UDP **send** error (ENETUNREACH, EHOSTUNREACH, EPERM, ENOBUFS) 
 socket is kept, every frame is still sent, health is `failing` with the error (logged once, then at
 most every 10 s), and it is `ok` again on the first send that succeeds. Only a socket-level error
 closes and reopens a UDP driver.
+
+Blackout holds after the mix too. The engine zeroes the mix; the lighting service then cancels any
+Identify flash while blackout is on and refuses to start one, and each `ble.command` carries the
+flag, so the bridge refuses its own Test flash and ends one that is running.
+
+Which light a Bluetooth fixture drives is the show's decision, and the bridge follows it. A
+command whose saved device differs from the previous command's is a change of unit: the link to a
+bound light that is not that unit is dropped (another show with the same fixture id, an edited
+patch). A command that repeats the old saved device changes nothing, so a Choose or Forget whose
+show edit is still on its way is not undone. `ble.fixtures` retires every light whose fixture left
+the show: link, reconnect and retry timers go, and a chooser or lookup still in flight binds
+nothing. Forget drops the link and clears the fixture's `deviceName` and `deviceId` in the show.
 
 Bluetooth delivery: main sends a fixture's state only when it changes, so the bridge owns
 convergence. A failed write drops what the bridge believes the light has and re-applies the latest
@@ -630,8 +653,16 @@ user gesture. Its delegate's `GetPermittedDevices()` is not implemented, and no 
 handler covers Bluetooth. With `WebBluetoothGetDevices`, `getDevices()` can return devices chosen
 earlier in the same run (e.g. after a window reload), which the bridge uses to reconnect without a
 click; nothing survives an app restart. Otherwise a fixture with a saved `deviceName` reports
-"Needs re-selecting" (`LightView.needsReselect`), and the panel offers a one-click Re-select that
-scans for that name only and picks the first match.
+"Needs re-selecting" (`LightView.needsReselect`), and the panel offers Re-select, which scans for
+that name only.
+
+Lights that share a name: a pick in the chooser saves the unit's `deviceId` (the id Electron's
+`select-bluetooth-device` lists) next to its name. Re-select answers the chooser on its own only for the unit with the saved
+id, in whatever order the scan finds units. With only a name saved (older files) nothing is picked
+for the operator; the list marks same-named units with the end of their id. `getDevices()` restores
+a light without a click only by the saved id (known for units picked in this run), or, with no id
+saved, when exactly one granted device and one fixture carry that name; a second fixture arriving
+with the same name takes such a restore back.
 
 Encoding (`src/main/lighting/patch.ts`): values are `round(v * 255)`. A profile without an
 `intensity` channel multiplies intensity into red/green/blue/white/amber. `white` takes

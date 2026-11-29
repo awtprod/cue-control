@@ -43,6 +43,7 @@ export const EVENT_CHANNELS = [
   'engine.status',
   'lighting.frame',
   'ble.command',
+  'ble.fixtures',
   'ble.devices',
   'media.command',
   'media.probe',
