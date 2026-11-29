@@ -327,6 +327,22 @@ test('blackout holds against Identify; Identify says what it did; Forget clears 
   // ---- finding 11: the USB output saved with a serial number that is not connected never opens.
   await expect.poll(() => page.evaluate(() => (window as unknown as CueWindow).__usbError), { timeout: 10_000 }).toBe('The USB interface saved for this output (serial number CUE-E2E-NONE) is not connected.')
   await expect(page.getByTestId('port-identity')).toContainText('Locked to the interface with serial number CUE-E2E-NONE')
+  // Two identical serials cannot identify a physical unit. Test operator-selected path mode with sending off.
+  await page.getByTestId('output-enabled').last().uncheck()
+  await launched.evaluate(({ ipcMain }) => {
+    ipcMain.removeHandler('system.serialPorts')
+    ipcMain.handle('system.serialPorts', () => ['port-a', 'port-b'].map((path) => ({
+      path, label: path, serialNumber: 'CLONE', manufacturer: null, vendorId: null, productId: null,
+    })))
+  })
+  const chooser = page.getByTestId('port-chooser')
+  await chooser.getByRole('button', { name: 'Refresh' }).click()
+  await chooser.locator('select').selectOption('port-b')
+  await chooser.getByRole('checkbox', { name: /Use this port by name only/ }).check()
+  await chooser.getByTestId('port-confirm').click()
+  await expect(page.getByTestId('port-identity')).toContainText('Saved by port name only')
+  await page.screenshot({ path: join(root, 'artifacts', 'usb-path-selection.png') })
+
   await page.getByTestId('setup-tab-fixtures').click()
   const whileOff = packets.length
   await front.getByTestId('identify').click()
