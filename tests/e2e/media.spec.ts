@@ -1026,8 +1026,8 @@ test('opening a saved copy of the show stands by on its first cue; Save As keeps
   // Save As: the same show under another name. Standby does not move.
   const copy = join(tmp as string, 'copy.cueshow')
   await a.evaluate(({ dialog }, path) => {
-    dialog.showSaveDialog = (() => Promise.resolve({ canceled: false, filePath: path })) as typeof dialog.showSaveDialog
-    dialog.showOpenDialog = (() => Promise.resolve({ canceled: false, filePaths: [path] })) as typeof dialog.showOpenDialog
+    dialog.showSaveDialog = (() => Promise.resolve({ canceled: false, filePath: path }))
+    dialog.showOpenDialog = (() => Promise.resolve({ canceled: false, filePaths: [path] }))
   }, copy)
   expect((await control.evaluate(() => window.cue.invoke('show.saveAs'))).ok).toBe(true)
   expect(await playhead()).toBe(second)
