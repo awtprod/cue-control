@@ -20,6 +20,7 @@ int main(void)
     int tests = 0;
     tests += run_table("enttec", enttec_tests);
     tests += run_table("artnet", artnet_tests);
+    tests += run_table("backoff", backoff_tests);
     tests += run_table("sacn", sacn_tests);
     tests += run_table("arbiter", arbiter_tests);
     tests += run_table("status", status_tests);

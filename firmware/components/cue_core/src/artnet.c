@@ -155,3 +155,10 @@ size_t artnet_build_poll_reply(const artnet_node_info_t *info, uint8_t *out, siz
     /* BackgroundQueuePolicy 228, Filler 229..238 */
     return ARTNET_POLL_REPLY_LEN;
 }
+
+bool artnet_sequence_is_newer(uint8_t last, uint8_t seq)
+{
+    /* Distance behind `last` on the 255-value ring 1..255. */
+    unsigned behind = ((unsigned)last + 255u - (unsigned)seq) % 255u;
+    return !(behind >= 1u && behind < 20u);
+}
