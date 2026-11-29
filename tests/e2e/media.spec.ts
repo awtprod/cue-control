@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import type { EngineStatus } from '../../src/shared/engine'
 import type { CueApi } from '../../src/shared/ipc'
+import { FIRST_FRAME_TIMEOUT_MS } from '../../src/shared/mediaTiming'
 
 declare global {
   interface Window {
@@ -224,6 +225,76 @@ async function captureOutput(): Promise<{ r: number; g: number; b: number; luma:
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+interface FrameSample {
+  /** Epoch ms on the output window's clock. */
+  at: number
+  /** The <video>'s currentTime (s) as the frame was presented. */
+  position: number
+}
+interface LayerWatch {
+  /** When the layer entered and left the output window (epoch ms on its clock). */
+  addedAt: number
+  removedAt: number | null
+  frames: FrameSample[]
+}
+type FrameWatchWindow = Window & { __frameWatch?: Map<string, LayerWatch> }
+
+/**
+ * Record, inside the output window, the position of every frame a layer presents while it is
+ * visible: from the moment the layer is marked presented (its first frame after the start seek;
+ * the box is transparent before that) and then once per requestVideoFrameCallback, the same
+ * per-frame clock the layer enforces its trim on. Call before firing; read with watched().
+ */
+const watchFrames = (output: Page) =>
+  output.evaluate(() => {
+    const w = window as FrameWatchWindow
+    if (w.__frameWatch) return
+    const records = new Map<string, LayerWatch>()
+    w.__frameWatch = records
+    const now = () => performance.timeOrigin + performance.now()
+    const recordOf = (id: string) => {
+      let record = records.get(id)
+      if (!record) records.set(id, (record = { addedAt: now(), removedAt: null, frames: [] }))
+      return record
+    }
+    const follow = (box: HTMLElement) => {
+      const id = box.dataset['instanceId']
+      const video = box.querySelector('video')
+      if (id === undefined || video === null) return
+      const record = recordOf(id)
+      const onFrame = () => {
+        if (!box.isConnected) return
+        // Frames before the layer is presented (the file's first frame, ahead of the start seek) are never visible.
+        if (box.dataset['presented'] === '1') record.frames.push({ at: now(), position: video.currentTime })
+        video.requestVideoFrameCallback(onFrame)
+      }
+      video.requestVideoFrameCallback(onFrame)
+    }
+    const isLayer = (node: Node): node is HTMLElement => node instanceof HTMLElement && node.classList.contains('layer')
+    const stage = document.getElementById('stage') ?? document.body
+    new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'childList') {
+          for (const node of m.addedNodes) if (isLayer(node)) follow(node)
+          for (const node of m.removedNodes) {
+            const record = isLayer(node) ? records.get(node.dataset['instanceId'] ?? '') : undefined
+            if (record) record.removedAt = now()
+          }
+        } else if (isLayer(m.target) && m.target.dataset['presented'] === '1') {
+          // The frame that made the layer visible, whichever frame callback ran first.
+          const id = m.target.dataset['instanceId']
+          const video = m.target.querySelector('video')
+          if (id !== undefined && video !== null) recordOf(id).frames.push({ at: now(), position: video.currentTime })
+        }
+      }
+    }).observe(stage, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-presented'] })
+  })
+const watched = (output: Page, instanceId: string) =>
+  output.evaluate((id) => {
+    const r = (window as FrameWatchWindow).__frameWatch?.get(id)
+    return r ? { ...r, frames: r.frames.slice() } : null
+  }, instanceId)
 
 // ---------------------------------------------------------------- tests
 
@@ -643,34 +714,48 @@ test('video: a non-looping clip ends on its own; holdLastFrame keeps its last fr
 test('video: a trimmed clip plays only its region, and a trimmed loop wraps inside it', async () => {
   const { control } = await launch()
   const output = await windowFor('output')
-  const sample = async (id: string, ms: number) => {
-    const out: number[] = []
-    const t0 = Date.now()
-    while (Date.now() - t0 < ms) {
-      // Presented first, then the position: a layer is presented only after its start seek, so a
-      // position read after that is the seeked one (read the other way round, a slow machine can
-      // pair the position from before the seek with a later "presented").
-      const l = await layerOf(output, id)
-      const p = (await hooks(output, (h) => h.positions()))[id]
-      if (p !== null && p !== undefined && l?.presented) out.push(p)
-      await sleep(25)
-    }
-    return out
-  }
+  // Every frame is recorded inside the output window (see watchFrames): a 700 ms cue cannot slip
+  // between two polls from this process.
+  await watchFrames(output)
+
+  const trimFiredAt = Date.now()
   await fire(control, 'v-trim') // 500..1200 ms of a 2 s clip
   const trim = await instanceOf(control, 'v-trim')
-  const tp = await sample(trim, 1_200)
-  console.log(`trim positions: ${tp.map((x) => x.toFixed(2)).join(' ')}`)
-  expect(tp.length).toBeGreaterThan(5)
+  // Until it is over. Two things end it, about a frame apart: the layer reaching its out point
+  // ("ended"), and the engine releasing it out - in = 700 ms after it fired ("stopped"). That
+  // clock does not wait for the picture, so the first frame has to come well inside those 700 ms.
+  await expect.poll(async () => (await outputEvents(output, trim)).at(-1), { timeout: FIRST_FRAME_TIMEOUT_MS + 5_000 }).toMatch(/^(ended|stopped|error)$/)
+  const trimEvents = await outputEvents(output, trim)
+  const trimWatch = await watched(output, trim)
+  const trimFrames = trimWatch?.frames ?? []
+  const tp = trimFrames.map((f) => f.position)
+  const ms = (a: number | null | undefined, b: number | null | undefined) => (typeof a === 'number' && typeof b === 'number' ? `${Math.round(a - b)} ms` : 'never')
+  const trimReport =
+    `v-trim: ${trimEvents.join(', ')}; after fire: layer added ${ms(trimWatch?.addedAt, trimFiredAt)}, first frame ${ms(trimFrames[0]?.at, trimFiredAt)}, layer removed ${ms(trimWatch?.removedAt, trimFiredAt)}; ` +
+    `${tp.length} frames; engine errors ${JSON.stringify((await status(control)).errors)}`
+  console.log(`trim positions: ${tp.map((x) => x.toFixed(2)).join(' ')}\n${trimReport}`)
+  expect(trimEvents[0], trimReport).toBe('started')
+  expect(trimEvents.at(-1), trimReport).not.toBe('error')
+  expect(tp.length, trimReport).toBeGreaterThan(5)
   expect(tp[0]).toBeGreaterThanOrEqual(0.45)
   expect(tp[0]).toBeLessThan(0.75)
   for (const x of tp) expect(x).toBeLessThanOrEqual(1.25)
   for (const x of tp) expect(x).toBeGreaterThanOrEqual(0.45)
+  // It played forward, and when the layer ended by itself the last frame shown is the one at its
+  // out point (1200 ms, less a frame and the 20 ms margin). When the engine's clock ended it
+  // first, how far it got depends on how late the first frame was: no position to hold it to.
+  for (let k = 1; k < tp.length; k++) expect(tp[k]).toBeGreaterThanOrEqual(tp[k - 1] as number)
+  if (trimEvents.at(-1) === 'ended') expect(tp.at(-1), trimReport).toBeGreaterThanOrEqual(1.1)
   await expect.poll(async () => (await status(control)).instances.length, { timeout: 3_000 }).toBe(0)
 
   await fire(control, 'v-trim-loop') // loop 500..1000 ms
   const loop = await instanceOf(control, 'v-trim-loop')
-  const lp = await sample(loop, 2_000)
+  // The loop has no end of its own: wait for its first frame (bounded by the output window's own
+  // first-frame timeout), then take 2 s of the picture on the output window's clock.
+  await expect.poll(async () => ({ frames: ((await watched(output, loop))?.frames.length ?? 0) > 0, errors: (await status(control)).errors }), { timeout: FIRST_FRAME_TIMEOUT_MS + 5_000 }).toEqual({ frames: true, errors: [] })
+  await sleep(2_200)
+  const loopFrames = (await watched(output, loop))?.frames ?? []
+  const lp = loopFrames.filter((f) => f.at - (loopFrames[0]?.at ?? 0) <= 2_000).map((f) => f.position)
   console.log(`trim loop positions: ${lp.map((x) => x.toFixed(2)).join(' ')}`)
   let wraps = 0
   for (let k = 1; k < lp.length; k++) if ((lp[k] as number) < (lp[k - 1] as number) - 0.2) wraps++
