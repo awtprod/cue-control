@@ -346,6 +346,21 @@ test('blackout holds against Identify; Identify says what it did; Forget clears 
   await ble.getByTestId('identify').click()
   await expect(ble.getByTestId('identify-result')).toHaveText('Identify not sent: This Bluetooth light is not connected, so it cannot flash.')
   // ...and a DMX fixture on an output that is switched off: nothing leaves the computer.
+  // The enumeration on opening Setup finishes after the operator's newer Refresh.
+  await launched.evaluate(({ ipcMain }) => {
+    let first = true
+    ipcMain.removeHandler('system.serialPorts')
+    ipcMain.handle('system.serialPorts', async () => {
+      if (first) {
+        first = false
+        await new Promise<void>((resolve) => ipcMain.once('test.finishInitialPortScan', () => resolve()))
+        return []
+      }
+      return ['port-a', 'port-b'].map((path) => ({
+        path, label: path, serialNumber: 'CLONE', manufacturer: null, vendorId: null, productId: null,
+      }))
+    })
+  })
   await page.getByTestId('setup-tab-outputs').click()
   await page.getByTestId('output-enabled').first().uncheck()
   await expect(page.getByTestId('output-health').first()).toHaveText('Off: nothing is sent')
@@ -354,15 +369,10 @@ test('blackout holds against Identify; Identify says what it did; Forget clears 
   await expect(page.getByTestId('port-identity')).toContainText('Locked to the interface with serial number CUE-E2E-NONE')
   // Two identical serials cannot identify a physical unit. Test operator-selected path mode with sending off.
   await page.getByTestId('output-enabled').last().uncheck()
-  await launched.evaluate(({ ipcMain }) => {
-    ipcMain.removeHandler('system.serialPorts')
-    ipcMain.handle('system.serialPorts', () => ['port-a', 'port-b'].map((path) => ({
-      path, label: path, serialNumber: 'CLONE', manufacturer: null, vendorId: null, productId: null,
-    })))
-  })
   const chooser = page.getByTestId('port-chooser')
   await chooser.getByRole('button', { name: 'Refresh' }).click()
   await chooser.locator('select').selectOption('port-b')
+  expect(await launched.evaluate(({ ipcMain }) => ipcMain.emit('test.finishInitialPortScan'))).toBe(true)
   await chooser.getByRole('checkbox', { name: /Use this port by name only/ }).check()
   await chooser.getByTestId('port-confirm').click()
   await expect(page.getByTestId('port-identity')).toContainText('Saved by port name only')

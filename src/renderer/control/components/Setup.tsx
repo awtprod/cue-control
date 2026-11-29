@@ -1,7 +1,7 @@
 // Setup: lighting outputs, fixtures, custom profiles, video outputs and show settings. Every change
 // is an ordinary undoable edit of the show.
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { BUILT_IN_PROFILES } from '../../../shared/fixtures'
 import type { DisplayInfo, NetworkInterfaceInfo, OutputHealth, PatchProblem, SerialPortInfo } from '../../../shared/ipc'
 import {
@@ -64,13 +64,17 @@ function usePorts() {
   const c = useController()
   const [ports, setPorts] = useState<SerialPortInfo[] | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const latestScan = useRef(0)
   const load = useCallback(() => {
+    const scan = ++latestScan.current
     c.api.invoke('system.serialPorts').then(
       (list) => {
+        if (scan !== latestScan.current) return
         setPorts(list)
         setError(null)
       },
       (err: unknown) => {
+        if (scan !== latestScan.current) return
         setPorts([])
         setError(`Could not list the USB ports (${errText(err)}). You can still type the port name.`)
       },
