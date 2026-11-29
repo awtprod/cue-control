@@ -90,7 +90,12 @@ async function kill(): Promise<void> {
   const a = app
   app = undefined
   if (!a) return
-  const proc = a.process()
+  let proc: ReturnType<ElectronApplication['process']>
+  try {
+    proc = a.process()
+  } catch {
+    return // the app already closed itself (Playwright has dropped its process)
+  }
   // 'close' (not 'exit'): Playwright waits for the process's pipes to close, and on Windows the
   // renderer, GPU and utility processes keep them (and files in the profile) open after the main
   // process dies. Kill the whole tree there, as Playwright itself does.

@@ -13,7 +13,7 @@
 //   e2e-no-length.webm color=0x50B050 160x90 + sine=330 Hz, 2.5 s, VP8 + Opus, written to a pipe
 //                      (`-f webm pipe:1`), so its header carries no duration
 
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { cpus, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,14 +38,22 @@ let tmp: string | undefined
 test.afterEach(async () => {
   if (app) {
     const proc = app.process()
+    // Closing while cues run asks "A show is running. Stop it and close?" (DESIGN.md 6): stop them first.
+    const control = app.windows().find((w) => !w.isClosed() && w.url().includes('/renderer/control/'))
+    await control?.evaluate(() => window.cue.invoke('transport.stopAll')).catch(() => undefined)
     const closed = app.close()
     // A native dialog (e.g. unsaved changes) must never hang the suite.
     const done = await Promise.race([closed.then(() => true), sleep(10_000).then(() => false)])
-    if (!done && proc.exitCode === null) proc.kill('SIGKILL')
+    if (!done && proc.exitCode === null) {
+      // The whole tree: on Windows the renderer and GPU processes outlive the main one and keep the
+      // temp folder locked.
+      if (process.platform === 'win32' && proc.pid !== undefined) spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true })
+      else proc.kill('SIGKILL')
+    }
     if (!done) closed.catch(() => undefined)
   }
   app = undefined
-  if (tmp) rmSync(tmp, { recursive: true, force: true })
+  if (tmp) rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) // Windows releases files just after the processes exit
   tmp = undefined
 })
 
@@ -525,6 +533,11 @@ test('test hooks are absent from a normal run', async () => {
 // ---------------------------------------------------------------- edge cases in a real browser
 
 test('audio: a fade-out arriving mid fade-in falls from the level reached, never jumping up', async () => {
+  // FIXME(macOS): the same coarse in-page trace as the fade test above (a sample every ~25 ms on
+  // GitHub's macOS runners): "the level reached" is the highest sample in the 15 ms before the
+  // fade-out, and there is often none there (reached = -Infinity; seen on PR #9's macOS run). Needs
+  // the same timer-independent sampler before it can run on macOS.
+  test.fixme(process.platform === 'darwin', 'in-page level trace samples every ~25 ms on macOS runners; see the comment above')
   const { control } = await launch()
   const audio = await windowFor('audio')
   await fire(control, 'a-fade-mid') // fade-in 2000 ms, fade-out 1000 ms
@@ -634,8 +647,11 @@ test('video: a trimmed clip plays only its region, and a trimmed loop wraps insi
     const out: number[] = []
     const t0 = Date.now()
     while (Date.now() - t0 < ms) {
-      const p = (await hooks(output, (h) => h.positions()))[id]
+      // Presented first, then the position: a layer is presented only after its start seek, so a
+      // position read after that is the seeked one (read the other way round, a slow machine can
+      // pair the position from before the seek with a later "presented").
       const l = await layerOf(output, id)
+      const p = (await hooks(output, (h) => h.positions()))[id]
       if (p !== null && p !== undefined && l?.presented) out.push(p)
       await sleep(25)
     }

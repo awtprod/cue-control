@@ -25,6 +25,11 @@ async function launch(showPath: string): Promise<Page> {
   await expect.poll(() => launched.windows().some((w) => w.url().includes('/renderer/control/')), { timeout: 15_000 }).toBe(true)
   const page = launched.windows().find((w) => w.url().includes('/renderer/control/')) as Page
   await sizeControl(1440, 900)
+  // The resize lands asynchronously: wait for the page to have it, so later clicks and drags are
+  // aimed at the final layout (a drag measured before it can miss its drop target).
+  // (Compared with the size main applied: a small screen may clamp the window.)
+  const applied = await launched.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((x) => x.webContents.getURL().includes('/renderer/control/'))?.getContentSize() ?? [0, 0])
+  await expect.poll(() => page.evaluate(() => [window.innerWidth, window.innerHeight]), { timeout: 10_000 }).toEqual(applied)
   await expect(page.getByTestId('show-name')).toBeVisible()
   return page
 }
@@ -50,7 +55,12 @@ async function kill(): Promise<void> {
   const a = app
   app = undefined
   if (!a) return
-  const proc = a.process()
+  let proc: ReturnType<ElectronApplication['process']>
+  try {
+    proc = a.process()
+  } catch {
+    return // the app already closed itself (Playwright has dropped its process)
+  }
   // 'close' (not 'exit'): Playwright waits for the process's pipes to close, and on Windows the
   // renderer, GPU and utility processes keep them (and files in the profile) open after the main
   // process dies. Kill the whole tree there, as Playwright itself does.
@@ -289,6 +299,11 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
 test('moves cues between scenes by dragging, copies and pastes, and opens setup and the monitor gracefully', async () => {
   const page = await launch(tempDemo())
   await selectScene(page, 'Act One')
+  // Select it first: dragging an unselected row selects it at dragstart, which opens the inspector
+  // and moves the layout after Playwright has measured the drop target (it moves in one jump; a
+  // hand on the mouse would follow).
+  await row(page, 'Door chime').click()
+  await expect(page.getByTestId('cue-name-input')).toHaveValue('Door chime')
   await row(page, 'Door chime').dragTo(scene(page, 'Curtain call'))
   await expect(rows(page)).toHaveCount(4)
   await expect(scene(page, 'Curtain call').getByTestId('scene-count')).toHaveText('4 cues')
@@ -837,10 +852,18 @@ test('closing right after an edit: main collects the pending edit before asking 
       return Promise.resolve({ response: 2, checkboxChecked: false })
     })
   })
+  // Main's own record of what the control window holds (show.pending), seen right after main's handler.
+  await a.evaluate(({ ipcMain }) => {
+    ipcMain.on('show.pending', (_e, state: { pending: boolean }) => {
+      if (state.pending) (globalThis as { __pending?: boolean }).__pending = true
+    })
+  })
   await row(page, 'House music').click()
-  // A fader nudge is debounced: hold the key down so nothing has flushed it yet, then close at once.
+  // A fader nudge is debounced: hold the key down so nothing has flushed it yet, then close as soon
+  // as main knows an edit is pending (on a slow machine the close could otherwise overtake that message).
   await page.getByTestId('volume-fader').focus()
   await page.keyboard.down('ArrowLeft')
+  await expect.poll(() => a.evaluate(() => (globalThis as { __pending?: boolean }).__pending === true), { timeout: 5_000 }).toBe(true)
   await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
   await expect.poll(() => a.evaluate(() => (globalThis as { __asked?: string[] }).__asked ?? [])).toEqual(['Save changes to "The Lighthouse Keeper (demo)"?'])
   await page.keyboard.up('ArrowLeft')
