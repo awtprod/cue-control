@@ -209,7 +209,7 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   await expect(rows(page).getByTestId('cue-name')).toHaveText(['Bell light', 'tone', 'test-pattern'])
   await expect(page.locator('.drop-before, .drop-after, .drop-cues')).toHaveCount(0)
   await page.getByTestId('cue-list').focus()
-  await page.keyboard.press('Control+z')
+  await page.keyboard.press('ControlOrMeta+z')
   await expect(rows(page).nth(2).getByTestId('cue-name')).toHaveText('Bell light')
 
   // ---- GO with the keyboard; watch standby move and the running panel fill and empty
@@ -255,7 +255,7 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   const before = await rows(page).count()
   await rows(page).first().click()
   await page.keyboard.press('Delete')
-  await page.keyboard.press('Control+1')
+  await page.keyboard.press('ControlOrMeta+1')
   await expect(rows(page)).toHaveCount(before)
   await expect(rows(page).first()).toHaveAttribute('draggable', 'false')
   await page.getByTestId('mode-edit').click()
@@ -263,7 +263,7 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
 
   // ---- save, relaunch, and the edits are there
   await expect(page.getByTestId('unsaved')).toBeVisible()
-  await page.keyboard.press('Control+s')
+  await page.keyboard.press('ControlOrMeta+s')
   await expect(page.getByTestId('unsaved')).toHaveCount(0)
   const saved = JSON.parse(readFileSync(showPath, 'utf8')) as { scenes: Array<{ name: string; cues: Array<{ name: string; timing: { fadeInMs: number } }> }> }
   expect(saved.scenes.map((s) => s.name)).toContain('Encore')
@@ -287,13 +287,13 @@ test('moves cues between scenes by dragging, copies and pastes, and opens setup 
 
   // Copy two cues and paste them into another scene.
   await row(page, 'Warm special').click()
-  await row(page, 'Blackout').click({ modifiers: ['Control'] })
-  await page.keyboard.press('Control+c')
+  await row(page, 'Blackout').click({ modifiers: ['ControlOrMeta'] })
+  await page.keyboard.press('ControlOrMeta+c')
   await selectScene(page, 'Pre-show')
   await rows(page).last().click()
-  await page.keyboard.press('Control+v')
+  await page.keyboard.press('ControlOrMeta+v')
   await expect(rows(page).getByTestId('cue-name')).toHaveText(['House music', 'Pre-show wash', 'Logo', 'Warm special', 'Blackout'])
-  await page.keyboard.press('Control+d')
+  await page.keyboard.press('ControlOrMeta+d')
   await expect(rows(page)).toHaveCount(7)
   await page.keyboard.press('Delete')
   await expect(rows(page)).toHaveCount(5)
@@ -605,8 +605,8 @@ test('Show mode blocks New and Open; Save As keeps undo and selection; standby s
   await page.getByTestId('mode-show').click()
   await expect(page.getByTestId('new-show')).toBeDisabled()
   await expect(page.getByTestId('open')).toBeDisabled()
-  await page.keyboard.press('Control+n')
-  await page.keyboard.press('Control+o')
+  await page.keyboard.press('ControlOrMeta+n')
+  await page.keyboard.press('ControlOrMeta+o')
   await page.waitForTimeout(300)
   await expect(page.getByTestId('show-name')).toHaveText('The Lighthouse Keeper (demo)')
   expect(await a.evaluate(() => (globalThis as { __opens?: number }).__opens)).toBe(0)
@@ -620,7 +620,7 @@ test('Show mode blocks New and Open; Save As keeps undo and selection; standby s
   }, target)
   await row(page, 'House music').click()
   await typeInto(page.getByTestId('cue-name-input'), 'House tune')
-  await page.keyboard.press('Control+Shift+s')
+  await page.keyboard.press('ControlOrMeta+Shift+s')
   await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
   const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
   // Outside the new show's folder, main stores the media path absolute (DESIGN.md 3).
@@ -711,7 +711,7 @@ test('layout and wording at 1100x700: no sideways inspector, labelled scene colo
 
   // A background picture being taken over reads "Held under the new picture".
   await row(page, 'Opening clip').click()
-  await page.keyboard.press('Control+d')
+  await page.keyboard.press('ControlOrMeta+d')
   await typeInto(page.getByTestId('timing-fadein'), '3')
   const copyId = (await page.getByTestId('inspector').getAttribute('data-cue-id')) as string
   await row(page, 'Opening clip').first().getByTestId('fire').click()
@@ -770,7 +770,20 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   const ble = page.locator('[data-testid="fixture"][data-fixture-id="fx-key"]')
   await expect(ble.getByTestId('ble-panel')).toBeVisible()
   await expect(ble.getByTestId('ble-connection')).toHaveText('Not connected')
-  await expect(ble.getByTestId('ble-availability')).toHaveText('No Bluetooth adapter available on this computer.')
+  // What the panel says depends on the machine: CI's Linux and Windows machines have no Bluetooth
+  // adapter, the macOS ones report one. Ask the page the same question the bridge asks.
+  const btAdapter = await page.evaluate(async () => {
+    const bt = (navigator as Navigator & { bluetooth?: { getAvailability?: () => Promise<boolean> } }).bluetooth
+    return bt?.getAvailability ? await bt.getAvailability() : null
+  })
+  if (btAdapter === true) {
+    // An adapter: no availability warning, and choosing a device is offered.
+    await expect(ble.getByRole('button', { name: 'Choose device…' })).toBeEnabled()
+    await expect(ble.getByTestId('ble-availability')).toHaveCount(0)
+  } else {
+    await expect(ble.getByTestId('ble-availability')).toHaveText(btAdapter === false ? 'No Bluetooth adapter available on this computer.' : 'Web Bluetooth is not available in this window.')
+    await expect(ble.getByRole('button', { name: 'Choose device…' })).toHaveCount(btAdapter === false ? 1 : 0)
+  }
   await expect(ble.getByTestId('ble-panel')).toContainText('Unverified against real lights')
   await ble.getByTestId('ble-model').selectOption('RGB660 PRO')
   await expect(ble.getByTestId('ble-model')).toHaveValue('RGB660 PRO')
@@ -1080,7 +1093,7 @@ test('the application menu: no reload in production, File and Edit run the app�
   expect(labels).toEqual(expect.arrayContaining(['New Show|', 'Open…|', 'Save|', 'Save As…|', 'Undo|', 'Redo|']))
   // Ctrl+R does not reload the operator window.
   await page.evaluate(() => ((window as unknown as { __marker: number }).__marker = 42))
-  await page.keyboard.press('Control+r')
+  await page.keyboard.press('ControlOrMeta+r')
   await page.waitForTimeout(500)
   expect(await page.evaluate(() => (window as unknown as { __marker?: number }).__marker)).toBe(42)
   // Edit > Undo from the menu undoes the app's last edit (not text in a field).

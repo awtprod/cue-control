@@ -26,27 +26,40 @@ let app: ElectronApplication | undefined
 let dir: string | undefined
 let artnet: Socket | undefined
 
-// A loopback address no other run uses, so this test hears only its own Art-Net.
-const listenAddress = `127.${10 + Math.floor(Math.random() * 200)}.${1 + Math.floor(Math.random() * 250)}.${1 + Math.floor(Math.random() * 250)}`
+// A loopback address no other run uses, so this test hears only its own Art-Net. Linux and Windows
+// route all of 127.0.0.0/8 to loopback; macOS has only 127.0.0.1 unless more are configured, so the
+// listener falls back to that (the e2e tests run one at a time, so nothing else sends there).
+let listenAddress = `127.${10 + Math.floor(Math.random() * 200)}.${1 + Math.floor(Math.random() * 250)}.${1 + Math.floor(Math.random() * 250)}`
 
 /** The last two channels received, and every reading with its time. */
 const dmx = { ch1: 0, ch2: 0, frames: 0, history: [] as Array<{ at: number; ch1: number; ch2: number }> }
 
+function onArtNet(msg: Buffer): void {
+  // ArtDmx: "Art-Net\0", OpCode 0x5000 (LE), ..., data from byte 18.
+  if (msg.length < 20 || msg.toString('latin1', 0, 8) !== 'Art-Net\0' || msg.readUInt16LE(8) !== 0x5000) return
+  dmx.ch1 = msg[18] as number
+  dmx.ch2 = msg[19] as number
+  dmx.frames++
+  dmx.history.push({ at: Date.now(), ch1: dmx.ch1, ch2: dmx.ch2 })
+  if (dmx.history.length > 2_000) dmx.history.splice(0, 1_000)
+}
+
 test.beforeAll(async () => {
-  artnet = createSocket({ type: 'udp4', reuseAddr: true })
-  artnet.on('message', (msg) => {
-    // ArtDmx: "Art-Net\0", OpCode 0x5000 (LE), ..., data from byte 18.
-    if (msg.length < 20 || msg.toString('latin1', 0, 8) !== 'Art-Net\0' || msg.readUInt16LE(8) !== 0x5000) return
-    dmx.ch1 = msg[18] as number
-    dmx.ch2 = msg[19] as number
-    dmx.frames++
-    dmx.history.push({ at: Date.now(), ch1: dmx.ch1, ch2: dmx.ch2 })
-    if (dmx.history.length > 2_000) dmx.history.splice(0, 1_000)
-  })
-  await new Promise<void>((resolve, reject) => {
-    artnet?.once('error', reject)
-    artnet?.bind(6454, listenAddress, () => resolve())
-  })
+  for (const address of [listenAddress, '127.0.0.1']) {
+    const s = createSocket({ type: 'udp4', reuseAddr: true })
+    const bound = await new Promise<boolean>((resolve) => {
+      s.once('error', () => resolve(false))
+      s.bind(6454, address, () => resolve(true))
+    })
+    if (bound) {
+      s.on('message', onArtNet)
+      artnet = s
+      listenAddress = address
+      return
+    }
+    await new Promise<void>((resolve) => s.close(() => resolve()))
+  }
+  throw new Error('could not bind an Art-Net listener on loopback port 6454')
 })
 
 test.afterAll(async () => {
@@ -263,7 +276,7 @@ test('from a new show to sound, picture and light: build it in the UI, run it, s
   // ---- Save (untitled: Save asks where), relaunch with --show, run it again.
   const saved = join(dir, 'app-e2e.cueshow')
   await stubSave(saved)
-  await control.keyboard.press('Control+s')
+  await control.keyboard.press('ControlOrMeta+s')
   await expect(control.getByTestId('unsaved')).toHaveCount(0)
   expect(existsSync(saved)).toBe(true)
   await kill()
