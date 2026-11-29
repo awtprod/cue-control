@@ -379,6 +379,13 @@ async function runLate(control: Page, output: Page, cueId: string, followerCueId
   return { ...run, report }
 }
 
+function expectFollowerAtEnd(run: LateRun): void {
+  if (run.followerAddedMs === null || run.removedMs === null) throw new Error(run.report)
+  const delay = run.followerAddedMs - run.removedMs
+  expect(delay, run.report).toBeGreaterThanOrEqual(-50)
+  expect(delay, run.report).toBeLessThanOrEqual(250)
+}
+
 // ---------------------------------------------------------------- tests
 
 test('audio: the measured level follows the fade-in, holds, and reaches silence at the end of the fade-out', async () => {
@@ -1238,10 +1245,8 @@ test('video: a first frame that comes late does not eat a short clip: it plays i
   expect(late.visibleMs, report).toBeGreaterThanOrEqual(550)
   expect(late.visibleMs, report).toBeLessThanOrEqual(1_000)
   // The follower started when the clip really ended: not 700 ms after the fire, and not long after the end.
-  expect(late.followerAddedMs, report).not.toBeNull()
+  expectFollowerAtEnd(late)
   expect(late.followerAddedMs as number, report).toBeGreaterThanOrEqual(LOAD_DELAY_MS + 550)
-  expect((late.followerAddedMs as number) - (late.removedMs as number), report).toBeGreaterThanOrEqual(-50)
-  expect((late.followerAddedMs as number) - (late.removedMs as number), report).toBeLessThanOrEqual(250)
   test.info().annotations.push({ type: 'late-first-frame', description: report })
 
   // Without a delay nothing changed: the same cue is up at once and lasts as long.
@@ -1254,7 +1259,7 @@ test('video: a first frame that comes late does not eat a short clip: it plays i
   if (prompt.events.at(-1) === 'ended') expect(prompt.positions.at(-1), prompt.report).toBeGreaterThanOrEqual(1.1)
   expect(prompt.visibleMs, prompt.report).toBeGreaterThanOrEqual(550)
   expect(prompt.visibleMs, prompt.report).toBeLessThanOrEqual(1_000)
-  expect((prompt.followerAddedMs as number) - (prompt.removedMs as number), prompt.report).toBeLessThanOrEqual(250)
+  expectFollowerAtEnd(prompt)
   expect((await status(control)).errors).toEqual([])
   await control.evaluate(() => window.cue.invoke('transport.panic')) // the looping follower: nothing left running at close
   await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
@@ -1279,7 +1284,7 @@ test('video: with a late first frame, a cue duration is still a show-clock deadl
   expect(deadline.removedMs as number, deadline.report).toBeGreaterThanOrEqual(600)
   expect(deadline.removedMs as number, deadline.report).toBeLessThan(LOAD_DELAY_MS)
   expect(deadline.followerAddedMs as number, deadline.report).toBeLessThan(LOAD_DELAY_MS)
-  expect((deadline.followerAddedMs as number) - (deadline.removedMs as number), deadline.report).toBeLessThanOrEqual(250)
+  expectFollowerAtEnd(deadline)
   expect((await status(control)).errors).toEqual([])
   await clear()
 
@@ -1328,7 +1333,6 @@ test('video: with a late first frame, a cue duration is still a show-clock deadl
   expect(never.removedMs as number, never.report).toBeGreaterThanOrEqual(FIRST_FRAME_TIMEOUT_MS - 50)
   expect(never.removedMs as number, never.report).toBeLessThan(FIRST_FRAME_TIMEOUT_MS + 1_500)
   expect((await status(control)).errors.map((e) => e.message)).toEqual([expect.stringMatching(/did not show a frame within 3000 ms/)])
-  expect(never.followerAddedMs, never.report).not.toBeNull()
-  expect((never.followerAddedMs as number) - (never.removedMs as number), never.report).toBeLessThanOrEqual(250)
+  expectFollowerAtEnd(never)
   await clear()
 })

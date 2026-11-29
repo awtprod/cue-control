@@ -49,11 +49,11 @@ async function readShowFileText(filePath: string): Promise<string> {
  * save must never replace a good file with one the app refuses to reopen.
  */
 function showFileText(show: Show, json: string): string {
-  const fits = (text: string): boolean => Buffer.byteLength(text, 'utf8') <= MAX_SHOW_FILE_BYTES
-  if (fits(json)) return json
-  const compact = `${JSON.stringify(show)}\n`
-  if (fits(compact)) return compact
-  throw new ShowTooLargeError(Buffer.byteLength(compact, 'utf8'))
+  if (Buffer.byteLength(json, 'utf8') <= MAX_SHOW_FILE_BYTES) return json
+  const compact = JSON.stringify(show)
+  const bytes = Buffer.byteLength(compact, 'utf8')
+  if (bytes > MAX_SHOW_FILE_BYTES) throw new ShowTooLargeError(bytes)
+  return bytes === MAX_SHOW_FILE_BYTES ? compact : compact + '\n'
 }
 
 /** The show is too large to save as a file the app could open again; nothing was written. */

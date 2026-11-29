@@ -274,6 +274,23 @@ describe('a save never writes a file Open would refuse (16 MB)', () => {
     expect(reopened.isDirty()).toBe(false)
   }, 60_000)
 
+  it('re-saves a compact show exactly at the UTF-8 byte limit and refuses one extra byte', async () => {
+    const target = join(dir, 'boundary.cueshow')
+    const show = createShow('Café')
+    show.name += 'x'.repeat(MAX_SHOW_FILE_BYTES - Buffer.byteLength(JSON.stringify(show)))
+    await writeFile(target, JSON.stringify(show))
+    const store = new ShowStore()
+    await store.open(target)
+    await store.save()
+    expect((await stat(target)).size).toBe(MAX_SHOW_FILE_BYTES)
+    await store.open(target)
+    expect(store.current().name === show.name).toBe(true)
+    expect(store.replace({ ...show, name: show.name + 'x' }).ok).toBe(true)
+    await expect(store.save()).rejects.toBeInstanceOf(ShowTooLargeError)
+    expect(store.isDirty()).toBe(true)
+    expect((await stat(target)).size).toBe(MAX_SHOW_FILE_BYTES)
+  })
+
   it('refuses a show that is too large even compact: nothing is written, the old file and the dirty flag stay', async () => {
     const target = join(dir, 'show.cueshow')
     const store = new ShowStore(createShow('Small show'))
