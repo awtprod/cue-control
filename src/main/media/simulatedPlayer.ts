@@ -8,12 +8,12 @@
 
 import { access } from 'node:fs/promises'
 import type { MediaCommand, MediaEvent } from '../../shared/engine'
+import { LATE_START_THRESHOLD_MS, lateOffsetMs } from '../../shared/mediaTiming'
 import type { AudioCue, VideoCue } from '../../shared/schema'
 import type { Logger, MediaPaths } from '../context'
 
 const MAX_TIMER_MS = 2_147_483_647
-/** Below this, a late start is played as if on time (DESIGN.md section 5). */
-export const LATE_START_THRESHOLD_MS = 50
+export { LATE_START_THRESHOLD_MS }
 
 export interface SimulatedPlayerDeps {
   onCommand(listener: (cmd: MediaCommand) => void): () => void
@@ -67,7 +67,7 @@ export function startSimulatedPlayer(deps: SimulatedPlayerDeps): () => void {
         return
       case 'play': {
         const { instanceId, cue, replaces } = cmd
-        const late = cmd.lateByMs > LATE_START_THRESHOLD_MS ? cmd.lateByMs : 0
+        const late = lateOffsetMs(cmd.lateByMs)
         live.add(instanceId)
         // Freeze the layers this one takes over: they stop advancing (no natural end) until handed off.
         for (const id of replaces) clear(id)

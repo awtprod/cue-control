@@ -20,7 +20,7 @@ describe('media timing', () => {
 
   it('the engine has no local copy of the handoff window', () => {
     const src = readFileSync(join(__dirname, '../../../src/main/engine/engine.ts'), 'utf8')
-    expect(src).toMatch(/import \{ HANDOFF_SAFETY_MS \} from '\.\.\/\.\.\/shared\/mediaTiming'/)
+    expect(src).toMatch(/import \{ HANDOFF_SAFETY_MS(, \w+)* \} from '\.\.\/\.\.\/shared\/mediaTiming'/)
     expect(src).not.toMatch(/HANDOFF_SAFETY_MS\s*=/)
   })
 })

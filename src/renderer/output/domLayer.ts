@@ -260,7 +260,7 @@ class DomLayer implements LayerView {
     const onFrame = (_now: number, meta: VideoFrameMeta) => {
       this.rvfc = null
       if (this.disposed) return
-      if (!this.presented) this.onPresented(Number.isFinite(v.duration) ? Math.round(v.duration * 1000) : null)
+      if (!this.presented) this.onPresented(Number.isFinite(v.duration) ? Math.round(v.duration * 1000) : null, meta.mediaTime * 1000)
       const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : null
       const action = regionAction(meta.mediaTime * 1000, cue, mediaMs, FRAME_MARGIN_MS)
       if (action === 'loop') v.currentTime = cue.inMs / 1000
@@ -299,11 +299,11 @@ class DomLayer implements LayerView {
     }
   }
 
-  private onPresented(durationMs: number | null): void {
+  private onPresented(durationMs: number | null, positionMs?: number): void {
     if (this.disposed || this.presented) return
     this.presented = true
     this.box.dataset['presented'] = '1'
-    this.hooks.presented(durationMs)
+    this.hooks.presented(durationMs, positionMs)
   }
 
   fade(seg: Segment, done: () => void): void {

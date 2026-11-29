@@ -4,10 +4,10 @@
 // the tick rate.
 
 import { fadeInLevel, fadeOutLevel } from '../../shared/curves'
-import { HANDOFF_SAFETY_MS } from '../../shared/mediaTiming'
+import { HANDOFF_SAFETY_MS, lateOffsetMs } from '../../shared/mediaTiming'
 import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent } from '../../shared/engine'
 import { own } from '../../shared/own'
-import type { Cue, Curve, Scene, Show } from '../../shared/schema'
+import type { Cue, Curve, Scene, Show, VideoCue } from '../../shared/schema'
 import { mixLayers, mixRaw, type MixLayer, type RawMix } from './mixer'
 import type { Engine, EngineOptions } from './types'
 
@@ -76,6 +76,13 @@ interface Instance {
   followerCueId: string | null
   suppressFollowers: boolean
   playSent: boolean
+  /** The `lateByMs` its `play` carried (how far behind its start the engine was). */
+  lateByMs: number
+  /**
+   * Video whose end comes from its media (4.3): the output window has not reported its first
+   * frame yet, so its natural fade-out and end are not scheduled. Cleared by `started`.
+   */
+  awaitsFirstFrame: boolean
   /** A fade-out or stop has been sent to the player, so it will stop by itself. */
   exitSent: boolean
 }
@@ -115,6 +122,16 @@ export function naturalLiveMs(cue: Readonly<Cue>, reportedDurationMs: number | n
   if (end === null) return null
   if (mediaMs !== null) end = Math.min(end, mediaMs)
   return Math.max(0, end - cue.inMs)
+}
+
+/**
+ * A video with no duration of its own lasts as long as its media (4.3), and that is counted from
+ * its first frame on screen, not from the cue's start: the time the output window takes to load
+ * and decode is not part of the picture. A cue with `durationMs` is an operator deadline on the
+ * show clock and is never moved.
+ */
+function endsWithItsPicture(cue: Readonly<Cue>): cue is Readonly<VideoCue> {
+  return cue.type === 'video' && cue.timing.durationMs === null
 }
 
 function isStepStart(scene: Scene, index: number): boolean {
@@ -360,7 +377,8 @@ class CueEngine implements Engine {
       if (!a) return // stale: the instance already finished
       switch (e.kind) {
         case 'started':
-          this.adoptReportedDuration(a, e.durationMs)
+          if (endsWithItsPicture(a.cue)) this.scheduleFromFirstFrame(a, t, e.durationMs, e.positionMs ?? null)
+          else this.adoptReportedDuration(a, e.durationMs)
           return
         case 'ended':
           if (a.cue.type === 'video' && a.cue.holdLastFrame) return
@@ -608,6 +626,8 @@ class CueEngine implements Engine {
           followerCueId: follower?.start.trigger === 'after-previous' ? follower.id : null,
           suppressFollowers: false,
           playSent: false,
+          lateByMs: 0,
+          awaitsFirstFrame: false,
           exitSent: false,
         }
         this.instances.set(inst.id, inst)
@@ -729,7 +749,9 @@ class CueEngine implements Engine {
       this.fail(i, 'No media file', t)
       return
     }
-    this.plan(i, naturalLiveMs(cue))
+    // A video that ends with its media is scheduled when its first frame is reported.
+    i.awaitsFirstFrame = endsWithItsPicture(cue)
+    this.plan(i, naturalLiveMs(cue), !i.awaitsFirstFrame)
     this.changed()
 
     this.applyStartReleases(i, t)
@@ -743,13 +765,14 @@ class CueEngine implements Engine {
           return h !== i && p !== undefined && (p.mode === 'hold' || p.mode === 'handoff') && p.under === i.id
         })
         .map((h) => h.id)
+      i.lateByMs = Math.max(0, this.runTarget - t)
       this.outbox.push({
         kind: 'play',
         instanceId: i.id,
         cue: cue as MediaCue,
         fadeInMs: i.fadeInMs,
         fadeInCurve: cue.timing.fadeInCurve,
-        lateByMs: Math.max(0, this.runTarget - t),
+        lateByMs: i.lateByMs,
         replaces,
       })
       i.playSent = true
@@ -758,8 +781,11 @@ class CueEngine implements Engine {
     this.settle(i, t) // an empty look has nothing to show
   }
 
-  /** Schedule fades and the natural end from a live time (4.3), scaling fades that do not fit. */
-  private plan(i: Instance, live: number | null): void {
+  /**
+   * Fit the fades to a live time (4.3), scaling fades that do not fit, and (with `schedule`) set the
+   * natural fade-out and end on the show clock from the cue's start.
+   */
+  private plan(i: Instance, live: number | null, schedule: boolean): void {
     let fi = i.cue.timing.fadeInMs
     let fo = i.cue.timing.fadeOutMs
     if (live !== null && fi + fo > live) {
@@ -769,7 +795,7 @@ class CueEngine implements Engine {
     }
     i.fadeInMs = fi
     i.naturalFadeOutMs = fo
-    if (live !== null && i.startAt !== null) {
+    if (schedule && live !== null && i.startAt !== null) {
       i.endAt = i.startAt + live
       i.naturalFadeOutAt = i.endAt - fo
     }
@@ -784,6 +810,27 @@ class CueEngine implements Engine {
     // The fade-in is already running with its length; only the fade-out has to fit what is left.
     i.endAt = i.startAt + live
     i.naturalFadeOutMs = Math.min(i.cue.timing.fadeOutMs, Math.max(0, live - i.fadeInMs))
+    i.naturalFadeOutAt = i.endAt - i.naturalFadeOutMs
+    this.changed()
+  }
+
+  /**
+   * The output window put the first frame of a video up (4.3): its natural fade-out and end are
+   * counted from now, over the part of the cue's region that is still to play. `positionMs` is where
+   * in the file that frame is; a player that does not say (the simulated one) started at the in
+   * point plus the late-start seek. Nothing else moves: the fade-in, the releases and the followers
+   * that start with the cue stay on the show clock from the cue's start.
+   */
+  private scheduleFromFirstFrame(i: Instance, t: number, durationMs: number | null, positionMs: number | null): void {
+    if (!i.awaitsFirstFrame || !endsWithItsPicture(i.cue)) return // already scheduled: a repeated `started` moves nothing
+    i.awaitsFirstFrame = false
+    const cue = i.cue
+    const live = naturalLiveMs(cue, durationMs)
+    if (live === null) return // holds its last frame, loops, an image, or a length nobody knows
+    // Media that was never probed: the fade-in is already running with its length; the fade-out fits what is left.
+    if (cue.media?.durationMs === null) i.naturalFadeOutMs = Math.min(cue.timing.fadeOutMs, Math.max(0, live - i.fadeInMs))
+    const played = positionMs !== null ? positionMs - cue.inMs : lateOffsetMs(i.lateByMs)
+    i.endAt = t + Math.max(0, live - Math.max(0, played))
     i.naturalFadeOutAt = i.endAt - i.naturalFadeOutMs
     this.changed()
   }

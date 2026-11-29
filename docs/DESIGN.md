@@ -260,6 +260,18 @@ reached, not from 1.
   begins at `end - fadeOutMs`.
 - Video with `holdLastFrame`, images, and lights with `durationMs: null` have no natural end. They
   live until released.
+- A video with no `durationMs` is timed from its **first frame on screen** (the output window's
+  `started`), not from the cue's start: the time the window takes to load and decode the file is
+  not part of the picture, so the cue plays its whole region, with its natural fade-out, and its
+  after-previous follower starts when it really ends. Until that frame is reported the engine has
+  no end for it (`remainingMs` is null); a frame that never comes is the output window's `error`
+  (`FIRST_FRAME_TIMEOUT_MS`, section 6), never a silent end. Everything else stays on the show
+  clock from the cue's start: its fade-in, the releases it causes, the cues that start with it, and
+  stop, release and Panic, which act at once whether or not a frame is up. A late start
+  (`lateByMs`) still seeks forward: only what is left of the region after the first frame's
+  position is counted.
+- `durationMs` is the operator's deadline on the show clock: it runs from the cue's start and is
+  never moved by a late first frame. Audio is timed from the cue's start as well.
 - If `fadeInMs + fadeOutMs` exceeds the live time, both are scaled down proportionally.
 - If the media duration was never probed, the engine relies on the player's `ended` event and the
   cue ends with a cut.
@@ -396,8 +408,10 @@ type MediaCommand =
   | { kind: 'stop-all' }
 
 type MediaEvent =
-  | { kind: 'started'; instanceId: string; durationMs: number | null }  // if the cue's media was never
+  | { kind: 'started'; instanceId: string; durationMs: number | null    // if the cue's media was never
                                                 // probed, the engine adopts this to schedule the natural end
+      positionMs?: number }                     // video: where in the file the first frame is. A video with
+                                                // no durationMs is timed from this event (4.3)
   | { kind: 'ended'; instanceId: string }       // media reached its natural end
   | { kind: 'stopped'; instanceId: string }     // after a fade-out or stop
   | { kind: 'error'; instanceId: string; message: string }
