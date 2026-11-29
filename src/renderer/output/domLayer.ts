@@ -11,6 +11,7 @@ import type { VideoCue } from '../../shared/schema'
 import { dbToGain, durationMs, finalLevel, levelAt, samplePoints, startOffsetSec, type Segment } from '../audio/envelope'
 import { GainEnvelope } from '../audio/gainEnvelope'
 import { onFileEnded, regionAction, usesNativeLoop } from '../audio/region'
+import { NO_SOUND_OUTPUT, type SoundRoute } from './soundRoute'
 import type { LayerFactory, LayerHooks, LayerView, PlayCommand } from './stack'
 
 /** Act this long before the out point (about a frame), so the frame after it is never shown. */
@@ -21,10 +22,10 @@ const PRELOAD_GRACE_MS = 3_000
 export interface DomLayerEnv {
   container: HTMLElement
   /**
-   * The AudioContext for video soundtracks (on the show's audio output device), or null when Web
-   * Audio is unavailable (the video then plays muted).
+   * The AudioContext for video soundtracks (soundRoute.ts): `ctx` null when there is none (the
+   * video then plays muted), `problem` set when the sound has no running output.
    */
-  audio(): Promise<AudioContext | null>
+  audio(): Promise<SoundRoute<AudioContext>>
   pool: PreloadPool
   log(level: 'info' | 'warn' | 'error', message: string, err?: unknown): void
 }
@@ -234,9 +235,9 @@ class DomLayer implements LayerView {
     }
     // The sound is routed before playback starts, so it never plays unrouted on the default device.
     this.env.audio().then(
-      (ctx) => {
+      ({ ctx, problem }) => {
         if (this.disposed) return
-        this.routeSound(v, ctx)
+        if (!this.routeSound(v, ctx) || problem !== null) this.hooks.warning(problem ?? NO_SOUND_OUTPUT)
         if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
         else this.on(v, 'loadedmetadata', go, true)
       },
@@ -244,6 +245,7 @@ class DomLayer implements LayerView {
         this.env.log('warn', 'no audio output for video sound; playing muted', err)
         if (this.disposed) return
         this.routeSound(v, null)
+        this.hooks.warning(NO_SOUND_OUTPUT)
         if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
         else this.on(v, 'loadedmetadata', go, true)
       },
@@ -272,11 +274,12 @@ class DomLayer implements LayerView {
     this.rvfc = v.requestVideoFrameCallback(onFrame)
   }
 
-  private routeSound(v: HTMLVideoElement, ctx: AudioContext | null): void {
+  /** False when the sound could not be routed (the video is muted). */
+  private routeSound(v: HTMLVideoElement, ctx: AudioContext | null): boolean {
     const volume = dbToGain(this.cue.volumeDb)
     if (ctx === null) {
       v.muted = true
-      return
+      return false
     }
     try {
       this.source = ctx.createMediaElementSource(v)
@@ -288,9 +291,11 @@ class DomLayer implements LayerView {
       this.sound = new GainEnvelope(envGain.gain, () => ctx.currentTime)
       const sink = (ctx as AudioContext & { sinkId?: unknown }).sinkId
       this.box.dataset['sinkId'] = typeof sink === 'string' ? sink : ''
+      return true
     } catch (err) {
       this.env.log('warn', `video sound for ${this.cmd.instanceId} cannot be routed; playing muted`, err)
       v.muted = true
+      return false
     }
   }
 

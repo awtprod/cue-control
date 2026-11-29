@@ -889,3 +889,153 @@ test('media.reprobe reads a cue\'s length again from the loaded show', async () 
   expect(await control.evaluate(() => window.cue.invoke('media.reprobe', { cueId: 'no-such-cue' }))).toMatchObject({ ok: false })
   await expect(control.evaluate(() => window.cue.invoke('media.reprobe', { path: '/etc/passwd' } as never))).rejects.toThrow(/Invalid payload/)
 })
+
+// ---------------------------------------------------------------- audit repairs
+
+const pagesOf = (kind: 'audio' | 'output') => (app as ElectronApplication).windows().filter((w) => !w.isClosed() && w.url().includes(`/renderer/${kind}/`))
+const closeWindowOf = (kind: 'audio' | 'output') =>
+  (app as ElectronApplication).evaluate(({ BrowserWindow }, k) => {
+    BrowserWindow.getAllWindows()
+      .find((w) => !w.isDestroyed() && w.webContents.getURL().includes(`/renderer/${k}/`))
+      ?.close()
+  }, kind)
+
+test('a cancelled Quit leaves the media windows recoverable: a closed output or audio window comes back and the next cue plays (audit finding 5)', async () => {
+  const { control } = await launch()
+  const a = app as ElectronApplication
+  await windowFor('audio')
+  const firstOutput = await windowFor('output')
+  await fire(control, 'v-gray') // loops: the show is running
+  const running = await instanceOf(control, 'v-gray')
+  await expect.poll(async () => (await layerOf(firstOutput, running))?.opacity, { timeout: 5_000 }).toBe(1)
+
+  // The operator asks to quit and answers Cancel to "A show is running. Stop it and close?".
+  await a.evaluate(({ app: electronApp, dialog }) => {
+    const g = globalThis as { __quitAsked?: string[] }
+    g.__quitAsked = []
+    dialog.showMessageBox = ((...args: unknown[]) => {
+      const opts = args.find((x): x is { message: string; cancelId: number } => typeof x === 'object' && x !== null && 'message' in x)
+      g.__quitAsked?.push(opts?.message ?? '')
+      return Promise.resolve({ response: opts?.cancelId ?? 0, checkboxChecked: false })
+    })
+    electronApp.quit()
+  })
+  await expect.poll(() => a.evaluate(() => (globalThis as { __quitAsked?: string[] }).__quitAsked ?? []), { timeout: 5_000 }).toEqual(['A show is running. Stop it and close Cue Control?'])
+  expect(a.windows().some((w) => !w.isClosed() && w.url().includes('/renderer/control/'))).toBe(true)
+
+  // The quit attempt asked every window to close before the answer: the players must still be
+  // there, the same windows, with the cue still playing.
+  await sleep(1_500)
+  expect(pagesOf('output')).toEqual([firstOutput])
+  expect(pagesOf('audio')).toHaveLength(1)
+  expect((await layerOf(firstOutput, running))?.opacity).toBe(1)
+  expect((await status(control)).instances.map((i) => i.instanceId)).toEqual([running])
+  expect((await status(control)).errors).toEqual([])
+
+  // Output window closed afterwards: it is recreated and plays.
+  await control.evaluate(() => window.cue.invoke('transport.stopAll'))
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
+  const before = await windowFor('output')
+  await closeWindowOf('output')
+  await expect.poll(() => pagesOf('output').some((p) => p !== before), { timeout: 10_000 }).toBe(true)
+  const output = await windowFor('output')
+  await fire(control, 'v-gray')
+  const v = await instanceOf(control, 'v-gray')
+  await expect.poll(async () => (await layerOf(output, v))?.opacity, { timeout: 8_000 }).toBe(1)
+
+  // The hidden audio window too.
+  const audioBefore = await windowFor('audio')
+  await closeWindowOf('audio')
+  await expect.poll(() => pagesOf('audio').some((p) => p !== audioBefore), { timeout: 10_000 }).toBe(true)
+  const audio = await windowFor('audio')
+  await fire(control, 'a-tone')
+  const tone = await instanceOf(control, 'a-tone')
+  await expect.poll(async () => (await hooks(audio, (h) => h.events())).filter((e) => e.instanceId === tone).map((e) => e.kind), { timeout: 8_000 }).toContain('started')
+  await expect.poll(async () => (await hooks(audio, (h) => h.levels()))[tone] ?? 0, { timeout: 5_000 }).toBeGreaterThan(0.02)
+})
+
+/** In the output window: make AudioContexts that `stuck` picks report `suspended` and never resume. */
+const stickContexts = (output: Page, which: 'with-a-device' | 'all') =>
+  output.evaluate((w) => {
+    const real = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'state') ?? Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state')
+    const stuck = (ctx: AudioContext) => w === 'all' || (ctx as AudioContext & { sinkId?: unknown }).sinkId !== ''
+    Object.defineProperty(AudioContext.prototype, 'state', {
+      configurable: true,
+      get(this: AudioContext) {
+        return stuck(this) ? 'suspended' : (real?.get?.call(this) as AudioContextState)
+      },
+    })
+    const resume = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'resume')?.value as (this: AudioContext) => Promise<void>
+    AudioContext.prototype.resume = function (this: AudioContext) {
+      return stuck(this) ? Promise.resolve() : resume.call(this)
+    }
+  }, which)
+
+test("video: when the show's audio device will not run, the soundtrack plays on the system default (audit finding 9)", async () => {
+  const { control } = await launch(undefined, ['--use-fake-device-for-media-stream'])
+  const output = await windowFor('output')
+  const outputs = await control.evaluate(async () => (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput').map((d) => d.deviceId))
+  const target = outputs.find((d) => d !== 'default') as string
+  expect(target).toBeDefined()
+  await stickContexts(output, 'with-a-device')
+  await control.evaluate(async (d) => {
+    const { show } = await window.cue.invoke('show.get')
+    show.settings.audioOutputDeviceId = d
+    const res = await window.cue.invoke('show.replace', show)
+    if (!res.ok) throw new Error(res.error)
+  }, target)
+  await fire(control, 'v-blue') // H.264 + AAC: has a soundtrack
+  const id = await instanceOf(control, 'v-blue')
+  // The device accepted the selection and never ran; the sound is on the default, which does.
+  await expect.poll(async () => (await hooks(output, (h) => h.videoSinks()))[id], { timeout: 5_000 }).toBe('')
+  const contexts = await hooks(output, (h) => h.contexts())
+  expect(contexts.find((c) => c.key === target)).toMatchObject({ state: 'suspended', sinkId: target })
+  expect(contexts.find((c) => c.key === '')?.state).toBe('running')
+  await expect.poll(async () => (await layerOf(output, id))?.opacity, { timeout: 5_000 }).toBe(1)
+  expect((await status(control)).errors).toEqual([])
+})
+
+test('video: with no audio output running at all, the picture plays and the operator is warned once (audit finding 9)', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  await stickContexts(output, 'all')
+  await fire(control, 'v-blue')
+  const id = await instanceOf(control, 'v-blue')
+  await expect.poll(async () => (await layerOf(output, id))?.opacity, { timeout: 8_000 }).toBe(1)
+  await expect.poll(async () => (await status(control)).errors, { timeout: 5_000 }).toEqual([
+    expect.objectContaining({ instanceId: id, cueId: 'v-blue', warning: true, message: 'No working audio output: the video is playing without sound' }),
+  ])
+  // Still running: a warning does not stop the cue, and the control window says what is wrong.
+  expect((await status(control)).instances.map((i) => i.instanceId)).toEqual([id])
+  await expect(control.getByTestId('engine-error')).toHaveText(/v-blue: No working audio output: the video is playing without sound/)
+  await control.screenshot({ path: join(artifacts, 'media-video-sound-warning.png') })
+})
+
+test('opening a saved copy of the show stands by on its first cue; Save As keeps standby where it is (audit finding 8)', async () => {
+  const { control } = await launch()
+  const a = app as ElectronApplication
+  const first = cues[0]?.id as string
+  const second = cues[1]?.id as string
+  const playhead = async () => (await status(control)).playhead?.cueId
+  expect(await playhead()).toBe(first)
+  await control.evaluate(() => window.cue.invoke('transport.go'))
+  await expect.poll(playhead, { timeout: 5_000 }).toBe(second)
+  await control.evaluate(() => window.cue.invoke('transport.stopAll'))
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
+
+  // Save As: the same show under another name. Standby does not move.
+  const copy = join(tmp as string, 'copy.cueshow')
+  await a.evaluate(({ dialog }, path) => {
+    dialog.showSaveDialog = (() => Promise.resolve({ canceled: false, filePath: path })) as typeof dialog.showSaveDialog
+    dialog.showOpenDialog = (() => Promise.resolve({ canceled: false, filePaths: [path] })) as typeof dialog.showOpenDialog
+  }, copy)
+  expect((await control.evaluate(() => window.cue.invoke('show.saveAs'))).ok).toBe(true)
+  expect(await playhead()).toBe(second)
+  // The copy carries the id of the show it was saved from (files saved by earlier versions do too).
+  expect((JSON.parse(readFileSync(copy, 'utf8')) as { id: string }).id).toBe('media-e2e')
+
+  // Open that copy: a document being opened starts at its first step, same id or not.
+  const opened = await control.evaluate(() => window.cue.invoke('show.open'))
+  expect(opened.ok).toBe(true)
+  await expect.poll(playhead, { timeout: 5_000 }).toBe(first)
+})

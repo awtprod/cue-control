@@ -158,10 +158,12 @@ class CueEngine implements Engine {
 
   // ---------------------------------------------------------------- public API
 
-  setShow(show: Show): void {
+  setShow(show: Show, opts: { adopt?: boolean } = {}): void {
     this.command(() => {
       const prev = this.show
-      const sameShow = show.id === prev.id
+      // A document that was opened (or a new one) starts at its first step, even when it carries
+      // the id of the show it replaces: Save As copies keep the id.
+      const sameShow = opts.adopt !== true && show.id === prev.id
       this.show = show
       const before = JSON.stringify(this.playhead)
       const ph = this.playhead
@@ -374,6 +376,11 @@ class CueEngine implements Engine {
         case 'error':
           this.fail(a, e.message, t)
           return
+        case 'warning':
+          this.report(a, e.message, t, true)
+          this.log('warn', `cue "${a.cue.name}" (${a.cue.id}): ${e.message}`)
+          this.changed()
+          return
       }
     })
   }
@@ -438,8 +445,9 @@ class CueEngine implements Engine {
     this.changedFlag = true
   }
 
+  /** The live instances, oldest first (instances are only ever added with the next `seq`, so the map is in that order). */
   private snapshot(): Instance[] {
-    return [...this.instances.values()].sort((a, b) => a.seq - b.seq)
+    return [...this.instances.values()]
   }
 
   // ---------------------------------------------------------------- show lookups
@@ -542,52 +550,75 @@ class CueEngine implements Engine {
 
   // ---------------------------------------------------------------- triggering and chaining
 
-  private trigger(cue: Cue, sceneId: string, t: number, launchId: number): void {
-    // Firing a cue that already has a live instance restarts it. Audio and video: the old instance
-    // is cut. Light: the new instance takes the old one's fixtures over when it starts, dipless
-    // (4.5); a pending pre-wait is simply cancelled. A restart is not the cue finishing, so the old
-    // instance never chains its after-previous follower.
-    for (const a of this.snapshot()) {
-      if (a.cue.id === cue.id && this.instances.has(a.id)) {
+  /**
+   * Trigger `first` and everything that starts with it: its with-previous followers, and whatever
+   * follows a disabled cue. One loop, however long the group is (a show may hold any number of
+   * cues): the whole group is installed by the one GO or fire() that launched it.
+   */
+  private trigger(first: Cue, sceneId: string, t: number, launchId: number): void {
+    const scene = this.show.scenes.find((s) => s.id === sceneId)
+    let index = scene ? scene.cues.findIndex((q) => q.id === first.id) : -1
+    // Live instances by cue, read once rather than once per cue of the group. Read again only if
+    // something else was installed meanwhile (cutting a restarted cue can chain another cue's follower).
+    const liveByCue = new Map<string, Instance[]>()
+    let indexedAt = -1
+    for (let cue: Cue | null = first; cue !== null; ) {
+      if (indexedAt !== this.seq) {
+        liveByCue.clear()
+        for (const a of this.snapshot()) {
+          const list = liveByCue.get(a.cue.id)
+          if (list) list.push(a)
+          else liveByCue.set(a.cue.id, [a])
+        }
+        indexedAt = this.seq
+      }
+      // Firing a cue that already has a live instance restarts it. Audio and video: the old instance
+      // is cut. Light: the new instance takes the old one's fixtures over when it starts, dipless
+      // (4.5); a pending pre-wait is simply cancelled. A restart is not the cue finishing, so the old
+      // instance never chains its after-previous follower.
+      for (const a of liveByCue.get(cue.id) ?? []) {
+        if (!this.instances.has(a.id)) continue
         a.suppressFollowers = true
         if (a.cue.type !== 'light' || a.startAt === null) this.done(a, t, { sendStop: true })
       }
+      const next: Cue | undefined = scene && index >= 0 ? scene.cues[index + 1] : undefined
+      const follower: Cue | null = next !== undefined && next.start.trigger !== 'go' ? next : null
+      let startsNow: boolean
+      if (!cue.enabled) {
+        // Disabled: treated as started and finished instantly, so both kinds of follower trigger now.
+        startsNow = follower !== null
+      } else {
+        const inst: Instance = {
+          id: `inst-${++this.seq}`,
+          seq: this.seq,
+          launchId,
+          cue: deepFreeze(structuredClone(cue)),
+          sceneId,
+          triggerAt: t,
+          startAt: null,
+          fadeInMs: 0,
+          naturalFadeOutMs: 0,
+          naturalFadeOutAt: null,
+          endAt: null,
+          fullReached: false,
+          fadeOut: null,
+          parts: new Map(),
+          owned: new Set(cue.type === 'light' ? Object.keys(cue.look) : []),
+          floors: new Map(),
+          followerCueId: follower?.start.trigger === 'after-previous' ? follower.id : null,
+          suppressFollowers: false,
+          playSent: false,
+          exitSent: false,
+        }
+        this.instances.set(inst.id, inst)
+        this.changed()
+        // Its own cue is not triggered again by this loop: no need to index it.
+        if (indexedAt === inst.seq - 1) indexedAt = inst.seq
+        startsNow = follower?.start.trigger === 'with-previous'
+      }
+      cue = startsNow ? follower : null
+      index++
     }
-    const scene = this.show.scenes.find((s) => s.id === sceneId)
-    const index = scene ? scene.cues.findIndex((q) => q.id === cue.id) : -1
-    const next = scene && index >= 0 ? scene.cues[index + 1] : undefined
-    const follower = next !== undefined && next.start.trigger !== 'go' ? next : null
-
-    if (!cue.enabled) {
-      // Disabled: treated as started and finished instantly, so both kinds of follower trigger now.
-      if (follower) this.trigger(follower, sceneId, t, launchId)
-      return
-    }
-    const inst: Instance = {
-      id: `inst-${++this.seq}`,
-      seq: this.seq,
-      launchId,
-      cue: deepFreeze(structuredClone(cue)),
-      sceneId,
-      triggerAt: t,
-      startAt: null,
-      fadeInMs: 0,
-      naturalFadeOutMs: 0,
-      naturalFadeOutAt: null,
-      endAt: null,
-      fullReached: false,
-      fadeOut: null,
-      parts: new Map(),
-      owned: new Set(cue.type === 'light' ? Object.keys(cue.look) : []),
-      floors: new Map(),
-      followerCueId: follower?.start.trigger === 'after-previous' ? follower.id : null,
-      suppressFollowers: false,
-      playSent: false,
-      exitSent: false,
-    }
-    this.instances.set(inst.id, inst)
-    this.changed()
-    if (follower?.start.trigger === 'with-previous') this.trigger(follower, sceneId, t, launchId)
   }
 
   // ---------------------------------------------------------------- the event loop
@@ -977,9 +1008,15 @@ class CueEngine implements Engine {
 
   // ---------------------------------------------------------------- finishing
 
-  private fail(a: Instance, message: string, t: number): void {
-    this.errors.push({ instanceId: a.id, cueId: a.cue.id, sceneId: a.sceneId, name: a.cue.name, message, atMs: t })
+  /** Put a problem in front of the operator (status.errors, the newest MAX_ERRORS). A warning says the same thing once per instance. */
+  private report(a: Instance, message: string, t: number, warning: boolean): void {
+    if (warning && this.errors.some((e) => e.instanceId === a.id && e.warning === true && e.message === message)) return
+    this.errors.push({ instanceId: a.id, cueId: a.cue.id, sceneId: a.sceneId, name: a.cue.name, message, atMs: t, ...(warning ? { warning: true } : {}) })
     if (this.errors.length > MAX_ERRORS) this.errors = this.errors.slice(-MAX_ERRORS)
+  }
+
+  private fail(a: Instance, message: string, t: number): void {
+    this.report(a, message, t, false)
     this.log('warn', `cue "${a.cue.name}" (${a.cue.id}) failed: ${message}`)
     this.done(a, t, { sendStop: true })
   }

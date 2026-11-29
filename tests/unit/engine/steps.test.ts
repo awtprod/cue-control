@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { Cue } from '../../../src/shared/schema'
 import { afterPrev, audio, go, light, look, makeShow, rig, withPrev } from './harness'
 
 describe('steps, playhead and chaining (4.1)', () => {
@@ -182,5 +183,50 @@ describe('steps, playhead and chaining (4.1)', () => {
     r.engine.go()
     expect(r.live()).toEqual(['c'])
     expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: null })
+  })
+})
+
+describe('very large groups (audit finding 15)', () => {
+  // The show schema does not limit how many cues a scene holds. Followers used to be triggered
+  // recursively, one stack frame each: a long enough group overflowed the stack part-way, leaving
+  // some of it running and standby still on the cue that was fired.
+  it('one GO installs a whole with-previous group far longer than the call stack, and stands by on the next step', () => {
+    const n = 7_000
+    const cues = [light('c0', { start: go, release: { on: 'none' }, look: look({ f1: 1 }), timing: { preWaitMs: 60_000 } })]
+    for (let i = 1; i < n; i++) cues.push(light(`c${i}`, { start: withPrev, release: { on: 'none' }, look: {}, timing: { preWaitMs: 60_000 } }))
+    cues.push(light('next', { start: go }))
+    const r = rig(makeShow([{ id: 's1', cues }]))
+    r.engine.go()
+    const status = r.engine.status()
+    expect(status.instances).toHaveLength(n)
+    expect(status.instances.at(-1)?.cueId).toBe(`c${n - 1}`)
+    expect(status.playhead).toEqual({ sceneId: 's1', cueId: 'next' })
+    expect(r.logs.filter((l) => l.startsWith('error'))).toEqual([])
+  })
+
+  it('a long run of disabled cues passes the trigger on to the cue after them', () => {
+    const n = 50_000
+    const cues: Cue[] = [light('c0', { start: go, enabled: false })]
+    for (let i = 1; i < n; i++) cues.push(light(`c${i}`, { start: i % 2 === 0 ? withPrev : afterPrev, enabled: false }))
+    cues.push(audio('tail', { start: afterPrev }))
+    cues.push(light('next', { start: go }))
+    const r = rig(makeShow([{ id: 's1', cues }]))
+    r.engine.fire('c0')
+    expect(r.live()).toEqual(['tail'])
+  })
+
+  it('restarting a group cuts the media of the earlier run once and does not chain its followers', () => {
+    const show = makeShow([
+      { id: 's1', cues: [audio('a', { start: go }), audio('b', { start: withPrev }), audio('c', { start: afterPrev })] },
+    ])
+    const r = rig(show)
+    r.engine.fire('a')
+    r.advance(100)
+    const firstRun = r.engine.status().instances.map((i) => i.instanceId)
+    r.engine.fire('a')
+    r.advance(100)
+    expect(r.live()).toEqual(['a', 'b'])
+    expect(r.engine.status().instances.map((i) => i.instanceId)).not.toEqual(firstRun)
+    for (const id of firstRun) expect(r.commandsFor(id)).toEqual(['play', 'stop'])
   })
 })

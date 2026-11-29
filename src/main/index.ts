@@ -122,7 +122,8 @@ async function main(): Promise<void> {
 
   // ---- show store -> engine, protocol allowlist, renderers
   store.on('changed', (state: ShowState, cause, moved) => {
-    engine.setShow(state.show)
+    // New and Open replace the document; everything else (edits, Save, Save As) is the same show.
+    engine.setShow(state.show, { adopt: cause === 'new' || cause === 'open' || cause === 'launch' })
     refreshMediaAllowlist()
     ipc.broadcast('show.changed', moved ? { ...state, cause, moved } : { ...state, cause })
   })

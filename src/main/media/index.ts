@@ -15,6 +15,12 @@ import { startSimulatedPlayer } from './simulatedPlayer'
 
 /** Output and audio windows are created once the control window has loaded (it must be the app's first window). */
 const CONTROL_WAIT_MS = 10_000
+/**
+ * Quit asks every window to close at once (within the `app.quit()` call on Windows and Linux),
+ * before the operator has answered the control window's question. Close requests this soon after
+ * `before-quit` belong to that quit, not to someone closing a player window by hand.
+ */
+const QUIT_CLOSE_MS = 1_000
 
 export const register: SliceRegister = (ctx: MainContext) => {
   if (process.env['CUE_MEDIA'] === 'simulated') {
@@ -28,7 +34,11 @@ export const register: SliceRegister = (ctx: MainContext) => {
   const log = ctx.log.child('media')
   const testHooks = process.env['CUE_TEST_HOOKS'] === '1'
   const disposers: Array<() => void> = []
+  /** Shutdown has been accepted (the slice is being disposed). A Quit that is only being asked does not count. */
   let quitting = false
+  let quitAskedAt = Number.NEGATIVE_INFINITY
+  // The control window is the application: once it is gone the app is on its way out.
+  const controlOpen = () => ctx.windows.get('control') !== null
 
   // ---- permissions: the main frame of our windows may pick speakers and read audio device labels; nothing else.
   const fromOurs = (contents: Electron.WebContents | null) => contents !== null && !contents.isDestroyed() && ctx.windows.roleOf(contents) !== null
@@ -124,8 +134,14 @@ export const register: SliceRegister = (ctx: MainContext) => {
     contents.on('render-process-gone', (_e, details) => events.gone(`crashed (${details.reason})`))
     contents.on('unresponsive', () => events.unresponsive())
     contents.on('responsive', () => events.responsive())
+    // A Quit the operator has not confirmed (the control window is still there, asking or about to
+    // close) must not take the players down: they would stop the show before the answer, and stay
+    // gone if the answer is Cancel. Once the control window has closed, the quit it starts closes them.
+    win.on('close', (event) => {
+      if (!closedByUs && !quitting && controlOpen() && performance.now() - quitAskedAt < QUIT_CLOSE_MS) event.preventDefault()
+    })
     win.on('closed', () => {
-      if (!closedByUs && !quitting) events.gone('was closed')
+      if (!closedByUs && !quitting && controlOpen()) events.gone('was closed')
     })
     return {
       send(cmd: RendererMediaCommand) {
@@ -186,8 +202,10 @@ export const register: SliceRegister = (ctx: MainContext) => {
     screen.on(ev as 'display-added', onDisplays)
     disposers.push(() => screen.removeListener(ev as 'display-added', onDisplays))
   }
+  // `before-quit` is a request, not a decision: the control window may ask and the operator cancel.
+  // The players stay recoverable until the slice is disposed (see `quitting`).
   const onQuit = () => {
-    quitting = true
+    quitAskedAt = performance.now()
   }
   app.on('before-quit', onQuit)
   disposers.push(() => app.removeListener('before-quit', onQuit))
