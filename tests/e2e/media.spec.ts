@@ -586,7 +586,7 @@ test('audio: a late start seeks forward by lateByMs', async () => {
   const v = (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id) as Voice
   console.log(`late start: lateByMs ${v.lateByMs}; position ${v.position?.toFixed(3)} s, ${(v.at - (v.startedAt as number)).toFixed(0)} ms after start`)
   expect(v.lateByMs).toBeGreaterThan(200)
-  const expected = v.lateByMs / 1000 + (v.at - (v.startedAt as number)) / 1000
+  const expected = (v.lateByMs + v.at - v.receivedAt) / 1000
   expect(Math.abs((v.position as number) - expected)).toBeLessThan(0.06)
 })
 
@@ -945,3 +945,38 @@ test('a cancelled Quit leaves the media windows recoverable: a closed output or 
   await expect.poll(async () => (await hooks(audio, (h) => h.levels()))[tone] ?? 0, { timeout: 5_000 }).toBeGreaterThan(0.02)
   expect((await control.evaluate(() => window.cue.invoke('show.save'))).ok).toBe(true)
 })
+
+for (const { mode, cueId } of [
+  { mode: 'buffer', cueId: 'a-fade-mid' },
+  { mode: 'stream', cueId: 'a-stream' },
+]) {
+  test(`audio: ${mode} playback seeks past time spent starting in the player`, async () => {
+    const { control } = await launch()
+    const audio = await windowFor('audio')
+    await audio.evaluate((pause) => {
+      if (pause === 'buffer') {
+        const fetchFile = window.fetch.bind(window)
+        window.fetch = async (...args: Parameters<typeof fetch>) => {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 250))
+          return fetchFile(...args)
+        }
+      } else {
+        const play = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'play')?.value as typeof HTMLMediaElement.prototype.play
+        HTMLMediaElement.prototype.play = async function (this: HTMLMediaElement) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 250))
+          await play.call(this)
+        }
+      }
+    }, mode)
+    await fire(control, cueId)
+    const id = await instanceOf(control, cueId)
+    const voice = async () => (await hooks(audio, (h) => h.voices())).find((v) => v.instanceId === id)
+    await expect.poll(async () => (await voice())?.startedAt ?? null).not.toBeNull()
+    const v = await voice()
+    if (!v || v.startedAt === null || v.position === null) throw new Error('playing voice missing')
+    expect(v.mode).toBe(mode)
+    expect(v.startedAt - v.receivedAt).toBeGreaterThanOrEqual(220)
+    const expected = (v.lateByMs + v.at - v.receivedAt) / 1000
+    expect(Math.abs(v.position - expected)).toBeLessThan(0.1)
+  })
+}
