@@ -319,3 +319,48 @@ test('while marking cues, the right-click menu and dragging a mark do not also m
   await expect(page.locator(`[data-testid="cue-row"][data-cue-id="${firstId}"]`)).toHaveAttribute('data-selected', 'true')
   expect((await cues())?.find((c) => c.id === firstId)?.block).toBeNull()
 })
+
+test('distant cue marks stay separate on a wrapped script line', async () => {
+  const page = await launch()
+  await app?.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.setContentSize(1200, 800)
+  })
+  for (let i = 0; i < 3; i++) await page.locator('[data-testid^="add-light"]').first().click()
+  const script = join(dir, 'wrapped.txt')
+  writeFileSync(script, 'The keeper listens to the sea as the lighthouse light sweeps past. '.repeat(5))
+  await page.getByTestId('toggle-script').click()
+  await nextOpenDialog(script)
+  await page.getByTestId('script-open-empty').click()
+  const line = page.locator('.script-line')
+  await expect(line).toHaveCount(1)
+  await page.getByTestId('cue-row').first().click()
+  await page.getByTestId('script-place').click()
+  await line.click({ position: { x: 20, y: 8 } })
+  await line.click({ position: { x: 20, y: 8 } })
+  await line.click({ position: { x: 20, y: 100 } })
+
+  const tags = page.getByTestId('script-mark')
+  await expect(tags).toHaveCount(2)
+  await expect(tags.first()).toContainText('1+1')
+  await expect(tags.last()).toHaveText('3')
+  await page.screenshot({ path: join(root, 'test-results/script-wrapped-marks.png') })
+
+  const first = await tags.first().locator('.mark-tag').boundingBox()
+  const block = await line.boundingBox()
+  if (!first || !block) throw new Error('missing mark or line')
+  const x = first.x + first.width / 2
+  await page.mouse.move(x, first.y + first.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(x, block.y + 50, { steps: 8 })
+  await page.mouse.up()
+
+  const anchors = () => page.evaluate(async () => {
+    const { show } = await (window as unknown as CueWindow).cue.invoke('show.get')
+    return show.scenes[0]?.cues.map((cue) => cue.script?.y ?? null)
+  })
+  await expect.poll(async () => (await anchors())?.[0]).toBeGreaterThan(0.1)
+  const result = await anchors()
+  expect(result?.[0]).toBe(result?.[1])
+  expect(result?.[2]).toBeGreaterThan(result?.[0] as number)
+  await expect(tags).toHaveCount(2)
+})

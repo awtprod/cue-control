@@ -98,10 +98,10 @@ export function markLabel(cue: Cue, indexInShow: number): string {
 
 /**
  * Marks drawn as one: those at (nearly) the same place of a block, e.g. a cue and the cues that go
- * with it. `near` is in block heights (a line of text is short: everything on it is one group).
+ * with it. `near` is in block heights and can vary with the rendered size of each block.
  * Groups come per block, top to bottom; within a group, marks are in show order.
  */
-export function groupMarks(marks: readonly ScriptMark[], near: number): Map<number, ScriptMark[][]> {
+export function groupMarks(marks: readonly ScriptMark[], near: number | ((block: number) => number)): Map<number, ScriptMark[][]> {
   const byBlock = new Map<number, ScriptMark[]>()
   for (const m of marks) {
     const list = byBlock.get(m.anchor.block)
@@ -110,13 +110,14 @@ export function groupMarks(marks: readonly ScriptMark[], near: number): Map<numb
   }
   const out = new Map<number, ScriptMark[][]>()
   for (const [block, list] of byBlock) {
+    const distance = typeof near === 'number' ? near : near(block)
     // Stable: equal y keeps show order.
     const sorted = [...list].sort((a, b) => a.anchor.y - b.anchor.y)
     const groups: ScriptMark[][] = []
     let start = -1
     for (const m of sorted) {
       const g = groups[groups.length - 1]
-      if (g !== undefined && m.anchor.y - start < near) g.push(m)
+      if (g !== undefined && m.anchor.y - start < distance) g.push(m)
       else {
         groups.push([m])
         start = m.anchor.y
