@@ -65,20 +65,20 @@ const errorKey = (e: EngineError) => `${e.instanceId}@${e.atMs}`
 /** Cards added to the panel in one go. More than this many new cues arrive a batch at a time. */
 const CARD_BATCH = 200
 
-/**
- * How many of `total` cards to draw now. Up to a batch of new cards appears at once; a GO that
- * starts thousands of cues fills the panel a batch at a time, so a key or a click (Panic above all)
- * is handled between batches and never waits for the whole panel. Every card is drawn in the end.
- */
-function useBatchedCount(total: number): number {
-  const [drawn, setDrawn] = useState(0)
-  const count = Math.min(total, drawn + CARD_BATCH)
+/** Keep mounted cards in order, admitting at most one batch of new instance IDs per render. */
+function useBatchedInstances(instances: InstanceStatus[]): InstanceStatus[] {
+  const [drawn, setDrawn] = useState<Set<string>>(() => new Set())
+  let added = 0
+  const visible = instances.filter((i) => {
+    if (drawn.has(i.instanceId)) return true
+    return ++added <= CARD_BATCH
+  })
   useEffect(() => {
-    if (drawn === count) return
-    const t = setTimeout(() => setDrawn(count), 0)
-    return () => clearTimeout(t)
-  }, [drawn, count])
-  return count
+    if (added === 0 && visible.length === drawn.size) return
+    const timer = setTimeout(() => setDrawn(new Set(visible.map((i) => i.instanceId))), 0)
+    return () => clearTimeout(timer)
+  }, [added, visible, drawn])
+  return visible
 }
 
 export function ActivePanel() {
@@ -90,7 +90,7 @@ export function ActivePanel() {
   const show = c.session.show
   // One lookup table per show, not a search of the whole show for every running cue on every update.
   const numbers = useMemo(() => cueNumbers(show), [show])
-  const count = useBatchedCount(instances.length)
+  const visible = useBatchedInstances(instances)
   return (
     <section className="active-panel" aria-label="Running cues">
       <div className="panel-head">
@@ -122,7 +122,7 @@ export function ActivePanel() {
           </ul>
         )}
         <ul className="instances" data-testid="instances">
-          {(count < instances.length ? instances.slice(0, count) : instances).map((i) => (
+          {visible.map((i) => (
             <Instance key={i.instanceId} inst={i} cueNumber={numbers.get(i.cueId) ?? ''} />
           ))}
         </ul>

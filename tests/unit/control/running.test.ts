@@ -86,7 +86,7 @@ describe('sameCard', () => {
   it('agrees with the words on the card: same card means the same state, level and time text', () => {
     const states: InstanceStatus['state'][] = ['prewait', 'fading-in', 'running', 'fading-out']
     const lefts = [null, 0, 1, 99, 100, 101, 4_950, 5_000, 5_001, 61_000, 61_049, 61_101]
-    const levels = [0, 0.0004, 0.0005, 0.004, 0.005, 0.5, 0.9996, 1]
+    const levels = [0, 0.0004, 0.0005, 0.004, 0.005, 0.4549, 0.4551, 0.5, 0.9996, 1]
     const all: InstanceStatus[] = []
     for (const type of ['light', 'video'] as const) for (const state of states) for (const remainingMs of lefts) for (const level of levels) all.push(inst({ type, state, remainingMs, level }))
     const shown = (i: InstanceStatus) => JSON.stringify([describeInstance(i), i.level.toFixed(3), Math.round(i.level * 100), i.type, i.state])

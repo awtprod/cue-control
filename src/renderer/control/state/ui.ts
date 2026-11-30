@@ -165,6 +165,7 @@ export function sameCard(a: InstanceStatus, b: InstanceStatus): boolean {
     a.name === b.name &&
     a.state === b.state &&
     a.level.toFixed(3) === b.level.toFixed(3) &&
+    Math.round(a.level * 100) === Math.round(b.level * 100) &&
     left(a) === left(b)
   )
 }

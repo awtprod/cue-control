@@ -557,8 +557,8 @@ test('a GO that starts 450 cues at once fills the Running panel a batch at a tim
   show.lighting.outputs = [{ id: 'out', name: 'Off', kind: 'artnet', enabled: false, host: '127.0.0.1', universe: 0, interfaceAddress: null }]
   show.lighting.fixtures = [{ id: 'f1', name: 'Dimmer', kind: 'dmx', outputId: 'out', address: 1, profileId: 'dimmer' }]
   const sc = createScene('One')
-  sc.cues = Array.from({ length: 450 }, (_, i) => {
-    const q = createLightCue({ id: `q${i}`, number: `${i + 1}`, name: `Look ${i + 1}`, start: { trigger: i === 0 ? 'go' : 'with-previous' }, release: { on: 'none' }, look: { f1: { intensity: 0.5, color: null, cctK: null } } })
+  sc.cues = Array.from({ length: 900 }, (_, i) => {
+    const q = createLightCue({ id: `q${i}`, number: `${i + 1}`, name: `Look ${i + 1}`, start: { trigger: i % 450 === 0 ? 'go' : 'with-previous' }, release: { on: 'next-go' }, look: { f1: { intensity: 0.5, color: null, cctK: null } } })
     q.timing = { ...q.timing, preWaitMs: 0, fadeInMs: 0, fadeOutMs: 0, durationMs: null }
     return q
   })
@@ -586,9 +586,16 @@ test('a GO that starts 450 cues at once fills the Running panel a batch at a tim
   // In cue order, each with its own number, the last one reachable by keyboard.
   expect(await page.getByTestId('instance').evaluateAll((els) => els.map((e) => e.getAttribute('data-cue-id')).join())).toBe(Array.from({ length: 450 }, (_, i) => `q${i}`).join())
   await expect(instance(page, 'q449').locator('.inst-num')).toHaveText('450')
-  await instance(page, 'q449').getByTestId('instance-stop').focus()
-  await page.keyboard.press('Enter')
+  // Exchange the entire group in one GO, with no increase in the total running count.
+  await page.evaluate(() => { (window as unknown as { cardCounts: number[] }).cardCounts.length = 0 })
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'q899')).toHaveCount(1)
+  expect(await page.evaluate(() => (window as unknown as { cardCounts: number[] }).cardCounts)).toEqual([200, 400, 450])
   await expect(instance(page, 'q449')).toHaveCount(0)
+  await instance(page, 'q899').getByTestId('instance-stop').focus()
+  await page.keyboard.press('Enter')
+  await expect(instance(page, 'q899')).toHaveCount(0)
   await expect(page.getByTestId('running-count')).toHaveText('449 cues')
   await expect(page.getByTestId('instance')).toHaveCount(449)
 
