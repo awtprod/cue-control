@@ -868,15 +868,18 @@ export class Controller {
   }
 
   async paste(): Promise<void> {
+    const generation = this.session.generation
+    const sceneId = this.scene?.id
+    // A preceding Copy or Cut waits for the same Save As rebase before publishing its payload.
+    await this.session.settled()
+    if (this.session.generation !== generation || this.scene?.id !== sceneId) return
     const clipboard = this.clipboard
     if (clipboard === null) {
       this.toast('Nothing to paste: copy cues first.')
       return
     }
-    await this.session.settled()
-    const { show, filePath } = this.session.store.get()
-    const sceneId = this.scene?.id
     if (sceneId === undefined) return
+    const { filePath } = this.session.store.get()
 
     let paths: Record<string, string> = {}
     if (clipboard.filePath !== filePath) {
@@ -893,7 +896,7 @@ export class Controller {
     }
     const scene = this.scene
     const current = this.session.store.get()
-    if (scene?.id !== sceneId || current.show.id !== show.id || current.filePath !== filePath) return
+    if (scene?.id !== sceneId || this.session.generation !== generation || current.filePath !== filePath) return
     const sel = this.selectedIds()
     const lastSel = sel[sel.length - 1]
     const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) + 1 : scene.cues.length

@@ -204,3 +204,27 @@ describe('cutting while media paths settle', () => {
     }
   })
 })
+
+describe('pasting while media paths settle', () => {
+  it.each([false, true])('pastes the pending copy with an existing clipboard: %s', async (hasClipboard) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.selectScene('scene-preshow')
+    if (hasClipboard) {
+      c.select('cue-preshow-wash')
+      await c.copySelection()
+    }
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    c.select('cue-house-music')
+    const copying = c.copySelection()
+    const pasting = c.paste()
+    rebase.resolve()
+    await Promise.all([copying, pasting])
+
+    const cues = c.session.show.scenes[0]?.cues ?? []
+    expect(cues.filter((cue) => cue.name === 'House music')).toHaveLength(2)
+    expect(cues.filter((cue) => cue.id === 'cue-preshow-wash')).toHaveLength(1)
+    expect(cues).toHaveLength(4)
+  })
+})
