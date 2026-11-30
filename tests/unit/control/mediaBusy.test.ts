@@ -178,6 +178,17 @@ describe('Read length again (media.reprobe)', () => {
     expect(t.media()?.path).toBe('media/other.ogg')
     expect(t.media()?.durationMs).toBe(5000)
   })
+
+  it('discards a probe result after reopening the same show', async () => {
+    const t = setup(withUnknownLength())
+    const done = t.c.reprobeMedia('cue-house-music')
+    await vi.waitFor(() => expect(t.waiting('media.reprobe')).toBe(1))
+    t.c.session.onShowChanged({ ...stateOf(withUnknownLength()), cause: 'open' })
+    t.answer('media.reprobe', { ok: true, ref: { ...UNKNOWN, durationMs: 3010 }, error: null } satisfies ReprobeResult)
+    await done
+    expect(t.media()).toEqual(UNKNOWN)
+    expect(t.c.mediaBusy('cue:cue-house-music')).toBe(false)
+  })
 })
 
 describe('cutting while media paths settle', () => {
