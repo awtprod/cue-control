@@ -81,6 +81,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   const showPath = join(dir, 'demo.cueshow')
   const show = JSON.parse(readFileSync(showPath, 'utf8')) as {
     lighting: { outputs: Array<{ kind: string; host?: string; universe?: number; interfaceAddress?: string | null; enabled?: boolean }> }
+    videoOutputs: unknown[]
     scenes: Array<{ cues: Array<{ id: string; timing: { durationMs: number | null } }> }>
   }
   const output = show.lighting.outputs.find((o) => o.kind === 'artnet')
@@ -119,6 +120,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   const noisePacket = Buffer.concat([Buffer.from('Art-Net\0', 'latin1'), Buffer.from([0x00, 0x50, 0, 14, 1, 0, 0, 0, 2, 0]), Buffer.alloc(512, 0x55)])
   noiseTimer = setInterval(() => noise?.send(noisePacket, 6454, '127.0.0.1'), 25)
 
+  const launchedAt = performance.now()
   app = await electron.launch({
     args: isolatedLaunchArgs(join(dir, 'profile'), '--show', showPath),
     cwd: root,
@@ -161,11 +163,34 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
     return w.cue.invoke('lighting.subscribeFrames', { on: true })
   })
 
-  // Idle output streams at ~40 Hz, all dark.
+  // Idle output streams at ~40 Hz, all dark. Measured only once the app has finished starting: the
+  // audio window and the output windows open after the control window has settled, and creating
+  // them holds up main's loop (and with it the 25 ms output tick) for a moment. Ready is main's own
+  // view of them: every window of the show exists, has finished loading, and the outputs are shown.
+  const launched = app
+  const expectedWindows = ['audio', ...show.videoOutputs.map(() => 'output'), 'control'].sort()
+  await expect
+    .poll(
+      () =>
+        launched.evaluate(({ BrowserWindow }) =>
+          BrowserWindow.getAllWindows()
+            .filter((w) => !w.isDestroyed())
+            .map((w) => {
+              const kind = /\/renderer\/(\w+)\//.exec(w.webContents.getURL())?.[1] ?? 'not loaded'
+              const ready = !w.webContents.isLoading() && (kind === 'audio' || w.isVisible()) // the audio window stays hidden
+              return ready ? kind : `${kind} (starting)`
+            })
+            .sort(),
+        ),
+      { timeout: 20_000 },
+    )
+    .toEqual(expectedWindows)
+  const mediaWindowsReadyMs = performance.now() - launchedAt
   await expect.poll(() => packets.length, { timeout: 10_000 }).toBeGreaterThan(5)
-  const idleStart = packets.length
-  await page.waitForTimeout(1_000)
-  const idle = packets.slice(idleStart)
+  // One second by the listener's own clock, starting at a packet.
+  const idleFrom = (packets.at(-1) as Packet).at
+  await expect.poll(() => (packets.at(-1) as Packet).at, { timeout: 5_000 }).toBeGreaterThanOrEqual(idleFrom + 1_000)
+  const idle = packets.filter((p) => p.at > idleFrom && p.at <= idleFrom + 1_000)
   expect(idle.length).toBeGreaterThanOrEqual(34)
   expect(idle.length).toBeLessThanOrEqual(46)
   expect(idle.every((p) => p.portAddress === universe && p.data.length === 512)).toBe(true)
@@ -222,7 +247,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   mkdirSync(join(root, 'artifacts'), { recursive: true })
   writeFileSync(
     join(root, 'artifacts/lighting-e2e.json'),
-    JSON.stringify({ listenOn, universe, foreignPacketsIgnored: foreign, idlePacketsPerSecond: idle.length, riseMs, intermediateSteps: intermediate.length, panicToDarkMs: dark.at - panicAt }, null, 2),
+    JSON.stringify({ listenOn, universe, foreignPacketsIgnored: foreign, mediaWindowsReadyMs, idlePacketsPerSecond: idle.length, riseMs, intermediateSteps: intermediate.length, panicToDarkMs: dark.at - panicAt }, null, 2),
   )
 })
 
@@ -321,6 +346,21 @@ test('blackout holds against Identify; Identify says what it did; Forget clears 
   await ble.getByTestId('identify').click()
   await expect(ble.getByTestId('identify-result')).toHaveText('Identify not sent: This Bluetooth light is not connected, so it cannot flash.')
   // ...and a DMX fixture on an output that is switched off: nothing leaves the computer.
+  // The enumeration on opening Setup finishes after the operator's newer Refresh.
+  await launched.evaluate(({ ipcMain }) => {
+    let first = true
+    ipcMain.removeHandler('system.serialPorts')
+    ipcMain.handle('system.serialPorts', async () => {
+      if (first) {
+        first = false
+        await new Promise<void>((resolve) => ipcMain.once('test.finishInitialPortScan', () => resolve()))
+        return []
+      }
+      return ['port-a', 'port-b'].map((path) => ({
+        path, label: path, serialNumber: 'CLONE', manufacturer: null, vendorId: null, productId: null,
+      }))
+    })
+  })
   await page.getByTestId('setup-tab-outputs').click()
   await page.getByTestId('output-enabled').first().uncheck()
   await expect(page.getByTestId('output-health').first()).toHaveText('Off: nothing is sent')
@@ -329,15 +369,10 @@ test('blackout holds against Identify; Identify says what it did; Forget clears 
   await expect(page.getByTestId('port-identity')).toContainText('Locked to the interface with serial number CUE-E2E-NONE')
   // Two identical serials cannot identify a physical unit. Test operator-selected path mode with sending off.
   await page.getByTestId('output-enabled').last().uncheck()
-  await launched.evaluate(({ ipcMain }) => {
-    ipcMain.removeHandler('system.serialPorts')
-    ipcMain.handle('system.serialPorts', () => ['port-a', 'port-b'].map((path) => ({
-      path, label: path, serialNumber: 'CLONE', manufacturer: null, vendorId: null, productId: null,
-    })))
-  })
   const chooser = page.getByTestId('port-chooser')
   await chooser.getByRole('button', { name: 'Refresh' }).click()
   await chooser.locator('select').selectOption('port-b')
+  expect(await launched.evaluate(({ ipcMain }) => ipcMain.emit('test.finishInitialPortScan'))).toBe(true)
   await chooser.getByRole('checkbox', { name: /Use this port by name only/ }).check()
   await chooser.getByTestId('port-confirm').click()
   await expect(page.getByTestId('port-identity')).toContainText('Saved by port name only')

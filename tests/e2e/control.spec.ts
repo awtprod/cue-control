@@ -954,6 +954,37 @@ test('closing with a half-typed cue name: it is committed and offered for saving
   app = undefined
 })
 
+test('closing while the window is too busy to confirm a half-typed edit asks instead of dropping it', async () => {
+  const showPath = tempDemo()
+  const page = await launch(showPath)
+  const a = app as ElectronApplication
+  await countMessageBoxes(a, 1) // Cancel for "Close without ...?"; Don't Save for "Save changes ...?"
+  await row(page, 'House music').click()
+  await page.getByTestId('cue-name-input').fill('Typed while the window was busy')
+  const mainShow = () => page.evaluate(() => (window as unknown as { cue: { invoke(c: 'show.get'): Promise<{ show: unknown; dirty: boolean }> } }).cue.invoke('show.get'))
+  expect((await mainShow()).dirty).toBe(false)
+  // The window stops answering for longer than main waits for it (1 s), then recovers.
+  void page.evaluate(() => {
+    const until = Date.now() + 3_000
+    while (Date.now() < until) {
+      // busy
+    }
+  }).catch(() => undefined)
+  await new Promise((r) => setTimeout(r, 300))
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await expect.poll(() => boxes(a), { timeout: 5_000 }).toEqual(['Close without the changes that were never applied?'])
+  expect(await controlWindow(a)).toBe(true) // Cancel: still open, the saved show on disk untouched
+  expect(readFileSync(showPath, 'utf8')).not.toContain('Typed while the window was busy')
+
+  // Once it answers again the edit arrives after all, and the next close offers to save it.
+  await expect.poll(async () => JSON.stringify((await mainShow()).show), { timeout: 10_000 }).toContain('Typed while the window was busy')
+  const exited = new Promise<void>((done) => a.process().once('exit', () => done()))
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await exited
+  app = undefined
+  expect(readFileSync(showPath, 'utf8')).not.toContain('Typed while the window was busy') // Don't Save
+})
+
 test('a rejected and unsaved show asks one question when closing (item 9)', async () => {
   const page = await launch(tempDemo())
   const a = app as ElectronApplication

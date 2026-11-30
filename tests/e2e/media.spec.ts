@@ -20,6 +20,7 @@ import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import type { EngineStatus } from '../../src/shared/engine'
 import type { CueApi } from '../../src/shared/ipc'
+import { FIRST_FRAME_TIMEOUT_MS } from '../../src/shared/mediaTiming'
 
 declare global {
   interface Window {
@@ -97,6 +98,13 @@ const cues = [
   videoCue('v-gray-fade', videoRef('e2e-gray.webm', 2_000), { timing: timing({ fadeOutMs: 800 }) }),
   videoCue('v-orange-slow', videoRef('e2e-orange.webm', 2_000), { timing: timing({ fadeInMs: 2_000 }) }),
   videoCue('v-no-frame', videoRef('e2e-audio-only.webm', 4_000), { timing: timing({ fadeInMs: 500 }) }),
+  // Fired with delayVideoLoads(): 700 ms of picture that the output window is slow to bring up,
+  // each with an after-previous follower on another layer (one launch never replaces itself).
+  videoCue('v-late', videoRef('e2e-gray.webm', 2_000), { loop: false, inMs: 500, outMs: 1_200 }),
+  videoCue('v-late-next', videoRef('e2e-orange.webm', 2_000), { start: { trigger: 'after-previous' }, layer: 1, release: { on: 'none' } }),
+  // The same clip with a duration of its own: an operator deadline on the show clock.
+  videoCue('v-deadline', videoRef('e2e-gray.webm', 2_000), { loop: false, inMs: 500, outMs: 1_200, timing: timing({ durationMs: 700 }) }),
+  videoCue('v-deadline-next', videoRef('e2e-orange.webm', 2_000), { start: { trigger: 'after-previous' }, layer: 1, release: { on: 'none' } }),
 ]
 
 function writeShow(): string {
@@ -224,6 +232,159 @@ async function captureOutput(): Promise<{ r: number; g: number; b: number; luma:
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+interface FrameSample {
+  /** Epoch ms on the output window's clock. */
+  at: number
+  /** The <video>'s currentTime (s) as the frame was presented. */
+  position: number
+}
+interface LayerWatch {
+  /** When the layer entered and left the output window (epoch ms on its clock). */
+  addedAt: number
+  removedAt: number | null
+  frames: FrameSample[]
+}
+type FrameWatchWindow = Window & { __frameWatch?: Map<string, LayerWatch> }
+
+/**
+ * Record, inside the output window, the position of every frame a layer presents while it is
+ * visible: from the moment the layer is marked presented (its first frame after the start seek;
+ * the box is transparent before that) and then once per requestVideoFrameCallback, the same
+ * per-frame clock the layer enforces its trim on. Call before firing; read with watched().
+ */
+const watchFrames = (output: Page) =>
+  output.evaluate(() => {
+    const w = window as FrameWatchWindow
+    if (w.__frameWatch) return
+    const records = new Map<string, LayerWatch>()
+    w.__frameWatch = records
+    const now = () => performance.timeOrigin + performance.now()
+    const recordOf = (id: string) => {
+      let record = records.get(id)
+      if (!record) records.set(id, (record = { addedAt: now(), removedAt: null, frames: [] }))
+      return record
+    }
+    const follow = (box: HTMLElement) => {
+      const id = box.dataset['instanceId']
+      const video = box.querySelector('video')
+      if (id === undefined || video === null) return
+      const record = recordOf(id)
+      const onFrame = () => {
+        if (!box.isConnected) return
+        // Frames before the layer is presented (the file's first frame, ahead of the start seek) are never visible.
+        if (box.dataset['presented'] === '1') record.frames.push({ at: now(), position: video.currentTime })
+        video.requestVideoFrameCallback(onFrame)
+      }
+      video.requestVideoFrameCallback(onFrame)
+    }
+    const isLayer = (node: Node): node is HTMLElement => node instanceof HTMLElement && node.classList.contains('layer')
+    const stage = document.getElementById('stage') ?? document.body
+    new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'childList') {
+          for (const node of m.addedNodes) if (isLayer(node)) follow(node)
+          for (const node of m.removedNodes) {
+            const record = isLayer(node) ? records.get(node.dataset['instanceId'] ?? '') : undefined
+            if (record) record.removedAt = now()
+          }
+        } else if (isLayer(m.target) && m.target.dataset['presented'] === '1') {
+          // The frame that made the layer visible, whichever frame callback ran first.
+          const id = m.target.dataset['instanceId']
+          const video = m.target.querySelector('video')
+          if (id !== undefined && video !== null) recordOf(id).frames.push({ at: now(), position: video.currentTime })
+        }
+      }
+    }).observe(stage, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-presented'] })
+  })
+const watched = (output: Page, instanceId: string) =>
+  output.evaluate((id) => {
+    const r = (window as FrameWatchWindow).__frameWatch?.get(id)
+    return r ? { ...r, frames: r.frames.slice() } : null
+  }, instanceId)
+
+/**
+ * In the output window: every <video> gets its file `ms` late (the assignment of `src` is held
+ * back), so its metadata, its decoder and its first frame all come at least that long after
+ * `play`. A slow disk, a cold decoder or a busy machine, made exact. 0 turns it off again.
+ */
+const delayVideoLoads = (output: Page, ms: number) =>
+  output.evaluate((delay) => {
+    const w = window as Window & { __videoLoadDelay?: number }
+    const patched = w.__videoLoadDelay !== undefined
+    w.__videoLoadDelay = delay
+    if (patched) return
+    const src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')
+    if (!src?.set || !src.get) throw new Error('HTMLMediaElement.src is not patchable')
+    const assign = (el: HTMLMediaElement, value: string) => src.set?.call(el, value)
+    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+      configurable: true,
+      enumerable: src.enumerable ?? true,
+      get(this: HTMLMediaElement) {
+        return src.get?.call(this) as string
+      },
+      set(this: HTMLMediaElement, value: string) {
+        const wait = w.__videoLoadDelay ?? 0
+        if (wait <= 0 || !(this instanceof HTMLVideoElement)) assign(this, value)
+        else setTimeout(() => assign(this, value), wait)
+      },
+    })
+  }, ms)
+
+interface LateRun {
+  instanceId: string
+  events: string[]
+  /** All relative to the fire, ms; null = never. */
+  addedMs: number
+  firstFrameMs: number | null
+  removedMs: number | null
+  /** How long the picture was up: first frame to the layer leaving. */
+  visibleMs: number | null
+  positions: number[]
+  /** When the after-previous follower's layer entered the output window (its `play` arrived). */
+  followerAddedMs: number | null
+  report: string
+}
+
+/** Fire `cueId`, wait until its layer has left the output window, and say what was on screen and when. */
+async function runLate(control: Page, output: Page, cueId: string, followerCueId: string, act?: (instanceId: string) => Promise<void>): Promise<LateRun> {
+  const firedAt = Date.now()
+  await fire(control, cueId)
+  const instanceId = await instanceOf(control, cueId)
+  await act?.(instanceId)
+  await expect.poll(async () => (await watched(output, instanceId))?.removedAt ?? null, { timeout: FIRST_FRAME_TIMEOUT_MS + 6_000 }).not.toBeNull()
+  // The follower's `play` is sent in the same engine step that ended the cue: give it a moment to land.
+  await sleep(300)
+  const watch = await watched(output, instanceId)
+  if (!watch) throw new Error(`no layer was ever added for ${cueId}`)
+  const follower = (await status(control)).instances.find((i) => i.cueId === followerCueId)?.instanceId
+  const followerWatch = follower === undefined ? null : await watched(output, follower)
+  const rel = (at: number | null | undefined) => (typeof at === 'number' ? Math.round(at - firedAt) : null)
+  const firstFrameAt = watch.frames[0]?.at ?? null
+  const run = {
+    instanceId,
+    events: await outputEvents(output, instanceId),
+    addedMs: Math.round(watch.addedAt - firedAt),
+    firstFrameMs: rel(firstFrameAt),
+    removedMs: rel(watch.removedAt),
+    visibleMs: firstFrameAt === null || watch.removedAt === null ? null : Math.round(watch.removedAt - firstFrameAt),
+    positions: watch.frames.map((f) => f.position),
+    followerAddedMs: rel(followerWatch?.addedAt),
+  }
+  const report =
+    `${cueId}: ${run.events.join(', ') || 'no events'}; after fire: layer added ${run.addedMs} ms, first frame ${run.firstFrameMs ?? 'never'} ms, layer removed ${run.removedMs ?? 'never'} ms, ` +
+    `visible ${run.visibleMs ?? 0} ms, ${run.positions.length} frames ${run.positions.length > 0 ? `${run.positions[0]?.toFixed(2)}..${run.positions.at(-1)?.toFixed(2)} s` : ''}; ` +
+    `${followerCueId} layer added ${run.followerAddedMs ?? 'never'} ms; engine errors ${JSON.stringify((await status(control)).errors.map((e) => e.message))}`
+  console.log(report)
+  return { ...run, report }
+}
+
+function expectFollowerAtEnd(run: LateRun): void {
+  if (run.followerAddedMs === null || run.removedMs === null) throw new Error(run.report)
+  const delay = run.followerAddedMs - run.removedMs
+  expect(delay, run.report).toBeGreaterThanOrEqual(-50)
+  expect(delay, run.report).toBeLessThanOrEqual(250)
+}
 
 // ---------------------------------------------------------------- tests
 
@@ -643,34 +804,48 @@ test('video: a non-looping clip ends on its own; holdLastFrame keeps its last fr
 test('video: a trimmed clip plays only its region, and a trimmed loop wraps inside it', async () => {
   const { control } = await launch()
   const output = await windowFor('output')
-  const sample = async (id: string, ms: number) => {
-    const out: number[] = []
-    const t0 = Date.now()
-    while (Date.now() - t0 < ms) {
-      // Presented first, then the position: a layer is presented only after its start seek, so a
-      // position read after that is the seeked one (read the other way round, a slow machine can
-      // pair the position from before the seek with a later "presented").
-      const l = await layerOf(output, id)
-      const p = (await hooks(output, (h) => h.positions()))[id]
-      if (p !== null && p !== undefined && l?.presented) out.push(p)
-      await sleep(25)
-    }
-    return out
-  }
+  // Every frame is recorded inside the output window (see watchFrames): a 700 ms cue cannot slip
+  // between two polls from this process.
+  await watchFrames(output)
+
+  const trimFiredAt = Date.now()
   await fire(control, 'v-trim') // 500..1200 ms of a 2 s clip
   const trim = await instanceOf(control, 'v-trim')
-  const tp = await sample(trim, 1_200)
-  console.log(`trim positions: ${tp.map((x) => x.toFixed(2)).join(' ')}`)
-  expect(tp.length).toBeGreaterThan(5)
+  // Until it is over. Two things end it, about a frame apart: the layer reaching its out point
+  // ("ended"), and the engine releasing it out - in = 700 ms after its first frame was reported
+  // ("stopped"). That clock waits for the picture (DESIGN.md 4.3; the late-first-frame tests below).
+  await expect.poll(async () => (await outputEvents(output, trim)).at(-1), { timeout: FIRST_FRAME_TIMEOUT_MS + 5_000 }).toMatch(/^(ended|stopped|error)$/)
+  const trimEvents = await outputEvents(output, trim)
+  const trimWatch = await watched(output, trim)
+  const trimFrames = trimWatch?.frames ?? []
+  const tp = trimFrames.map((f) => f.position)
+  const ms = (a: number | null | undefined, b: number | null | undefined) => (typeof a === 'number' && typeof b === 'number' ? `${Math.round(a - b)} ms` : 'never')
+  const trimReport =
+    `v-trim: ${trimEvents.join(', ')}; after fire: layer added ${ms(trimWatch?.addedAt, trimFiredAt)}, first frame ${ms(trimFrames[0]?.at, trimFiredAt)}, layer removed ${ms(trimWatch?.removedAt, trimFiredAt)}; ` +
+    `${tp.length} frames; engine errors ${JSON.stringify((await status(control)).errors)}`
+  console.log(`trim positions: ${tp.map((x) => x.toFixed(2)).join(' ')}\n${trimReport}`)
+  expect(trimEvents[0], trimReport).toBe('started')
+  expect(trimEvents.at(-1), trimReport).not.toBe('error')
+  expect(tp.length, trimReport).toBeGreaterThan(5)
   expect(tp[0]).toBeGreaterThanOrEqual(0.45)
   expect(tp[0]).toBeLessThan(0.75)
   for (const x of tp) expect(x).toBeLessThanOrEqual(1.25)
   for (const x of tp) expect(x).toBeGreaterThanOrEqual(0.45)
+  // It played forward, and when the layer ended by itself the last frame shown is the one at its
+  // out point (1200 ms, less a frame and the 20 ms margin). When the engine's clock ended it
+  // first (a picture that stalled after its first frame), there is no position to hold it to.
+  for (let k = 1; k < tp.length; k++) expect(tp[k]).toBeGreaterThanOrEqual(tp[k - 1] as number)
+  if (trimEvents.at(-1) === 'ended') expect(tp.at(-1), trimReport).toBeGreaterThanOrEqual(1.1)
   await expect.poll(async () => (await status(control)).instances.length, { timeout: 3_000 }).toBe(0)
 
   await fire(control, 'v-trim-loop') // loop 500..1000 ms
   const loop = await instanceOf(control, 'v-trim-loop')
-  const lp = await sample(loop, 2_000)
+  // The loop has no end of its own: wait for its first frame (bounded by the output window's own
+  // first-frame timeout), then take 2 s of the picture on the output window's clock.
+  await expect.poll(async () => ({ frames: ((await watched(output, loop))?.frames.length ?? 0) > 0, errors: (await status(control)).errors }), { timeout: FIRST_FRAME_TIMEOUT_MS + 5_000 }).toEqual({ frames: true, errors: [] })
+  await sleep(2_200)
+  const loopFrames = (await watched(output, loop))?.frames ?? []
+  const lp = loopFrames.filter((f) => f.at - (loopFrames[0]?.at ?? 0) <= 2_000).map((f) => f.position)
   console.log(`trim loop positions: ${lp.map((x) => x.toFixed(2)).join(' ')}`)
   let wraps = 0
   for (let k = 1; k < lp.length; k++) if ((lp[k] as number) < (lp[k - 1] as number) - 0.2) wraps++
@@ -1038,4 +1213,126 @@ test('opening a saved copy of the show stands by on its first cue; Save As keeps
   const opened = await control.evaluate(() => window.cue.invoke('show.open'))
   expect(opened.ok).toBe(true)
   await expect.poll(playhead, { timeout: 5_000 }).toBe(first)
+})
+
+const LOAD_DELAY_MS = 1_500
+
+test('video: a first frame that comes late does not eat a short clip: it plays its whole region, and its follower starts when it really ends', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  await watchFrames(output)
+  await delayVideoLoads(output, LOAD_DELAY_MS)
+
+  // 500..1200 ms of a 2 s clip (700 ms), whose file reaches the <video> 1.5 s after `play`.
+  const late = await runLate(control, output, 'v-late', 'v-late-next')
+  const { positions: tp, report } = late
+  // The picture came up, after the injected delay, and nothing was reported as a problem.
+  expect(late.events[0], report).toBe('started')
+  expect(late.events.at(-1), report).toMatch(/^(ended|stopped)$/)
+  expect(late.firstFrameMs, report).toBeGreaterThanOrEqual(LOAD_DELAY_MS)
+  expect((await status(control)).errors).toEqual([])
+  // Its region, and only its region, played forward: from the in point to the out point.
+  expect(tp.length, report).toBeGreaterThan(5)
+  expect(tp[0], report).toBeGreaterThanOrEqual(0.45)
+  expect(tp[0], report).toBeLessThan(0.75)
+  for (const x of tp) expect(x, report).toBeGreaterThanOrEqual(0.45)
+  for (const x of tp) expect(x, report).toBeLessThanOrEqual(1.25)
+  for (let k = 1; k < tp.length; k++) expect(tp[k], report).toBeGreaterThanOrEqual(tp[k - 1] as number)
+  // The layer reaching its out point ends it; the engine's own end, 700 ms after the first frame
+  // was reported, is a frame behind and only wins when the picture stalls.
+  if (late.events.at(-1) === 'ended') expect(tp.at(-1), report).toBeGreaterThanOrEqual(1.1)
+  // It was up for its 700 ms, counted from that first frame (not from the fire).
+  expect(late.visibleMs, report).toBeGreaterThanOrEqual(550)
+  expect(late.visibleMs, report).toBeLessThanOrEqual(1_000)
+  // The follower started when the clip really ended: not 700 ms after the fire, and not long after the end.
+  expectFollowerAtEnd(late)
+  expect(late.followerAddedMs as number, report).toBeGreaterThanOrEqual(LOAD_DELAY_MS + 550)
+  test.info().annotations.push({ type: 'late-first-frame', description: report })
+
+  // Without a delay nothing changed: the same cue is up at once and lasts as long.
+  await control.evaluate(() => window.cue.invoke('transport.stopAll'))
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
+  await delayVideoLoads(output, 0)
+  const prompt = await runLate(control, output, 'v-late', 'v-late-next')
+  expect(prompt.events[0], prompt.report).toBe('started')
+  expect(prompt.firstFrameMs as number, prompt.report).toBeLessThan(LOAD_DELAY_MS)
+  if (prompt.events.at(-1) === 'ended') expect(prompt.positions.at(-1), prompt.report).toBeGreaterThanOrEqual(1.1)
+  expect(prompt.visibleMs, prompt.report).toBeGreaterThanOrEqual(550)
+  expect(prompt.visibleMs, prompt.report).toBeLessThanOrEqual(1_000)
+  expectFollowerAtEnd(prompt)
+  expect((await status(control)).errors).toEqual([])
+  await control.evaluate(() => window.cue.invoke('transport.panic')) // the looping follower: nothing left running at close
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
+})
+
+test('video: with a late first frame, a cue duration is still a show-clock deadline, stop and Panic act at once, and a frame that never comes is an error', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  await watchFrames(output)
+  await delayVideoLoads(output, LOAD_DELAY_MS)
+  const clear = async () => {
+    await control.evaluate(() => window.cue.invoke('transport.panic'))
+    await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
+    await expect.poll(() => hooks(output, (h) => h.layers().length), { timeout: 5_000 }).toBe(0)
+  }
+
+  // durationMs 700: the operator's deadline. It ends 700 ms after the fire, before its picture
+  // could come, without an error, and its follower starts then.
+  const deadline = await runLate(control, output, 'v-deadline', 'v-deadline-next')
+  expect(deadline.events, deadline.report).toEqual(['stopped'])
+  expect(deadline.positions, deadline.report).toEqual([])
+  expect(deadline.removedMs as number, deadline.report).toBeGreaterThanOrEqual(600)
+  expect(deadline.removedMs as number, deadline.report).toBeLessThan(LOAD_DELAY_MS)
+  expect(deadline.followerAddedMs as number, deadline.report).toBeLessThan(LOAD_DELAY_MS)
+  expectFollowerAtEnd(deadline)
+  expect((await status(control)).errors).toEqual([])
+  await clear()
+
+  // Stop before the first frame: the layer leaves at once and never shows.
+  const stopped = await runLate(control, output, 'v-late', 'v-late-next', async (id) => {
+    await sleep(200)
+    await control.evaluate((i) => window.cue.invoke('transport.stop', { instanceId: i }), id)
+  })
+  expect(stopped.events, stopped.report).toEqual(['stopped'])
+  expect(stopped.positions, stopped.report).toEqual([])
+  expect(stopped.removedMs as number, stopped.report).toBeLessThan(LOAD_DELAY_MS)
+  expect((await status(control)).errors).toEqual([])
+  await clear()
+
+  // Release before the first frame: the same (there is nothing on screen to fade).
+  const released = await runLate(control, output, 'v-late', 'v-late-next', async (id) => {
+    await sleep(200)
+    await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), id)
+  })
+  expect(released.events, released.report).toEqual(['stopped'])
+  expect(released.positions, released.report).toEqual([])
+  expect(released.removedMs as number, released.report).toBeLessThan(LOAD_DELAY_MS)
+  expect((await status(control)).errors).toEqual([])
+  await clear()
+
+  // Panic before the first frame: everything is gone, nothing follows, and nothing shows later.
+  const panicked = await runLate(control, output, 'v-late', 'v-late-next', async () => {
+    await sleep(200)
+    await control.evaluate(() => window.cue.invoke('transport.panic'))
+  })
+  expect(panicked.positions, panicked.report).toEqual([])
+  expect(panicked.removedMs as number, panicked.report).toBeLessThan(LOAD_DELAY_MS)
+  expect(panicked.followerAddedMs, panicked.report).toBeNull()
+  await sleep(LOAD_DELAY_MS + 500) // past the moment its picture would have come
+  expect(await hooks(output, (h) => h.layers().length)).toBe(0)
+  expect(((await watched(output, panicked.instanceId))?.frames ?? []).length).toBe(0)
+  expect((await status(control)).instances).toEqual([])
+  expect((await status(control)).errors).toEqual([])
+
+  // A frame that never comes inside the output window's own timeout is still reported as an
+  // error, at that timeout; the cue does not wait for ever, and its follower runs.
+  await delayVideoLoads(output, FIRST_FRAME_TIMEOUT_MS + 1_500)
+  const never = await runLate(control, output, 'v-late', 'v-late-next')
+  expect(never.events, never.report).toEqual(['error'])
+  expect(never.positions, never.report).toEqual([])
+  expect(never.removedMs as number, never.report).toBeGreaterThanOrEqual(FIRST_FRAME_TIMEOUT_MS - 50)
+  expect(never.removedMs as number, never.report).toBeLessThan(FIRST_FRAME_TIMEOUT_MS + 1_500)
+  expect((await status(control)).errors.map((e) => e.message)).toEqual([expect.stringMatching(/did not show a frame within 3000 ms/)])
+  expectFollowerAtEnd(never)
+  await clear()
 })

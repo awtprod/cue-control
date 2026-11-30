@@ -1,11 +1,16 @@
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep, type PlatformPath } from 'node:path'
 import type { Show } from '../../shared/schema'
 
-/** The absolute file a stored media path points at, or null when it is relative and the show is untitled. */
-export function resolveMediaPath(stored: string, showFilePath: string | null): string | null {
-  if (isAbsolute(stored)) return resolve(stored)
+const native = { dirname, isAbsolute, resolve }
+
+/**
+ * The absolute file a stored media path points at, or null when it is relative and the show is untitled.
+ * `rules`: another platform's path rules (path.win32), for reasoning about its paths; default: this one's.
+ */
+export function resolveMediaPath(stored: string, showFilePath: string | null, rules: Pick<PlatformPath, 'dirname' | 'isAbsolute' | 'resolve'> = native): string | null {
+  if (rules.isAbsolute(stored)) return rules.resolve(stored)
   if (showFilePath === null) return null
-  return resolve(dirname(showFilePath), stored)
+  return rules.resolve(rules.dirname(showFilePath), stored)
 }
 
 /** How to store an absolute media path: relative (with forward slashes) when inside the show folder, else absolute. */

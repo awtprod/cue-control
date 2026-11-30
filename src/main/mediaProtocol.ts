@@ -73,7 +73,11 @@ export class MediaRegistry {
   /** Files allowed outside the show for a short while (probing a file the operator just picked). Refcounted. */
   private readonly temporary = new Map<string, Entry & { count: number }>()
 
-  constructor(secret: Buffer = randomBytes(32)) {
+  /** `allow`: whether a show's media file may be served at all (network hosts, see mediaTrust.ts). */
+  constructor(
+    secret: Buffer = randomBytes(32),
+    private readonly allow: (absPath: string, showFilePath: string | null) => boolean = () => true,
+  ) {
     this.secret = secret
   }
 
@@ -87,7 +91,7 @@ export class MediaRegistry {
     const add = (ref: MediaRef | null) => {
       if (ref === null) return
       const abs = resolveMediaPath(ref.path, showFilePath)
-      if (abs !== null && isServable(abs, ref.kind)) next.set(this.tokenForPath(abs), { absPath: abs, kind: ref.kind })
+      if (abs !== null && isServable(abs, ref.kind) && this.allow(abs, showFilePath)) next.set(this.tokenForPath(abs), { absPath: abs, kind: ref.kind })
     }
     for (const scene of show.scenes) for (const cue of scene.cues) if (cue.type !== 'light') add(cue.media)
     for (const cue of extraCues) if (cue.type !== 'light') add(cue.media)

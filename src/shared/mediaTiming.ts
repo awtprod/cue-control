@@ -14,3 +14,11 @@ export const HANDOFF_SAFETY_MS = 5_000
  * layer to black underneath an invisible B.
  */
 export const FIRST_FRAME_TIMEOUT_MS = HANDOFF_SAFETY_MS - 2_000
+
+/** A start this late or less is played as if on time (DESIGN.md section 5). */
+export const LATE_START_THRESHOLD_MS = 50
+
+/** How far a late start seeks into the cue, and shortens its fade-in (0 when within the threshold). */
+export function lateOffsetMs(lateByMs: number): number {
+  return lateByMs > LATE_START_THRESHOLD_MS ? lateByMs : 0
+}
