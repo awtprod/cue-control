@@ -89,6 +89,10 @@ class Voice {
   get cue(): AudioCue {
     return this.cmd.cue as AudioCue
   }
+
+  get lateMs(): number {
+    return this.cmd.lateByMs + (performance.timeOrigin + performance.now() - this.receivedAt)
+  }
 }
 
 interface BufferEntry {
@@ -221,12 +225,17 @@ export class AudioPlayer {
     const cue = voice.cue
     const mediaMs = buffer.duration * 1000
     const end = regionEndMs(cue.inMs, cue.outMs, mediaMs) ?? mediaMs
-    const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs: voice.cmd.lateByMs, mediaMs })
+    const lateMs = voice.lateMs
+    const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs, mediaMs })
+    const looping = cue.loop && end > cue.inMs
+    if (!looping && offset >= end / 1000) {
+      this.finish(voice, { kind: 'ended', instanceId: voice.id })
+      return
+    }
     const src = ctx.createBufferSource()
     src.buffer = buffer
     src.connect(env)
     voice.buffer = src
-    const looping = cue.loop && end > cue.inMs
     if (looping) {
       src.loop = true
       src.loopStart = cue.inMs / 1000
@@ -241,7 +250,7 @@ export class AudioPlayer {
     voice.startCtxTime = when
     if (looping) src.start(when, offset)
     else src.start(when, offset, Math.max(0, end / 1000 - offset))
-    this.playing(voice, Math.round(mediaMs))
+    this.playing(voice, Math.round(mediaMs), lateMs)
   }
 
   private async startStreamed(voice: Voice, ctx: SinkContext, env: GainNode, url: string): Promise<void> {
@@ -267,14 +276,28 @@ export class AudioPlayer {
     }
     if (this.abandoned(voice)) return
     const mediaMs = Number.isFinite(el.duration) ? el.duration * 1000 : (cue.media?.durationMs ?? null)
-    const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs: voice.cmd.lateByMs, mediaMs })
-    if (Math.abs(el.currentTime - offset) > 0.02) el.currentTime = offset
+    const end = regionEndMs(cue.inMs, cue.outMs, mediaMs)
+    const seek = (lateMs: number): boolean => {
+      const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs, mediaMs })
+      if (end !== null && (!cue.loop || end <= cue.inMs) && offset >= end / 1000) {
+        this.finish(voice, { kind: 'ended', instanceId: voice.id })
+        return false
+      }
+      if (Math.abs(el.currentTime - offset) > 0.02) el.currentTime = offset
+      return true
+    }
     const node = ctx.createMediaElementSource(el)
     node.connect(env)
     voice.nodes.unshift(node)
     if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
+    if (this.abandoned(voice)) return
+    const beforePlay = voice.lateMs
+    if (!seek(beforePlay)) return
     await withTimeout(Promise.race([el.play(), failed]), LOAD_TIMEOUT_MS, 'Starting the audio file')
     if (this.abandoned(voice)) return
+    // play() also waits for audio data. The envelope is still silent while catching up.
+    const lateMs = voice.lateMs
+    if (lateOffsetMs(lateMs) - lateOffsetMs(beforePlay) > 20 && !seek(lateMs)) return
     const onError = () => this.finish(voice, { kind: 'error', instanceId: voice.id, message: describeMediaError(el.error) })
     el.addEventListener('error', onError)
     voice.listeners.push(() => el.removeEventListener('error', onError))
@@ -287,16 +310,16 @@ export class AudioPlayer {
       },
       onError: (msg) => this.finish(voice, { kind: 'error', instanceId: voice.id, message: msg }),
     })
-    this.playing(voice, mediaMs === null ? null : Math.round(mediaMs))
+    this.playing(voice, mediaMs === null ? null : Math.round(mediaMs), lateMs)
     voice.region.start()
   }
 
   /** The source is running: start the fade-in on the audio clock and report `started`. */
-  private playing(voice: Voice, durationMs: number | null): void {
+  private playing(voice: Voice, durationMs: number | null, lateMs: number): void {
     voice.state = 'playing'
     voice.startedAt = performance.timeOrigin + performance.now()
     const cmd = voice.cmd
-    voice.env?.run(fadeIn(cmd.fadeInCurve, cmd.fadeInMs, lateOffsetMs(cmd.lateByMs)))
+    voice.env?.run(fadeIn(cmd.fadeInCurve, cmd.fadeInMs, lateOffsetMs(lateMs)))
     this.opts.emit({ kind: 'started', instanceId: voice.id, durationMs })
   }
 

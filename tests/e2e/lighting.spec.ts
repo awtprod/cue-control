@@ -74,6 +74,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   const showPath = join(dir, 'demo.cueshow')
   const show = JSON.parse(readFileSync(showPath, 'utf8')) as {
     lighting: { outputs: Array<{ kind: string; host?: string; universe?: number; interfaceAddress?: string | null; enabled?: boolean }> }
+    videoOutputs: unknown[]
     scenes: Array<{ cues: Array<{ id: string; timing: { durationMs: number | null } }> }>
   }
   const output = show.lighting.outputs.find((o) => o.kind === 'artnet')
@@ -112,6 +113,7 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   const noisePacket = Buffer.concat([Buffer.from('Art-Net\0', 'latin1'), Buffer.from([0x00, 0x50, 0, 14, 1, 0, 0, 0, 2, 0]), Buffer.alloc(512, 0x55)])
   noiseTimer = setInterval(() => noise?.send(noisePacket, 6454, '127.0.0.1'), 25)
 
+  const launchedAt = performance.now()
   app = await electron.launch({
     args: isolatedLaunchArgs(join(dir, 'profile'), '--show', showPath),
     cwd: root,
@@ -154,11 +156,34 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
     return w.cue.invoke('lighting.subscribeFrames', { on: true })
   })
 
-  // Idle output streams at ~40 Hz, all dark.
+  // Idle output streams at ~40 Hz, all dark. Measured only once the app has finished starting: the
+  // audio window and the output windows open after the control window has settled, and creating
+  // them holds up main's loop (and with it the 25 ms output tick) for a moment. Ready is main's own
+  // view of them: every window of the show exists, has finished loading, and the outputs are shown.
+  const launched = app
+  const expectedWindows = ['audio', ...show.videoOutputs.map(() => 'output'), 'control'].sort()
+  await expect
+    .poll(
+      () =>
+        launched.evaluate(({ BrowserWindow }) =>
+          BrowserWindow.getAllWindows()
+            .filter((w) => !w.isDestroyed())
+            .map((w) => {
+              const kind = /\/renderer\/(\w+)\//.exec(w.webContents.getURL())?.[1] ?? 'not loaded'
+              const ready = !w.webContents.isLoading() && (kind === 'audio' || w.isVisible()) // the audio window stays hidden
+              return ready ? kind : `${kind} (starting)`
+            })
+            .sort(),
+        ),
+      { timeout: 20_000 },
+    )
+    .toEqual(expectedWindows)
+  const mediaWindowsReadyMs = performance.now() - launchedAt
   await expect.poll(() => packets.length, { timeout: 10_000 }).toBeGreaterThan(5)
-  const idleStart = packets.length
-  await page.waitForTimeout(1_000)
-  const idle = packets.slice(idleStart)
+  // One second by the listener's own clock, starting at a packet.
+  const idleFrom = (packets.at(-1) as Packet).at
+  await expect.poll(() => (packets.at(-1) as Packet).at, { timeout: 5_000 }).toBeGreaterThanOrEqual(idleFrom + 1_000)
+  const idle = packets.filter((p) => p.at > idleFrom && p.at <= idleFrom + 1_000)
   expect(idle.length).toBeGreaterThanOrEqual(34)
   expect(idle.length).toBeLessThanOrEqual(46)
   expect(idle.every((p) => p.portAddress === universe && p.data.length === 512)).toBe(true)
@@ -215,6 +240,6 @@ test('Art-Net packets arrive at ~40 Hz, rise over the fade and go dark on panic'
   mkdirSync(join(root, 'artifacts'), { recursive: true })
   writeFileSync(
     join(root, 'artifacts/lighting-e2e.json'),
-    JSON.stringify({ listenOn, universe, foreignPacketsIgnored: foreign, idlePacketsPerSecond: idle.length, riseMs, intermediateSteps: intermediate.length, panicToDarkMs: dark.at - panicAt }, null, 2),
+    JSON.stringify({ listenOn, universe, foreignPacketsIgnored: foreign, mediaWindowsReadyMs, idlePacketsPerSecond: idle.length, riseMs, intermediateSteps: intermediate.length, panicToDarkMs: dark.at - panicAt }, null, 2),
   )
 })

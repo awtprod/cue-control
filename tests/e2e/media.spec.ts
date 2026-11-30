@@ -533,11 +533,6 @@ test('test hooks are absent from a normal run', async () => {
 // ---------------------------------------------------------------- edge cases in a real browser
 
 test('audio: a fade-out arriving mid fade-in falls from the level reached, never jumping up', async () => {
-  // FIXME(macOS): the same coarse in-page trace as the fade test above (a sample every ~25 ms on
-  // GitHub's macOS runners): "the level reached" is the highest sample in the 15 ms before the
-  // fade-out, and there is often none there (reached = -Infinity; seen on PR #9's macOS run). Needs
-  // the same timer-independent sampler before it can run on macOS.
-  test.fixme(process.platform === 'darwin', 'in-page level trace samples every ~25 ms on macOS runners; see the comment above')
   const { control } = await launch()
   const audio = await windowFor('audio')
   await fire(control, 'a-fade-mid') // fade-in 2000 ms, fade-out 1000 ms
@@ -547,7 +542,9 @@ test('audio: a fade-out arriving mid fade-in falls from the level reached, never
   await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), id)
   const samples = (await traced).filter((x) => x.now !== null) as Array<{ at: number; now: number }>
   const fadeOutAt = (await hooks(audio, (h) => h.commands())).find((c) => c.kind === 'fade-out' && c.instanceId === id)?.at as number
-  const before = samples.filter((x) => x.at < fadeOutAt && x.at > fadeOutAt - 15).map((x) => x.now)
+  // The hidden audio window can sample about every 25 ms on macOS CI.
+  const before = samples.filter((x) => x.at < fadeOutAt && x.at > fadeOutAt - 50).map((x) => x.now)
+  expect(before.length, 'samples just before the fade-out').toBeGreaterThan(0)
   const reached = Math.max(...before)
   const after = samples.filter((x) => x.at >= fadeOutAt)
   console.log(`mid fade-in release: reached ${reached.toFixed(4)}; after ${after.slice(0, 40).map((x) => `${(x.at - fadeOutAt).toFixed(0)}:${x.now.toFixed(4)}`).join(' ')}`)
@@ -597,7 +594,7 @@ test('audio: a late start seeks forward by lateByMs', async () => {
   const v = (await hooks(audio, (h) => h.voices())).find((x) => x.instanceId === id) as Voice
   console.log(`late start: lateByMs ${v.lateByMs}; position ${v.position?.toFixed(3)} s, ${(v.at - (v.startedAt as number)).toFixed(0)} ms after start`)
   expect(v.lateByMs).toBeGreaterThan(200)
-  const expected = v.lateByMs / 1000 + (v.at - (v.startedAt as number)) / 1000
+  const expected = (v.lateByMs + v.at - v.receivedAt) / 1000
   expect(Math.abs((v.position as number) - expected)).toBeLessThan(0.06)
 })
 
@@ -888,4 +885,133 @@ test('media.reprobe reads a cue\'s length again from the loaded show', async () 
   // Only cues of the loaded show; never a path from the renderer.
   expect(await control.evaluate(() => window.cue.invoke('media.reprobe', { cueId: 'no-such-cue' }))).toMatchObject({ ok: false })
   await expect(control.evaluate(() => window.cue.invoke('media.reprobe', { path: '/etc/passwd' } as never))).rejects.toThrow(/Invalid payload/)
+})
+// ---------------------------------------------------------------- audit repairs
+
+const pagesOf = (kind: 'audio' | 'output') => (app as ElectronApplication).windows().filter((w) => !w.isClosed() && w.url().includes(`/renderer/${kind}/`))
+const closeWindowOf = (kind: 'audio' | 'output') =>
+  (app as ElectronApplication).evaluate(({ BrowserWindow }, k) => {
+    BrowserWindow.getAllWindows()
+      .find((w) => !w.isDestroyed() && w.webContents.getURL().includes(`/renderer/${k}/`))
+      ?.close()
+  }, kind)
+
+test('a cancelled Quit leaves the media windows recoverable: a closed output or audio window comes back and the next cue plays (audit finding 5)', async () => {
+  const { control } = await launch()
+  const a = app as ElectronApplication
+  await windowFor('audio')
+  const firstOutput = await windowFor('output')
+  await fire(control, 'v-gray') // loops: the show is running
+  const running = await instanceOf(control, 'v-gray')
+  await expect.poll(async () => (await layerOf(firstOutput, running))?.opacity, { timeout: 5_000 }).toBe(1)
+
+  const edited = await control.evaluate(async () => {
+    const { show } = await window.cue.invoke('show.get')
+    return window.cue.invoke('show.replace', { ...show, name: 'Unsaved media show' })
+  })
+  expect(edited.ok).toBe(true)
+
+  // The operator cancels the combined running-show and unsaved-changes confirmation.
+  await a.evaluate(({ app: electronApp, dialog }) => {
+    const g = globalThis as { __quitAsked?: string[] }
+    g.__quitAsked = []
+    dialog.showMessageBox = ((...args: unknown[]) => {
+      const opts = args.find((x): x is { message: string; cancelId: number } => typeof x === 'object' && x !== null && 'message' in x)
+      g.__quitAsked?.push(opts?.message ?? '')
+      return Promise.resolve({ response: opts?.cancelId ?? 0, checkboxChecked: false })
+    })
+    electronApp.quit()
+  })
+  await expect.poll(() => a.evaluate(() => (globalThis as { __quitAsked?: string[] }).__quitAsked ?? []), { timeout: 5_000 }).toEqual(['A show is running. Stop it and close Cue Control?'])
+  expect(a.windows().some((w) => !w.isClosed() && w.url().includes('/renderer/control/'))).toBe(true)
+
+  // The quit attempt asked every window to close before the answer: the players must still be
+  // there, the same windows, with the cue still playing.
+  await sleep(1_500)
+  expect(pagesOf('output')).toEqual([firstOutput])
+  expect(pagesOf('audio')).toHaveLength(1)
+  expect((await layerOf(firstOutput, running))?.opacity).toBe(1)
+  expect((await status(control)).instances.map((i) => i.instanceId)).toEqual([running])
+  expect((await status(control)).errors).toEqual([])
+
+  // Output window closed afterwards: it is recreated and plays.
+  await control.evaluate(() => window.cue.invoke('transport.stopAll'))
+  await expect.poll(async () => (await status(control)).instances.length, { timeout: 5_000 }).toBe(0)
+  const before = await windowFor('output')
+  await closeWindowOf('output')
+  await expect.poll(() => pagesOf('output').some((p) => p !== before), { timeout: 10_000 }).toBe(true)
+  const output = await windowFor('output')
+  await fire(control, 'v-gray')
+  const v = await instanceOf(control, 'v-gray')
+  await expect.poll(async () => (await layerOf(output, v))?.opacity, { timeout: 8_000 }).toBe(1)
+
+  // The hidden audio window too.
+  const audioBefore = await windowFor('audio')
+  await closeWindowOf('audio')
+  await expect.poll(() => pagesOf('audio').some((p) => p !== audioBefore), { timeout: 10_000 }).toBe(true)
+  const audio = await windowFor('audio')
+  await fire(control, 'a-tone')
+  const tone = await instanceOf(control, 'a-tone')
+  await expect.poll(async () => (await hooks(audio, (h) => h.events())).filter((e) => e.instanceId === tone).map((e) => e.kind), { timeout: 8_000 }).toContain('started')
+  await expect.poll(async () => (await hooks(audio, (h) => h.levels()))[tone] ?? 0, { timeout: 5_000 }).toBeGreaterThan(0.02)
+  expect((await control.evaluate(() => window.cue.invoke('show.save'))).ok).toBe(true)
+})
+
+for (const { mode, cueId } of [
+  { mode: 'buffer', cueId: 'a-fade-mid' },
+  { mode: 'stream', cueId: 'a-stream' },
+]) {
+  test(`audio: ${mode} playback seeks past time spent starting in the player`, async () => {
+    const { control } = await launch()
+    const audio = await windowFor('audio')
+    await audio.evaluate((pause) => {
+      if (pause === 'buffer') {
+        const fetchFile = window.fetch.bind(window)
+        window.fetch = async (...args: Parameters<typeof fetch>) => {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 250))
+          return fetchFile(...args)
+        }
+      } else {
+        const play = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'play')?.value as typeof HTMLMediaElement.prototype.play
+        HTMLMediaElement.prototype.play = async function (this: HTMLMediaElement) {
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 250))
+          await play.call(this)
+        }
+      }
+    }, mode)
+    await fire(control, cueId)
+    const id = await instanceOf(control, cueId)
+    const voice = async () => (await hooks(audio, (h) => h.voices())).find((v) => v.instanceId === id)
+    await expect.poll(async () => (await voice())?.startedAt ?? null).not.toBeNull()
+    const v = await voice()
+    if (!v || v.startedAt === null || v.position === null) throw new Error('playing voice missing')
+    expect(v.mode).toBe(mode)
+    expect(v.startedAt - v.receivedAt).toBeGreaterThanOrEqual(220)
+    const expected = (v.lateByMs + v.at - v.receivedAt) / 1000
+    expect(Math.abs(v.position - expected)).toBeLessThan(0.1)
+  })
+}
+
+test('video starts further into the cue when output setup takes time', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  await output.evaluate(() => {
+    const create = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'createMediaElementSource')?.value as typeof AudioContext.prototype.createMediaElementSource
+    AudioContext.prototype.createMediaElementSource = function (this: AudioContext, element: HTMLMediaElement) {
+      const until = performance.now() + 350
+      while (performance.now() < until) {
+        // Simulate slow setup before the player can seek.
+      }
+      return create.call(this, element)
+    }
+  })
+  await fire(control, 'v-orange-slow')
+  const id = await instanceOf(control, 'v-orange-slow')
+  await expect.poll(async () => {
+    const layer = await layerOf(output, id)
+    return layer?.presented
+  }).toBe(true)
+  const position = (await hooks(output, (h) => h.positions()))[id]
+  expect(position).toBeGreaterThan(0.30)
+  expect((await layerOf(output, id))?.opacity).toBeGreaterThan(0.14)
 })
