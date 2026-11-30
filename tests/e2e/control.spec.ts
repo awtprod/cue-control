@@ -1289,7 +1289,7 @@ test('a file chosen before Save As keeps its path when the probe finishes afterw
     const wc = audio.webContents
     const send = wc.send.bind(wc)
     const probe = globalThis as { releaseProbe?: () => void }
-    wc.send = (channel, ...args) => {
+    wc.send = (channel: string, ...args: unknown[]) => {
       if (channel !== 'media.probe') {
         send(channel, ...args)
         return
