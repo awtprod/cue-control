@@ -257,7 +257,7 @@ export class BleBridge {
   private async request(fixtureId: string, preselect: string | null, preselectId: string | null): Promise<ChosenDevice | null> {
     const bt = this.bluetooth
     if (bt === null) throw new Error(NOT_SUPPORTED_MESSAGE)
-    const light = this.light(fixtureId)
+    let light = this.light(fixtureId)
     this.chooser = { fixtureId, requestId: null, devices: [], preselect, preselectId }
     this.picked = null
     this.notify()
@@ -302,6 +302,17 @@ export class BleBridge {
     if (this.stopped || this.lights.get(fixtureId) !== light) {
       this.notify()
       return null
+    }
+    if (light.device !== null && light.device.id !== device.id) {
+      const previous = light
+      this.lights.delete(fixtureId)
+      this.retire(previous)
+      light = this.light(fixtureId)
+      light.savedName = previous.savedName
+      light.savedId = previous.savedId
+      light.variant = previous.variant
+      light.latest = previous.latest
+      light.blackout = previous.blackout
     }
     if (address !== null) this.addresses.set(device.id, address)
     this.bind(light, device, address)

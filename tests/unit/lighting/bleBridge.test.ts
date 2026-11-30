@@ -167,6 +167,30 @@ describe('BleBridge', () => {
     bridge.stop()
   })
 
+  it('powers off the previous light when the operator chooses a replacement', async () => {
+    const clock = new FakeTimers()
+    const old = new FakeDevice(clock, 'NW-RGB660', 'a')
+    const replacement = new FakeDevice(clock, 'NW-RGB480', 'b')
+    let chosen = old
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(chosen) }, clock)
+    bridge.start()
+    const cue = { ...command(0.8), deviceName: old.name }
+    emit('ble.command', cue)
+    await bridge.choose('key')
+    await clock.advance(200)
+    const prior = old.written.length
+    chosen = replacement
+    await bridge.choose('key')
+    emit('ble.command', cue) // The old saved name can still arrive while the operator's choice is saved.
+    await clock.advance(200)
+    expect(old.written.slice(prior)).toEqual(['78 81 01 02 FC'])
+    expect(old.gatt.connected).toBe(false)
+    expect(replacement.written).toHaveLength(2)
+    expect(bridge.getSnapshot().lights.key?.deviceName).toBe(replacement.name)
+    bridge.stop()
+  })
+
   it('waits for power-off before a new fixture can drive the same physical light', async () => {
     const clock = new FakeTimers()
     const device = new FakeDevice(clock)
