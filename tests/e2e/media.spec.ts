@@ -1129,9 +1129,12 @@ test('a cancelled Quit leaves the media windows recoverable: a closed output or 
   await expect.poll(async () => (await hooks(audio, (h) => h.levels()))[tone] ?? 0, { timeout: 5_000 }).toBeGreaterThan(0.02)
 })
 
-/** In the output window: make AudioContexts that `stuck` picks report `suspended` and never resume. */
-const stickContexts = (output: Page, which: 'with-a-device' | 'all') =>
-  output.evaluate((w) => {
+/**
+ * In the output window: make AudioContexts that `stuck` picks report `suspended` and never resume.
+ * Their `resume()` settles without effect, or (`hangs`) never settles at all.
+ */
+const stickContexts = (output: Page, which: 'with-a-device' | 'all', resumes: 'settles' | 'hangs' = 'settles') =>
+  output.evaluate(([w, r]) => {
     const real = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'state') ?? Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state')
     const stuck = (ctx: AudioContext) => w === 'all' || (ctx as AudioContext & { sinkId?: unknown }).sinkId !== ''
     Object.defineProperty(AudioContext.prototype, 'state', {
@@ -1142,9 +1145,10 @@ const stickContexts = (output: Page, which: 'with-a-device' | 'all') =>
     })
     const resume = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'resume')?.value as (this: AudioContext) => Promise<void>
     AudioContext.prototype.resume = function (this: AudioContext) {
-      return stuck(this) ? Promise.resolve() : resume.call(this)
+      if (!stuck(this)) return resume.call(this)
+      return r === 'hangs' ? new Promise<void>(() => undefined) : Promise.resolve()
     }
-  }, which)
+  }, [which, resumes] as const)
 
 test("video: when the show's audio device will not run, the soundtrack plays on the system default (audit finding 9)", async () => {
   const { control } = await launch(undefined, ['--use-fake-device-for-media-stream'])
@@ -1167,6 +1171,30 @@ test("video: when the show's audio device will not run, the soundtrack plays on 
   expect(contexts.find((c) => c.key === target)).toMatchObject({ state: 'suspended', sinkId: target })
   expect(contexts.find((c) => c.key === '')?.state).toBe('running')
   await expect.poll(async () => (await layerOf(output, id))?.opacity, { timeout: 5_000 }).toBe(1)
+  expect((await status(control)).errors).toEqual([])
+})
+
+test("video: the first video on a device whose resume never settles has its sound on the system default, not muted (audit finding 9)", async () => {
+  const { control } = await launch(undefined, ['--use-fake-device-for-media-stream'])
+  const output = await windowFor('output')
+  const outputs = await control.evaluate(async () => (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audiooutput').map((d) => d.deviceId))
+  const target = outputs.find((d) => d !== 'default') as string
+  expect(target).toBeDefined()
+  // Opening the device waits for its first resume, which never comes: longer than the whole sound
+  // route budget. The default is running all along.
+  await stickContexts(output, 'with-a-device', 'hangs')
+  await control.evaluate(async (d) => {
+    const { show } = await window.cue.invoke('show.get')
+    show.settings.audioOutputDeviceId = d
+    const res = await window.cue.invoke('show.replace', show)
+    if (!res.ok) throw new Error(res.error)
+  }, target)
+  await fire(control, 'v-blue') // the first video of this output window on that device
+  const id = await instanceOf(control, 'v-blue')
+  await expect.poll(async () => (await layerOf(output, id))?.opacity, { timeout: 5_000 }).toBe(1)
+  expect((await hooks(output, (h) => h.videoSinks()))[id]).toBe('')
+  expect(await output.evaluate((i) => document.querySelector<HTMLVideoElement>(`.layer[data-instance-id="${i}"] video`)?.muted, id)).toBe(false)
+  expect((await hooks(output, (h) => h.contexts())).find((c) => c.key === '')?.state).toBe('running')
   expect((await status(control)).errors).toEqual([])
 })
 
