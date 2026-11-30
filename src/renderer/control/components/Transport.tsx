@@ -7,7 +7,7 @@ import { cueLabel, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatPercent } from '../model/format'
 import { goPlan } from '../model/steps'
 import { shallowArrayEqual } from '../state/store'
-import { useController, useSession, useStatus, useUi } from '../state/hooks'
+import { useController, useScript, useSession, useStatus, useUi } from '../state/hooks'
 import { TypeIcon, UndoIcon } from './icons'
 
 const mod = window.cue.platform === 'darwin' ? '⌘' : 'Ctrl+'
@@ -20,6 +20,7 @@ export function FileBar() {
   const canUndo = useSession((s) => s.canUndo)
   const canRedo = useSession((s) => s.canRedo)
   const mode = useUi((u) => u.mode)
+  const scriptOpen = useScript((s) => s.open)
   const edit = mode === 'edit'
   return (
     <header className="filebar">
@@ -58,6 +59,9 @@ export function FileBar() {
         </button>
       </div>
       <div className="tool-actions">
+        <button type="button" aria-pressed={scriptOpen} className={scriptOpen ? 'on' : ''} onClick={() => c.scripts.toggleOpen()} data-testid="toggle-script" title="Show the script beside the cue list">
+          Script
+        </button>
         <button type="button" onClick={() => c.openDialog('setup')} disabled={!edit} data-testid="open-setup" title="Outputs, fixtures and show settings">
           Setup
         </button>

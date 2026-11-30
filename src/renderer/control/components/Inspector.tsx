@@ -10,7 +10,8 @@ import { cueLabel, describeEnding, describeStart, releaseOptions, TRIGGER_OPTION
 import * as E from '../model/edits'
 import { mediaLiveMs } from '../model/envelope'
 import { formatMs } from '../model/format'
-import { useController, useSession, useUi } from '../state/hooks'
+import { describeAnchor } from '../model/script'
+import { useController, useScript, useSession, useUi } from '../state/hooks'
 import { shallowArrayEqual } from '../state/store'
 import { CurvePicker, EnvelopeEditor } from './Envelope'
 import { DraftInput, Select, TimeField, Toggle } from './fields'
@@ -189,11 +190,61 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
       {cue.type === 'video' && <VideoFields cue={cue} />}
       {cue.type === 'light' && <LookEditor cue={cue} />}
 
+      <ScriptSection cue={cue} />
+
       <Section title="Notes and colour">
         <ColorSwatches label="Cue colour" value={cue.color} onChange={(color) => change((q) => ({ ...q, color }))} />
         <NotesField value={cue.notes} onCommit={(notes) => change((q) => (q.notes === notes ? q : { ...q, notes }))} />
       </Section>
     </div>
+  )
+}
+
+/** Where the cue is marked in the show's script, with a way to show, mark or unmark it. */
+function ScriptSection({ cue }: { cue: Cue }) {
+  const c = useController()
+  const hasScript = useSession((s) => s.show.script !== null)
+  const format = useScript((s) => (s.doc.status === 'ready' && s.doc.ok ? s.doc.content.format : null))
+  if (!hasScript && cue.script === null) return null
+  return (
+    <Section title="Script" testId="script-section">
+      <div className="insp-script">
+        {cue.script !== null ? (
+          <>
+            <span data-testid="cue-script-where">Marked at {describeAnchor(cue.script, format)}</span>
+            <button type="button" onClick={() => c.scripts.reveal(cue.id)} data-testid="cue-script-show">
+              Show
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                c.scripts.reveal(cue.id)
+                c.scripts.setPlacing(true)
+              }}
+            >
+              Move…
+            </button>
+            <button type="button" onClick={() => c.scripts.place(cue.id, null)} data-testid="cue-script-clear">
+              Unmark
+            </button>
+          </>
+        ) : (
+          <>
+            <span className="muted">Not marked in the script.</span>
+            <button
+              type="button"
+              onClick={() => {
+                c.scripts.toggleOpen(true)
+                c.scripts.setPlacing(true)
+              }}
+              data-testid="cue-script-mark"
+            >
+              Mark in script…
+            </button>
+          </>
+        )}
+      </div>
+    </Section>
   )
 }
 

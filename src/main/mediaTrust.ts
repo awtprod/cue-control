@@ -98,19 +98,24 @@ export class MediaTrust {
     return home !== null && home.kind === 'network' && home.host === where.host
   }
 
-  /** The network hosts `show` names that are not trusted, in the order they appear, each once. */
+  /** The network hosts `show` names (media and script) that are not trusted, in the order they appear, each once. */
   untrustedHosts(show: Show, showFilePath: string | null): string[] {
     const found = new Set<string>()
+    const check = (stored: string) => {
+      // Production: this platform's own rules. (Tests reason about Windows paths from anywhere.)
+      const abs = resolveMediaPath(stored, showFilePath, this.platform === 'win32' ? win32 : undefined)
+      if (abs === null) return
+      const where = mediaLocation(abs, this.platform)
+      if (where.kind === 'network' && !this.allows(abs, showFilePath)) found.add(where.host)
+    }
     for (const scene of show.scenes) {
       for (const cue of scene.cues) {
         if (cue.type === 'light' || cue.media === null) continue
-        // Production: this platform's own rules. (Tests reason about Windows paths from anywhere.)
-        const abs = resolveMediaPath(cue.media.path, showFilePath, this.platform === 'win32' ? win32 : undefined)
-        if (abs === null) continue
-        const where = mediaLocation(abs, this.platform)
-        if (where.kind === 'network' && !this.allows(abs, showFilePath)) found.add(where.host)
+        check(cue.media.path)
       }
     }
+    // The script is read by main like media, so its computer is asked about too (last: it is not played).
+    if (show.script !== null) check(show.script.path)
     return [...found]
   }
 

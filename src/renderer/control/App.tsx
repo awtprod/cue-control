@@ -1,6 +1,6 @@
-// The operator window: file bar, transport, scenes | cue list (+ running dock) | inspector.
+// The operator window: file bar, transport, scenes | cue list (+ running dock) | inspector | script.
 
-import { useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react'
+import { useEffect, useRef, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react'
 import { ActivePanel } from './components/ActivePanel'
 import { CueList } from './components/CueList'
 import { Dialog } from './components/Dialog'
@@ -13,7 +13,8 @@ import { FileBar, TransportBar } from './components/Transport'
 import { CloseIcon } from './components/icons'
 import { handleShortcut, isTyping, SHORTCUTS } from './shortcuts'
 import { describeRejection } from './model/rejection'
-import { useController, useSession, useUi } from './state/hooks'
+import { useController, useScript, useSession, useUi } from './state/hooks'
+import { ScriptPane } from './script/ScriptPane'
 
 function Splitter({ axis, onDrag, label, value, min, max }: { axis: 'x' | 'y'; onDrag: (delta: number) => void; label: string; value: number; min: number; max: number }) {
   const last = useRef<number | null>(null)
@@ -49,6 +50,40 @@ function Splitter({ axis, onDrag, label, value, min, max }: { axis: 'x' | 'y'; o
         e.stopPropagation()
       }}
     />
+  )
+}
+
+function subscribeResize(onChange: () => void): () => void {
+  window.addEventListener('resize', onChange)
+  return () => window.removeEventListener('resize', onChange)
+}
+const windowWidth = () => window.innerWidth
+
+/** Edit mode on a window too narrow for the inspector and the script side by side: one column, two tabs. */
+function SideTabs() {
+  const c = useController()
+  const tab = useScript((s) => s.sideTab)
+  return (
+    <div className="side-tabbed">
+      <div className="side-tabs" role="tablist" aria-label="Right-hand panel">
+        {(['inspector', 'script'] as const).map((t) => (
+          <button key={t} type="button" role="tab" aria-selected={tab === t} className={tab === t ? 'on' : ''} onClick={() => c.scripts.setSideTab(t)} data-testid={`side-tab-${t}`}>
+            {t === 'inspector' ? 'Inspector' : 'Script'}
+          </button>
+        ))}
+      </div>
+      {/* Both stay mounted, so switching tabs keeps the script's place and never re-reads a PDF. */}
+      <div className="side-tab-panel" hidden={tab !== 'script'}>
+        <PanelBoundary key="script" name="script" id="script">
+          <ScriptPane />
+        </PanelBoundary>
+      </div>
+      <div className="side-tab-panel" hidden={tab !== 'inspector'}>
+        <PanelBoundary key="inspector" name="inspector" id="inspector" className="inspector">
+          <Inspector />
+        </PanelBoundary>
+      </div>
+    </div>
   )
 }
 
@@ -161,6 +196,8 @@ export function App() {
   const mode = useUi((u) => u.mode)
   const dialog = useUi((u) => u.dialog)
   const layout = useUi((u) => u.layout)
+  const scriptOpen = useScript((s) => s.open)
+  const scriptWidth = useScript((s) => s.width)
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => handleShortcut(c, e)
@@ -213,24 +250,34 @@ export function App() {
   const clampW = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v))
   const sidebar = clampW(layout.sidebar, 150, 340)
   const inspector = clampW(layout.inspector, 320, 720)
-  // The inspector gives way on narrow windows so the cue list always keeps ~550 px.
-  const inspectorCol = `max(320px, min(${inspector}px, calc(100vw - ${sidebar + 560}px)))`
+  const script = clampW(scriptWidth, 300, 1600)
   const edit = mode === 'edit'
+  // Inspector and script side by side need room for both beside a usable cue list; below that, Edit
+  // mode shows them as two tabs of one column.
+  const width = useSyncExternalStore(subscribeResize, windowWidth)
+  const tabbed = edit && scriptOpen && width < sidebar + 12 + 450 + 320 + 6 + 300
+  // The script pane, then the inspector, give way on narrow windows so the cue list keeps ~450 px.
+  const scriptCol = `max(300px, min(${script}px, calc(100vw - ${sidebar + 460 + (edit ? 320 : 0)}px)))`
+  const inspectorCol = scriptOpen && !tabbed ? `max(320px, min(${inspector}px, calc(100vw - ${sidebar + 460 + 300}px - ${scriptCol})))` : `max(320px, min(${inspector}px, calc(100vw - ${sidebar + 560}px)))`
+  // With the script open, the running cues sit under the cue list in Show mode too, and the
+  // script takes the right-hand side.
+  const dockUnderList = edit || scriptOpen
+  const columns = [`${sidebar}px 6px minmax(0, 1fr)`]
+  if (edit) columns.push(`6px ${inspectorCol}`)
+  else if (!scriptOpen) columns.push('6px minmax(360px, 34%)')
+  if (scriptOpen && !tabbed) columns.push(`6px ${scriptCol}`)
 
   return (
     <div className={`app mode-${mode}`} data-mode={mode} style={{ ['--sidebar-w' as string]: `${sidebar}px`, ['--inspector-w' as string]: inspectorCol }}>
       <FileBar />
       <TransportBar />
       <SyncBanner />
-      <div
-        className="workspace"
-        style={{ gridTemplateColumns: edit ? `${sidebar}px 6px minmax(0, 1fr) 6px ${inspectorCol}` : `${sidebar}px 6px minmax(0, 1fr) 6px minmax(360px, 34%)` }}
-      >
+      <div className="workspace" style={{ gridTemplateColumns: columns.join(' ') }}>
         <PanelBoundary name="scenes" id="sidebar" className="scenes">
           <SceneSidebar />
         </PanelBoundary>
         <Splitter axis="x" label="Resize scenes" value={sidebar} min={150} max={340} onDrag={(d) => c.setLayout({ sidebar: clampW(sidebar + d, 150, 340) })} />
-        {edit ? (
+        {dockUnderList ? (
           <div className="center" style={{ gridTemplateRows: `minmax(0, 1fr) 6px ${clampW(layout.dock, 90, 480)}px` }}>
             <PanelBoundary key="list-edit" name="cue list" id="list">
               <CueList />
@@ -248,18 +295,33 @@ export function App() {
           </div>
         )}
         {edit ? (
-          <Splitter axis="x" label="Resize inspector" value={inspector} min={320} max={720} onDrag={(d) => c.setLayout({ inspector: clampW(inspector - d, 320, 720) })} />
+          <>
+            <Splitter axis="x" label="Resize inspector" value={inspector} min={320} max={720} onDrag={(d) => c.setLayout({ inspector: clampW(inspector - d, 320, 720) })} />
+            {tabbed ? (
+              <SideTabs />
+            ) : (
+              <PanelBoundary key="inspector" name="inspector" id="inspector" className="inspector">
+                <Inspector />
+              </PanelBoundary>
+            )}
+          </>
         ) : (
-          <div className="splitter-gap" />
+          !scriptOpen && (
+            <>
+              <div className="splitter-gap" />
+              <PanelBoundary key="running-side" name="running cues" id="running">
+                <ActivePanel />
+              </PanelBoundary>
+            </>
+          )
         )}
-        {edit ? (
-          <PanelBoundary key="inspector" name="inspector" id="inspector" className="inspector">
-            <Inspector />
-          </PanelBoundary>
-        ) : (
-          <PanelBoundary key="running-side" name="running cues" id="running">
-            <ActivePanel />
-          </PanelBoundary>
+        {scriptOpen && !tabbed && (
+          <>
+            <Splitter axis="x" label="Resize script" value={script} min={300} max={1600} onDrag={(d) => c.scripts.setPrefs({ width: clampW(script - d, 300, 1600) })} />
+            <PanelBoundary key="script" name="script" id="script" className="script-col">
+              <ScriptPane />
+            </PanelBoundary>
+          </>
         )}
       </div>
       <Toasts />

@@ -6,6 +6,7 @@ import type { EngineStatus, FixtureState, MediaCommand } from './engine'
 import { MediaEventSchema } from './engine'
 import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
 import type { ShowProblem } from './problems'
+import type { ScriptLoadResult } from './script'
 import { MediaKindSchema, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
 
 export * from './ipcChannels'
@@ -136,6 +137,10 @@ export const invokeRequestSchemas = {
   }),
   /** Which media files of the loaded show cannot be read right now (main resolves the paths itself). */
   'media.check': none,
+  /** Shows a file dialog for the show's script and reads the picked file. */
+  'script.pick': none,
+  /** Reads the loaded show's script again (the path comes from main's copy of the show). */
+  'script.load': none,
 } as const satisfies Record<InvokeChannel, z.ZodType>
 
 export interface InvokeResults {
@@ -167,6 +172,10 @@ export interface InvokeResults {
   /** stored path -> stored path relative to `to` (unchanged when it cannot be resolved). */
   'show.mapMediaPaths': Record<string, string>
   'media.check': MediaCheckResult
+  /** null when the dialog was cancelled. A file that cannot be read still returns its path, with the reason. */
+  'script.pick': ScriptLoadResult | null
+  /** null when the loaded show has no script. */
+  'script.load': ScriptLoadResult | null
 }
 
 /** Cues of the loaded show whose media file cannot be read (missing, unreadable, or unresolvable). */
