@@ -51,6 +51,8 @@ export function soundRoute<C extends ContextLike>(deps: SoundRouteDeps<C>): Prom
   const left = () => Math.max(0, SOUND_ROUTE_MS - (deps.now() - start))
   const timers = new Set<unknown>()
   const never = new Promise<SoundRoute<C>>(() => undefined)
+  /** The context the show plays on, once it is open: where the sound stays when nothing runs. */
+  let shown: C | null = null
   let decided = false
   /** The answer, from whichever branch gets here first. The others get nothing, and log nothing. */
   const decide = (route: SoundRoute<C>, message?: string, err?: unknown): Promise<SoundRoute<C>> => {
@@ -58,6 +60,8 @@ export function soundRoute<C extends ContextLike>(deps: SoundRouteDeps<C>): Prom
     decided = true
     for (const timer of timers) deps.clearTimeout(timer)
     timers.clear()
+    // A timed-out resume can still succeed while the default is opening.
+    if (shown?.state === 'running') return Promise.resolve({ ctx: shown, problem: null })
     if (message !== undefined) deps.log('warn', message, err)
     return Promise.resolve(route)
   }
@@ -72,8 +76,6 @@ export function soundRoute<C extends ContextLike>(deps: SoundRouteDeps<C>): Prom
       timers.add(timer)
     })
   const deviceId = Promise.resolve().then(() => deps.deviceId())
-  /** The context the show plays on, once it is open: where the sound stays when nothing runs. */
-  let shown: C | null = null
   /** Routed anyway when there is a context: it is still being resumed, and the sound is back the moment it runs. */
   const nothing = () =>
     decide(

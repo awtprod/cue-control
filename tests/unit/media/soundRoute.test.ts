@@ -276,6 +276,15 @@ describe('video sound route with both outputs open and suspended', () => {
     expect(clock.pending()).toBe(0)
   })
 
+  it.each(['resumes', 'hangs'] as const)('keeps the recovered show device when the default %s', async (mode) => {
+    await openSuspended(null, mode === 'resumes' ? { resumeMode: 'ok', resumeDelayMs: 1_000 } : { resumeMode: 'hangs' })
+    const device = await openSuspended('usb-1', { resumeMode: 'ok', resumeDelayMs: 700 })
+    const { value, tookMs } = await settle(route('usb-1'))
+    expect(value).toEqual({ ctx: device, problem: null })
+    expect(tookMs).toBeLessThanOrEqual(SOUND_ROUTE_MS)
+    expect(routeLogs).toEqual([])
+  })
+
   it('the default is used when it runs 5 ms before the route budget ends', async () => {
     const fallback = await openSuspended(null, { resumeMode: 'ok', resumeDelayMs: SOUND_ROUTE_MS - SOUND_RESUME_MS - 5 })
     await openSuspended('usb-1', { resumeMode: 'hangs' })
