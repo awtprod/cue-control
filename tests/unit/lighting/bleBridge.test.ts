@@ -127,6 +127,139 @@ const command = (intensity: number): BleCommand => ({
 })
 
 describe('BleBridge', () => {
+  it('rejects a light already owned by another fixture and accepts a distinct light', async () => {
+    const clock = new FakeTimers()
+    const first = new FakeDevice(clock, 'NW-RGB660', 'a')
+    const second = new FakeDevice(clock, 'NW-RGB660', 'b')
+    let picked = first
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(picked) }, clock)
+    bridge.start()
+    emit('ble.command', command(0.5))
+    emit('ble.command', { ...command(0.8), fixtureId: 'fill' })
+    await bridge.choose('key')
+    await clock.advance(200)
+    await expect(bridge.choose('fill')).rejects.toThrow(/already assigned to fixture.*key/)
+    expect(bridge.getSnapshot().lights.fill?.hasDevice).toBe(false)
+    expect(first.gatt.connected).toBe(true)
+    picked = second
+    expect(await bridge.choose('fill')).toMatchObject({ deviceName: second.name })
+    await clock.advance(200)
+    expect(first.connects).toHaveLength(1)
+    expect(second.connects).toHaveLength(1)
+    bridge.stop()
+  })
+
+  it('sends power-off before releasing a removed light and drops waiting colour frames', async () => {
+    const clock = new FakeTimers()
+    const device = new FakeDevice(clock)
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(device) }, clock)
+    bridge.start()
+    emit('ble.command', command(0.5))
+    await bridge.choose('key')
+    await clock.advance(0)
+    emit('ble.fixtures', { fixtureIds: [] })
+    expect(bridge.getSnapshot().lights.key).toBeUndefined()
+    expect(device.gatt.connected).toBe(true)
+    await clock.advance(200)
+    expect(device.written).toEqual(['78 81 01 01 FB', '78 81 01 02 FC'])
+    expect(device.gatt.connected).toBe(false)
+    bridge.stop()
+  })
+
+  it('uses the newly saved device for a fixture and powers off the old one', async () => {
+    const clock = new FakeTimers()
+    const old = new FakeDevice(clock, 'NW-RGB660', 'a')
+    const replacement = new FakeDevice(clock, 'NW-RGB480', 'b')
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, {
+      requestDevice: () => Promise.resolve(old),
+      getDevices: () => Promise.resolve([old, replacement]),
+    }, clock)
+    bridge.start()
+    emit('ble.command', { ...command(0.5), deviceName: old.name })
+    await clock.advance(200)
+    const prior = old.written.length
+    emit('ble.command', { ...command(0.8), deviceName: replacement.name })
+    await clock.advance(200)
+    expect(old.written.slice(prior)).toEqual(['78 81 01 02 FC'])
+    expect(old.gatt.connected).toBe(false)
+    expect(replacement.written).toHaveLength(2)
+    expect(bridge.getSnapshot().lights.key?.deviceName).toBe(replacement.name)
+    bridge.stop()
+  })
+
+  it('powers off the previous light when the operator chooses a replacement', async () => {
+    const clock = new FakeTimers()
+    const old = new FakeDevice(clock, 'NW-RGB660', 'a')
+    const replacement = new FakeDevice(clock, 'NW-RGB480', 'b')
+    let chosen = old
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(chosen) }, clock)
+    bridge.start()
+    const cue = { ...command(0.8), deviceName: old.name }
+    emit('ble.command', cue)
+    await bridge.choose('key')
+    await clock.advance(200)
+    const prior = old.written.length
+    chosen = replacement
+    await bridge.choose('key')
+    emit('ble.command', cue) // The old saved name can still arrive while the operator's choice is saved.
+    await clock.advance(200)
+    expect(old.written.slice(prior)).toEqual(['78 81 01 02 FC'])
+    expect(old.gatt.connected).toBe(false)
+    expect(replacement.written).toHaveLength(2)
+    expect(bridge.getSnapshot().lights.key?.deviceName).toBe(replacement.name)
+    bridge.stop()
+  })
+
+  it('waits for power-off before a new fixture can drive the same physical light', async () => {
+    const clock = new FakeTimers()
+    const device = new FakeDevice(clock)
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, {
+      requestDevice: () => Promise.resolve(device),
+      getDevices: () => Promise.resolve([device]),
+    }, clock)
+    bridge.start()
+    emit('ble.command', { ...command(0.5), deviceName: device.name })
+    await clock.advance(0)
+    emit('ble.fixtures', { fixtureIds: [] })
+    emit('ble.command', { ...command(0.6), fixtureId: 'next', deviceName: device.name })
+    await clock.advance(200)
+    expect(device.written).toEqual(['78 81 01 01 FB', '78 81 01 02 FC', '78 81 01 01 FB', '78 87 05 3C 20 32 00 00 92'])
+    expect(device.gatt.connected).toBe(true)
+    bridge.stop()
+  })
+
+  it('assigns a retiring device to only one of two fixtures that saved it', async () => {
+    const clock = new FakeTimers()
+    const device = new FakeDevice(clock)
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, {
+      requestDevice: () => Promise.resolve(device),
+      getDevices: () => Promise.resolve([device]),
+    }, clock)
+    bridge.start()
+    const chosen = bridge.choose('key')
+    emit('ble.devices', { requestId: 1, devices: [{ deviceId: 'AA:01', deviceName: device.name }], done: false })
+    bridge.pick('AA:01')
+    await chosen
+    const cue = { ...command(0.5), deviceName: device.name, deviceId: 'AA:01' }
+    emit('ble.command', cue)
+    await clock.advance(0)
+
+    emit('ble.fixtures', { fixtureIds: ['first', 'second'] })
+    emit('ble.command', { ...cue, fixtureId: 'first' })
+    emit('ble.command', { ...cue, fixtureId: 'second' })
+    await clock.advance(200)
+    expect(bridge.getSnapshot().lights.first).toMatchObject({ hasDevice: true, connection: 'connected' })
+    expect(bridge.getSnapshot().lights.second).toMatchObject({ hasDevice: false, needsReselect: true })
+    expect(device.connects).toHaveLength(2)
+    bridge.stop()
+  })
+
   it.each(['success', 'failure'])('keeps a replacement light connected after late %s from the old binding', async (outcome) => {
     const clock = new FakeTimers()
     const old = new FakeDevice(clock, 'NW-A', 'a')
@@ -586,7 +719,7 @@ describe('BleBridge', () => {
       emit('ble.fixtures', { fixtureIds: ['key'] })
       emit('ble.command', { ...command(1), deviceName: 'NW-RGB480' })
       await clock.advance(60_000)
-      expect(oldLight.attempted).toHaveLength(before) // the new brightness never reached the old light
+      expect(oldLight.attempted.slice(before)).toEqual(['78 81 01 02 FC'])
       expect(oldLight.disconnects).toBe(1)
       expect(bridge.getSnapshot().lights['key']).toMatchObject({ hasDevice: false, deviceName: 'NW-RGB480', needsReselect: true })
       expect(clock.pending).toBe(0) // no reconnect or retry left running against the old light
@@ -608,7 +741,7 @@ describe('BleBridge', () => {
       const before = oldLight.attempted.length
       emit('ble.command', { ...command(1), deviceName: 'NW-RGB660', deviceId: 'AA:02' })
       await clock.advance(1_000)
-      expect(oldLight.attempted).toHaveLength(before)
+      expect(oldLight.attempted.slice(before)).toEqual(['78 81 01 02 FC'])
       expect(bridge.getSnapshot().lights['key']).toMatchObject({ hasDevice: false, needsReselect: true })
       bridge.stop()
     })
@@ -675,7 +808,7 @@ describe('BleBridge', () => {
       bridge.stop()
     })
 
-    it('a connected light of a removed fixture is disconnected at once', async () => {
+    it('a connected light of a removed fixture is powered off before disconnecting', async () => {
       const clock = new FakeTimers()
       const light = new FakeDevice(clock)
       const { api, emit } = fakeApi()
@@ -685,6 +818,8 @@ describe('BleBridge', () => {
       await bridge.choose('key')
       await clock.advance(200)
       emit('ble.fixtures', { fixtureIds: ['someone-else'] })
+      await clock.advance(0)
+      expect(light.written.at(-1)).toBe('78 81 01 02 FC')
       expect(light.disconnects).toBe(1)
       expect(bridge.getSnapshot().lights['key']).toBeUndefined()
       await clock.advance(60_000)
@@ -707,10 +842,11 @@ describe('BleBridge', () => {
       expect(bridge.getSnapshot().lights['key']).toMatchObject({ connection: 'connected' })
 
       bridge.forget('key')
-      expect(light.disconnects).toBe(1)
       expect(bridge.getSnapshot().lights['key']).toMatchObject({ hasDevice: false, deviceName: null, needsReselect: false, connection: 'disconnected', message: 'No Bluetooth device chosen.' })
       emit('ble.command', { ...command(0.6), deviceName: 'NW-RGB660' }) // the show edit has not arrived yet
       await clock.advance(200)
+      expect(light.written.at(-1)).toBe('78 81 01 02 FC')
+      expect(light.disconnects).toBe(1)
       expect(light.connects).toHaveLength(1)
       emit('ble.command', { ...command(0.6), deviceName: null }) // the show no longer saves a device
       await clock.advance(10_000)

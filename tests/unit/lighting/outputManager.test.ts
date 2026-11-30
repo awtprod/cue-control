@@ -50,6 +50,41 @@ function harness(initial: Record<string, Behaviour> = {}) {
 const frame = (v: number) => new Uint8Array(512).fill(v)
 
 describe('OutputManager', () => {
+  it('closes a driver that reports a fault while opening and retries once', async () => {
+    const h = harness({ out: 'hang' })
+    h.manager.reconcile([artnet('out')])
+    const attempt = h.hanging[0]!
+    const driver = new FakeDriver(attempt.output, attempt.ctx)
+    attempt.ctx.onFault(new Error('port closed during setup'))
+    attempt.ctx.onFault(new Error('late transport error'))
+    attempt.resolve(driver)
+    await flush()
+    expect(h.manager.health()['out']).toMatchObject({ state: 'retrying', error: 'port closed during setup', retryInMs: 500 })
+    h.manager.send('out', frame(1))
+    expect(driver.frames).toHaveLength(0)
+    expect(driver.closed).toBe(1)
+    h.behaviour.set('out', 'ok')
+    await h.timers.advance(500)
+    expect(h.opens).toEqual([{ id: 'out', at: 0 }, { id: 'out', at: 500 }])
+    expect(h.manager.health()['out']?.ok).toBe(true)
+  })
+
+  it('does not send an output test cancelled while its driver was opening', async () => {
+    const h = harness({ out: 'hang' })
+    h.manager.reconcile([artnet('out')])
+    await flush()
+    const cancel = new AbortController()
+    const test = h.manager.test('out', frame(255), cancel.signal)
+    cancel.abort()
+    const attempt = h.hanging[0]!
+    const driver = new FakeDriver(attempt.output, attempt.ctx)
+    attempt.resolve(driver)
+    expect(await test).toEqual({ ok: false, error: 'Panic cancelled the output test.' })
+    expect(driver.frames).toEqual([])
+    expect(await h.manager.test('out', frame(0))).toMatchObject({ ok: true })
+    expect(driver.frames).toEqual([frame(0)])
+  })
+
   it('a failing output backs off exponentially (bounded) and recovers', async () => {
     const h = harness({ bad: 'fail' })
     h.manager.reconcile([artnet('bad')])
@@ -104,6 +139,18 @@ describe('OutputManager', () => {
     expect(late.closed).toBe(1)
     h.manager.send('slow', frame(1))
     expect(late.frames).toHaveLength(0)
+  })
+
+  it('closes a driver that resolves just as its output is removed', async () => {
+    const h = harness({ slow: 'hang' })
+    h.manager.reconcile([artnet('slow')])
+    const attempt = h.hanging[0]!
+    const driver = new FakeDriver(attempt.output, attempt.ctx)
+    attempt.resolve(driver)
+    await Promise.resolve()
+    h.manager.reconcile([])
+    await flush()
+    expect(driver.closed).toBe(1)
   })
 
   it('reconciles show edits without touching unaffected outputs', async () => {

@@ -13,6 +13,7 @@ import { networkInterfaces } from 'node:os'
 import type { NetworkInterfaceInfo } from '../../shared/ipc'
 import type { DmxOutput } from '../../shared/schema'
 import type { DmxDriver, DriverContext } from './driver'
+import { toError } from './driver'
 import {
   ARTNET_PORT,
   encodeArtDmx,
@@ -128,7 +129,8 @@ function closeSocket(socket: UdpSocketLike): Promise<void> {
 
 interface UdpSender {
   socket: UdpSocketLike
-  send(packet: Uint8Array): void
+  hasSentData(): boolean
+  send(packet: Uint8Array, blackout?: boolean): void
   /** Send now, waiting for the OS to take it (used for the final terminate packets). */
   sendAndWait(packet: Uint8Array): Promise<void>
   /** Send now; resolve when the OS took it, reject with its error (lighting.testOutput). */
@@ -139,6 +141,7 @@ interface UdpSender {
 
 /** Log the first failure, then at most once per this period while it persists. */
 const SEND_ERROR_LOG_MS = 10_000
+const FINAL_PACKET_TIMEOUT_MS = 250
 
 async function openUdp(
   address: string,
@@ -157,6 +160,7 @@ async function openUdp(
   }
   socket.on('error', (err) => ctx.onFault(err))
   let inFlight = 0
+  let sentData = false
   let dropped = 0
   let failing = false
   let failedSends = 0
@@ -185,17 +189,21 @@ async function openUdp(
   }
   return {
     socket,
-    send(packet) {
-      if (inFlight >= MAX_IN_FLIGHT) {
+    hasSentData: () => sentData,
+    send(packet, blackout = false) {
+      // Reserve one slot for Panic's blackout, even while ordinary frames are backlogged.
+      if (inFlight >= MAX_IN_FLIGHT + Number(blackout)) {
         dropped++
         if (dropped === 1 || dropped % 400 === 0) ctx.log.warn(`network is not keeping up; dropped ${dropped} frame(s) for ${address}`)
         return
       }
       inFlight++
       socket.send(packet, port, address, onSent)
+      sentData = true
     },
     target: `${address}:${port}`,
     probe(packet) {
+      if (inFlight >= MAX_IN_FLIGHT) return Promise.reject(new Error('The output is busy sending DMX frames.'))
       return new Promise((resolve, reject) => {
         inFlight++
         socket.send(packet, port, address, (err) => {
@@ -203,14 +211,22 @@ async function openUdp(
           if (err) reject(err)
           else resolve()
         })
+        sentData = true
       })
     },
     sendAndWait(packet) {
-      return new Promise((resolve) => {
-        socket.send(packet, port, address, (err) => {
-          if (err) ctx.log.warn(`final packet to ${address} failed: ${errorMessage(err)}`)
-          resolve()
-        })
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`final packet to ${address} timed out`)), FINAL_PACKET_TIMEOUT_MS)
+        try {
+          socket.send(packet, port, address, (err) => {
+            clearTimeout(timer)
+            if (err) ctx.log.warn(`final packet to ${address} failed: ${errorMessage(err)}`)
+            resolve()
+          })
+        } catch (err) {
+          clearTimeout(timer)
+          reject(toError(err))
+        }
       })
     },
   }
@@ -246,10 +262,10 @@ export async function openArtNet(
   let sequence = 0
   let closed = false
   return {
-    send(universe) {
+    send(universe, blackout) {
       if (closed) return
       sequence = nextArtNetSequence(sequence)
-      sender.send(encodeArtDmx(sequence, output.universe, universe))
+      sender.send(encodeArtDmx(sequence, output.universe, universe), blackout)
     },
     async probe(universe) {
       if (closed) throw new Error('The output is closed')
@@ -268,6 +284,8 @@ export async function openArtNet(
 export interface SacnDriverOptions extends UdpDriverOptions {
   cid: Uint8Array
   sourceName: string
+  /** Pending terminations by universe for this factory's shared CID. */
+  terminations?: Map<number, Promise<void>>
 }
 
 export async function openSacn(
@@ -279,12 +297,23 @@ export async function openSacn(
   const local = checkInterfaceAddress(output.interfaceAddress, ifaces)
   const multicast = output.host === null || output.host.trim() === ''
   const address = multicast ? sacnMulticastAddress(output.universe) : await resolveIpv4(output.host ?? '')
+  const stream = output.universe
+  const terminations = options.terminations
   const sender = await openUdp(address, options.port ?? SACN_PORT, ctx, {
     broadcast: !multicast && needsBroadcast(address, options.broadcasts ?? interfaceBroadcasts(ifaces)),
     bindAddress: local,
     multicastInterface: multicast ? local : null,
     createSocket: options.createSocket ?? realSocket,
   })
+  // This factory shares a CID. A prior driver must finish terminating the same stream before
+  // the replacement can send. Await after binding in case the prior driver closed meanwhile.
+  let pending = terminations?.get(stream)
+  while (pending) {
+    await pending
+    const latest = terminations?.get(stream)
+    if (latest === pending) break
+    pending = latest
+  }
   let sequence = 0
   let last: Uint8Array = new Uint8Array(512)
   let closed = false
@@ -302,10 +331,10 @@ export async function openSacn(
     return p
   }
   return {
-    send(universe) {
+    send(universe, blackout) {
       if (closed) return
       last = universe
-      sender.send(packet(universe, 0))
+      sender.send(packet(universe, 0), blackout)
     },
     async probe(universe) {
       if (closed) throw new Error('The output is closed')
@@ -318,11 +347,20 @@ export async function openSacn(
       if (closed) return
       closed = true
       // Tell receivers this source is gone, so they stop holding our last look.
-      try {
-        for (let i = 0; i < SACN_TERMINATE_PACKETS; i++) await sender.sendAndWait(packet(last, SACN_OPTION_STREAM_TERMINATED))
-      } catch (err) {
-        ctx.log.warn(`could not send sACN stream-terminated: ${errorMessage(err)}`)
+      if (!sender.hasSentData()) {
+        await closeSocket(sender.socket)
+        return
       }
+      const finished = (terminations?.get(stream) ?? Promise.resolve()).then(async () => {
+        try {
+          for (let i = 0; i < SACN_TERMINATE_PACKETS; i++) await sender.sendAndWait(packet(last, SACN_OPTION_STREAM_TERMINATED))
+        } catch (err) {
+          ctx.log.warn(`could not send sACN stream-terminated: ${errorMessage(err)}`)
+        }
+      })
+      terminations?.set(stream, finished)
+      await finished
+      if (terminations?.get(stream) === finished) terminations.delete(stream)
       await closeSocket(sender.socket)
     },
   }

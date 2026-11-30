@@ -4,7 +4,7 @@ import type { MediaCommand, MediaEvent } from '../../../src/shared/engine'
 import type { AudioCue, MediaRef, Show, VideoCue } from '../../../src/shared/schema'
 import type { DisplayGeometry } from '../../../src/main/media/placement'
 import { PROBE_ATTEMPT_MS } from '../../../src/main/media/probeQueue'
-import { AUDIO_KEY, LOAD_TIMEOUT_MS, MediaRouter, RECREATE_BASE_MS, UNRESPONSIVE_LIMIT_MS, outputKey } from '../../../src/main/media/router'
+import { AUDIO_KEY, LOAD_TIMEOUT_MS, MAX_QUEUE, MediaRouter, RECREATE_BASE_MS, UNRESPONSIVE_LIMIT_MS, outputKey } from '../../../src/main/media/router'
 import { FakeClock, FakeWindow, silentLogger } from './fakes'
 
 const ref = (path: string, kind: MediaRef['kind'] = 'audio'): MediaRef => ({ path, kind, durationMs: 1_000, width: null, height: null })
@@ -303,6 +303,17 @@ describe('media router: loading, crashes and recovery', () => {
     expect(win(AUDIO_KEY).kinds()).toEqual(['preload', 'play:a', 'fade-out:a'])
     const p = win(AUDIO_KEY).sent[1]
     expect(p?.kind === 'play' && p.lateByMs).toBe(130)
+  })
+
+  it.each([false, true])('a Stop cancels a queued play when the queue is full (windows started: %s)', (started) => {
+    if (started) router.start()
+    for (let index = 0; index < MAX_QUEUE; index++) router.handle(play(audioCue, String(index)))
+    router.handle({ kind: 'stop', instanceId: '0' })
+    clock.advance(0)
+    router.start()
+    win(AUDIO_KEY).events.ready()
+    expect(win(AUDIO_KEY).kinds()).toEqual(Array.from({ length: MAX_QUEUE - 1 }, (_, index) => `play:${index + 1}`))
+    expect(events).toEqual([{ kind: 'stopped', instanceId: '0' }])
   })
 
   it('commands that arrive before the windows are opened are replayed when they open', () => {

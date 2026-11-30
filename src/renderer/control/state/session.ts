@@ -30,6 +30,8 @@ export interface SessionState {
   problems: ShowProblem[]
   /** Last `show.replace` failure, cleared by the next accepted one. */
   syncError: string | null
+  /** Save As could not translate the working copy to the new file's paths. */
+  rebaseError: string | null
   /** Local edits main has not accepted yet. */
   pending: boolean
   /** Main rejected the working copy: what is on screen is not what is running. */
@@ -39,6 +41,15 @@ export interface SessionState {
 }
 
 export type FileAction = 'new' | 'open' | 'save'
+
+interface MediaRebase {
+  from: string | null
+  to: string
+  previousAck: Show
+  map: NonNullable<SessionDeps['mapMediaPaths']>
+  running: Promise<void> | null
+  error: string | null
+}
 
 export interface SessionDeps {
   replace(show: Show): Promise<ReplaceResult>
@@ -65,9 +76,11 @@ export class ShowSession {
   private timer: unknown = null
   /** The last show main accepted. */
   private acked: Show
+  /** A replace sent before Save As may have landed using the old file's paths. */
+  private needsReapply = false
   private inFlight = new Set<Promise<unknown>>()
   /** Re-pointing media paths after Save As (see onShowChanged). */
-  private rebasing: Promise<void> | null = null
+  private rebasing: MediaRebase | null = null
   private problemsFor: Show
   private problems: ShowProblem[]
   private resets = 0
@@ -103,7 +116,7 @@ export class ShowSession {
 
   /** True when there are edits main has not accepted yet (sent or not). */
   hasUnsent(): boolean {
-    return this.show !== this.acked
+    return this.needsReapply || this.show !== this.acked
   }
 
   /**
@@ -144,7 +157,7 @@ export class ShowSession {
 
   /** True when main runs exactly the show on screen. */
   inSync(): boolean {
-    return this.show === this.acked
+    return this.rebasing === null && !this.hasUnsent()
   }
 
   /**
@@ -152,14 +165,15 @@ export class ShowSession {
    * Returns true when the working copy is in step with main again.
    */
   undoToAccepted(): boolean {
+    if (this.rebasing !== null) return false
     let h = this.store.get().history
+    if (h.present === this.acked) return false
     const reachable = h.past.includes(this.acked)
     if (reachable) {
       while (h.present !== this.acked && canUndo(h)) h = undo(h)
-    } else if (canUndo(h)) {
-      h = undo(h)
+    } else {
+      h = createHistory(this.acked)
     }
-    if (h === this.store.get().history) return false
     this.setHistory(h, true)
     if (this.inSync()) this.patch({ syncError: null })
     return this.inSync()
@@ -183,8 +197,12 @@ export class ShowSession {
    * Send pending edits now and wait until main has answered every replace in flight.
    * Resolves true only when main runs exactly the show on screen.
    */
-  async flush(): Promise<boolean> {
-    if (this.rebasing) await this.settled()
+  async flush({ retryMediaPaths = false }: { retryMediaPaths?: boolean } = {}): Promise<boolean> {
+    const rebase = this.rebasing
+    if (rebase !== null) {
+      if (retryMediaPaths && rebase.running === null) this.runRebase(rebase)
+      if (!(await this.settled())) return false
+    }
     if (this.timer !== null) {
       this.deps.clearTimer(this.timer)
       this.timer = null
@@ -198,8 +216,13 @@ export class ShowSession {
   }
 
   /** Run a New / Open / Save action. `show.changed` events during it are treated accordingly. */
-  async fileAction<T>(_kind: FileAction, run: () => Promise<T>): Promise<T> {
-    await this.flush()
+  async fileAction<T>(kind: FileAction, run: () => Promise<T>): Promise<T> {
+    const document = this.generation
+    const applied = await this.flush({ retryMediaPaths: kind === 'save' })
+    if (kind === 'save') {
+      if (this.generation !== document) throw new Error('The show changed before it could be saved.')
+      if (!applied) throw new Error('The show on screen has not been applied. Check the red bar and try again.')
+    }
     return run()
   }
 
@@ -218,16 +241,31 @@ export class ShowSession {
       return
     }
     if (cause === 'saveAs' && state.moved && this.deps.mapMediaPaths) {
+      const rebase: MediaRebase = {
+        from: this.rebasing === null ? state.moved.from : this.rebasing.from,
+        to: state.moved.to,
+        previousAck: this.rebasing?.previousAck ?? this.acked,
+        map: this.deps.mapMediaPaths,
+        running: null,
+        error: null,
+      }
+      this.rebasing = rebase
+      // The Save As snapshot already uses the new folder. Earlier replies carry old paths.
+      this.acked = state.show
+      this.acceptedSeq = this.sendSeq
+      this.answeredSeq = this.sendSeq
+      this.needsReapply ||= this.inFlight.size > 0
       this.patch({ filePath: state.filePath, mainDirty: state.dirty })
-      this.rebaseAfterSaveAs(state, state.moved, this.deps.mapMediaPaths)
+      this.runRebase(rebase)
       return
     }
     this.reset(state)
   }
 
-  /** Resolves once a Save As re-pointing is applied (callers that add new media paths wait for it). */
-  async settled(): Promise<void> {
-    while (this.rebasing) await this.rebasing
+  /** Wait for path mapping and report whether paths are safe to use. */
+  async settled(): Promise<boolean> {
+    while (this.rebasing?.running) await this.rebasing.running
+    return this.rebasing === null
   }
 
   /**
@@ -237,11 +275,7 @@ export class ShowSession {
    * the history as it is when the answer arrives (edits made meanwhile derive from old-terms
    * entries too) and send the result, which also corrects main if a late replace landed.
    */
-  private rebaseAfterSaveAs(
-    state: ShowState,
-    moved: { from: string | null; to: string },
-    map: (paths: string[], from: string | null, to: string) => Promise<Record<string, string>>,
-  ): void {
+  private runRebase(rebase: MediaRebase): void {
     const collect = (h: History<Show>) => {
       const paths = new Set<string>()
       for (const v of [...h.past, h.present, ...h.future]) {
@@ -251,27 +285,34 @@ export class ShowSession {
       return paths
     }
     const run = async () => {
+      if (this.rebasing !== rebase) return
       const mapping = new Map<string, string>()
       // A second round covers paths that appeared while the first was answered.
       for (let round = 0; round < 3; round++) {
         const todo = [...collect(this.store.get().history)].filter((p) => !mapping.has(p))
         if (todo.length === 0) break
-        const answer = await map(todo, moved.from, moved.to)
+        const answer = await rebase.map(todo, rebase.from, rebase.to)
+        if (this.rebasing !== rebase) return
         for (const p of todo) mapping.set(p, Object.hasOwn(answer, p) ? (answer[p] as string) : p)
       }
-      for (const [from, to] of [...mapping]) if (from === to) mapping.delete(from)
       const h = this.store.get().history
-      const next = mapping.size === 0 ? h : mapHistory(h, (v) => remapMediaPaths(v, mapping))
-      if (next !== h) this.setHistory(next, true)
-      else if (this.show !== this.acked) this.send()
+      if ([...collect(h)].some((p) => !mapping.has(p))) throw new Error('Media paths changed during the update.')
+      for (const [from, to] of [...mapping]) if (from === to) mapping.delete(from)
+      const acked = this.acked
+      const next = mapHistory(h, (v) => {
+        const mapped = mapping.size === 0 ? v : remapMediaPaths(v, mapping)
+        // Keep Undo's existing history walk when the mapped entry matches main's saved snapshot.
+        return v === rebase.previousAck && stableJson(mapped) === stableJson(acked) ? acked : mapped
+      })
+      this.rebasing = null
+      this.setHistory(next, true)
     }
-    const p: Promise<void> = run().catch(() => {
-      // Without main's mapping the history cannot be trusted with relative paths: take main's show.
-      this.reset(state)
-    })
-    this.rebasing = p
-    void p.finally(() => {
-      if (this.rebasing === p) this.rebasing = null
+    rebase.running = Promise.resolve().then(run).catch((err: unknown) => {
+      if (this.rebasing !== rebase) return
+      rebase.error = err instanceof Error ? err.message : String(err)
+      this.patch({})
+    }).finally(() => {
+      rebase.running = null
     })
   }
 
@@ -283,10 +324,12 @@ export class ShowSession {
   reset(state: ShowState): void {
     if (this.timer !== null) this.deps.clearTimer(this.timer)
     this.timer = null
+    this.rebasing = null
     this.resets++
     // Answers still in flight belong to the previous document.
     this.answeredSeq = this.sendSeq
     this.acceptedSeq = this.sendSeq
+    this.needsReapply = false
     this.acked = state.show
     this.problemsFor = state.show
     this.problems = state.problems
@@ -318,9 +361,10 @@ export class ShowSession {
   }
 
   private send(): void {
+    if (this.rebasing !== null) return
     const show = this.show
     // An outstanding replacement can still move main away from the acknowledged snapshot.
-    if (show === this.acked && this.inFlight.size === 0) {
+    if (show === this.acked && !this.needsReapply && this.inFlight.size === 0) {
       this.patch({})
       return
     }
@@ -332,8 +376,9 @@ export class ShowSession {
       if (ok && seq > this.acceptedSeq) {
         this.acceptedSeq = seq
         this.acked = show
+        this.needsReapply = false
       }
-      if (seq >= this.answeredSeq) {
+      if (seq > this.answeredSeq) {
         this.answeredSeq = seq
         this.patch({ syncError: ok ? null : error })
       } else {
@@ -362,6 +407,7 @@ export class ShowSession {
       next.filePath !== s.filePath ||
       next.mainDirty !== s.mainDirty ||
       next.syncError !== s.syncError ||
+      next.rebaseError !== s.rebaseError ||
       next.pending !== s.pending ||
       next.blocked !== s.blocked ||
       next.history !== s.history
@@ -372,6 +418,7 @@ export class ShowSession {
 
   private derive(history: History<Show>, meta: Pick<SessionState, 'filePath' | 'mainDirty' | 'syncError'>): SessionState {
     const show = history.present
+    const rebaseError = this.rebasing?.error ?? null
     if (show !== this.problemsFor) {
       this.problemsFor = show
       this.problems = findProblems(show)
@@ -381,8 +428,9 @@ export class ShowSession {
       show,
       ...meta,
       problems: this.problems,
-      pending: show !== this.acked,
-      blocked: meta.syncError !== null && show !== this.acked,
+      rebaseError,
+      pending: this.rebasing !== null || this.needsReapply || show !== this.acked,
+      blocked: rebaseError !== null || (meta.syncError !== null && (this.needsReapply || show !== this.acked)),
       canUndo: canUndo(history),
       canRedo: canRedo(history),
     }

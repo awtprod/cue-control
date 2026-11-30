@@ -65,6 +65,12 @@ if (targets.length === 0) throw new Error(`no smoke targets for ${process.platfo
 // ------------------------------------------------------------------ processes
 
 const live = new Set<ChildProcess>()
+let exitSignal: NodeJS.Signals | null = null
+let cleaning = false
+
+function checkInterrupted(): void {
+  if (exitSignal !== null && !cleaning) throw new Error(`Interrupted by ${exitSignal}`)
+}
 
 function killTree(child: ChildProcess): void {
   if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return
@@ -83,6 +89,7 @@ function killTree(child: ChildProcess): void {
 function run(cmd: string, args: string[], opts: { timeoutMs?: number; env?: NodeJS.ProcessEnv; capture?: boolean; cwd?: string } = {}): Promise<string> {
   const timeoutMs = opts.timeoutMs ?? STEP_TIMEOUT_MS
   return new Promise((resolveRun, rejectRun) => {
+    checkInterrupted()
     const child = spawn(cmd, args, {
       env: opts.env ?? process.env,
       cwd: opts.cwd,
@@ -103,7 +110,7 @@ function run(cmd: string, args: string[], opts: { timeoutMs?: number; env?: Node
       live.delete(child)
       rejectRun(new Error(`${cmd}: ${err.message}`))
     })
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer)
       live.delete(child)
       if (code === 0) resolveRun(out)
@@ -212,7 +219,6 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
       const dir = join(work, 'install')
       // NSIS wants /D= last and unquoted, so the path must not contain spaces.
       if (/\s/.test(dir)) throw new Error(`install dir must not contain spaces: ${dir}`)
-      await run(installer, ['/S', `/D=${dir}`])
       const exe = join(dir, 'Cue Control.exe')
       const uninstaller = join(dir, 'Uninstall Cue Control.exe')
       cleanup.push(async () => {
@@ -227,6 +233,7 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
         check(true, 'uninstall removed the "Cue Control show" file type')
         console.log('  ok: uninstalled')
       })
+      await run(installer, ['/S', `/D=${dir}`])
       check(existsSync(exe), 'installed per-user without elevation')
       check(existsSync(uninstaller), 'uninstaller present')
       check(existsSync(join(dir, 'resources', 'examples', 'demo.cueshow')), 'demo show installed')
@@ -259,10 +266,11 @@ async function prepare(target: Target, work: string, cleanup: Cleanup): Promise<
       const dmg = artifact(`-mac-${process.arch}.dmg`)
       const mnt = join(work, 'mnt')
       mkdirSync(mnt)
-      await run('hdiutil', ['attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mnt, dmg])
       cleanup.push(async () => {
+        if (statSync(mnt).dev === statSync(work).dev) return
         await run('hdiutil', ['detach', mnt, '-force'])
       })
+      await run('hdiutil', ['attach', '-nobrowse', '-readonly', '-noautoopen', '-mountpoint', mnt, dmg])
       const app = join(mnt, 'Cue Control.app')
       const exe = join(app, 'Contents', 'MacOS', 'Cue Control')
       check(existsSync(exe), 'dmg contains Cue Control.app')
@@ -338,6 +346,7 @@ async function checkFuses(binary: string): Promise<void> {
 
 /** ELECTRON_RUN_AS_NODE=1 plus a script must not run the script: with RunAsNode off the app starts as itself. */
 async function checkRunAsNodeRefused(prepared: Prepared, work: string): Promise<void> {
+  checkInterrupted()
   const marker = join(work, 'ran-as-node.txt')
   const probe = join(work, 'probe.js')
   writeFileSync(probe, `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran as node')\n`)
@@ -353,7 +362,14 @@ async function checkRunAsNodeRefused(prepared: Prepared, work: string): Promise<
   live.add(child)
   try {
     // Node would write the marker and exit within a second or two; the app keeps running instead.
-    const exited = await Promise.race([new Promise<boolean>((r) => child.once('exit', () => r(true))), sleep(10_000).then(() => false)])
+    const exited = await Promise.race([
+      new Promise<boolean>((resolve, reject) => {
+        child.once('exit', () => resolve(true))
+        child.once('error', reject)
+      }),
+      sleep(10_000).then(() => false),
+    ])
+    checkInterrupted()
     check(!existsSync(marker), `ELECTRON_RUN_AS_NODE=1 does not run a script${exited ? '' : ' (the app started as itself)'}`)
   } finally {
     killTree(child)
@@ -389,6 +405,7 @@ async function smoke(target: Target): Promise<void> {
   }
   // Cleanup on every path; its own failures are reported, never hidden behind the test's.
   const errors: unknown[] = []
+  cleaning = true
   for (const step of cleanup.reverse()) {
     try {
       await step()
@@ -400,23 +417,26 @@ async function smoke(target: Target): Promise<void> {
     // Whatever still runs from this target's work dir (an installed copy, an extracted AppImage).
     const stray = processesMatching(work)
     if (stray.length > 0) killPids(stray.map((p) => p.pid))
-    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 1_000 })
+    if (target === 'nsis' && errors.length > 0) console.error(`  kept the install at ${join(work, 'install')} so uninstall can be retried`)
+    else rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 1_000 })
   } catch (err) {
     errors.push(err)
   }
+  cleaning = false
   if (failure !== null && errors.length === 0) throw failure
   if (failure !== null || errors.length > 0) throw new AggregateError(failure !== null ? [failure, ...errors] : errors, `${target}: ${failure !== null ? 'smoke test and cleanup' : 'cleanup'} failed`)
 }
 
 const onSignal = (signal: NodeJS.Signals) => {
-  for (const child of live) killTree(child)
-  process.exit(signal === 'SIGINT' ? 130 : 143)
+  exitSignal ??= signal
+  if (!cleaning) for (const child of live) killTree(child)
 }
 process.on('SIGINT', onSignal)
 process.on('SIGTERM', onSignal)
 
 const results: Array<{ target: Target; ok: boolean; error?: string }> = []
 for (const target of targets) {
+  if (exitSignal !== null) break
   try {
     await smoke(target)
     results.push({ target, ok: true })
@@ -440,4 +460,4 @@ for (const r of results) {
   })()
   console.log(`  ${r.ok ? 'PASS' : 'FAIL'}  ${r.target.padEnd(8)} ${file}`)
 }
-process.exit(results.every((r) => r.ok) ? 0 : 1)
+process.exit(exitSignal === 'SIGINT' ? 130 : exitSignal === 'SIGTERM' ? 143 : results.every((r) => r.ok) ? 0 : 1)

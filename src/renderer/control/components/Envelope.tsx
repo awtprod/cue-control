@@ -222,6 +222,8 @@ export function EnvelopeEditor({ cue, onTiming, readOnly }: EditorProps) {
         className={drag ? 'dragging' : ''}
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onLostPointerCapture={endDrag}
         role="group"
         aria-label="Envelope: drag the corners or use the arrow keys on them"
         data-testid="envelope-editor"

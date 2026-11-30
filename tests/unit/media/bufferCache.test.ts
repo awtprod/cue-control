@@ -26,6 +26,7 @@ let peakDecodingBytes: number
 let fetched: string[]
 let durations: Map<string, number | null>
 let fetchHangs: boolean
+let contentLength: string | null
 let aborted: string[]
 let logs: string[]
 const flush = async () => {
@@ -44,7 +45,7 @@ function make(fileMax: number, totalMax: number): void {
       if (fetchHangs) {
         return new Promise<FetchedFile>((_, reject) => signal.addEventListener('abort', () => (aborted.push(url), reject(new Error('aborted')))))
       }
-      return Promise.resolve({ ok: true, status: 200, headers: { get: () => '1000' }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) })
+      return Promise.resolve({ ok: true, status: 200, headers: { get: () => contentLength }, arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) })
     },
     decode: () =>
       new Promise<DecodedAudio>((resolve, reject) => {
@@ -75,11 +76,33 @@ beforeEach(() => {
   fetched = []
   durations = new Map()
   fetchHangs = false
+  contentLength = '1000'
   aborted = []
   logs = []
 })
 
 describe('decoded-audio cache: loading files count against the budget', () => {
+  it('streams a file whose compressed byte count is unknown', async () => {
+    make(TEN_S, TEN_S)
+    durations.set('a', 10_000)
+    contentLength = null
+    expect(await outcome(cache.get('a', 'inst-1', RATE))).toBe('stream')
+    expect(decoding).toEqual([])
+    expect(cache.usedBytes).toBe(0)
+  })
+
+  it('releases the decoded buffer if its last holder leaves before the completion handler', async () => {
+    make(TEN_S, TEN_S)
+    durations.set('a', 10_000)
+    const loaded = outcome(cache.get('a', 'preload:a', RATE))
+    await flush()
+    decoding[0]?.finish()
+    queueMicrotask(() => cache.drop('a', 'preload:a'))
+    expect(await loaded).toBe('decoded')
+    expect(cache.usedBytes).toBe(0)
+    expect(cache.urls()).toEqual([])
+  })
+
   it('a standby step of 32 clips never has more decoding at once than the budget holds; the rest are streamed', async () => {
     make(TEN_S, 8 * TEN_S) // room for 8 of these clips
     const results: Array<Promise<string>> = []
@@ -154,7 +177,7 @@ describe('decoded-audio cache: loading files count against the budget', () => {
     d3.finish()
     expect(await bad).toBe('error: Audio file could not be decoded: corrupt')
     expect(await wide).toBe('stream')
-    expect(await left).toBe('decoded')
+    expect(await left).toBe('error: Audio load was cancelled')
     await flush()
     expect(cache.usedBytes).toBe(0)
     expect(cache.urls()).toEqual([])
@@ -201,10 +224,13 @@ describe('decoded-audio cache: loading files count against the budget', () => {
     await flush()
     cache.clear()
     expect(cache.usedBytes).toBe(0)
-    await finishAll()
-    expect(await p).toBe('decoded')
+    const fresh = outcome(cache.get('a', 'inst-2', RATE))
     await flush()
-    expect(cache.usedBytes).toBe(0)
-    expect(cache.urls()).toEqual([])
+    await finishAll()
+    expect(await p).toBe('error: Audio load was cancelled')
+    expect(await fresh).toBe('decoded')
+    await flush()
+    expect(cache.usedBytes).toBe(TEN_S)
+    expect(cache.urls()).toEqual(['a'])
   })
 })

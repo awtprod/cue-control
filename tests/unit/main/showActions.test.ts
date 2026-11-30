@@ -34,6 +34,21 @@ function setup(answers: { unsaved?: UnsavedAnswer; open?: string | null; save?: 
 }
 
 describe('show actions', () => {
+  it.each(['dialog', 'OS'] as const)('keeps the edits just saved when opening the same file from %s', async (source) => {
+    const path = join(dir, 'running.cueshow')
+    await writeFile(path, serializeShow(createShow('On disk')))
+    const { store, dialogs, engine, actions } = setup({ open: path })
+    await store.open(path)
+    store.replace({ ...store.current(), name: 'Edited' })
+    dialogs.confirmStopRunning = () => Promise.resolve('save-and-stop')
+    engine.status = () => ({ instances: [{}] })
+
+    const result = await (source === 'dialog' ? actions.open() : actions.openPath(path))
+    expect(result.ok).toBe(true)
+    expect(store.current().name).toBe('Edited')
+    expect(store.isDirty()).toBe(false)
+  })
+
   it('open: a file that fails to parse leaves the running show untouched and stops nothing', async () => {
     const bad = join(dir, 'bad.cueshow')
     await writeFile(bad, '{"version": 3}')

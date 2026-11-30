@@ -14,7 +14,7 @@ export function formatMs(ms: number): string {
   const h = Math.floor(totalS / 3600)
   const m = Math.floor((totalS % 3600) / 60)
   const s = totalS % 60
-  const ss = trimZeros(s.toFixed(1))
+  const ss = trimZeros(s.toFixed(2))
   const sPadded = s < 10 ? `0${ss}` : ss
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sPadded}` : `${m}:${sPadded}`
 }

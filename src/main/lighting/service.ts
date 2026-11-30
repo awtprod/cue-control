@@ -38,6 +38,7 @@ export interface LightingServiceDeps {
 const FULL: FixtureState = Object.freeze({ intensity: 1, r: 1, g: 1, b: 1, cctK: null })
 
 export class LightingService {
+  private outputTests = new AbortController()
   private show: Show | null = null
   private patch: Patch = { fixtures: [], outputIds: [], problems: [] }
   private problemsKey = '[]'
@@ -76,6 +77,8 @@ export class LightingService {
 
   /** Panic: a blackout frame now, not on the next tick. Identify flashes are cancelled. */
   blackout(nowMs: number): void {
+    this.outputTests.abort()
+    this.outputTests = new AbortController()
     this.identifying.clear()
     const mixed = this.deps.engine.lightFrame(nowMs)
     const dark = new Map<string, FixtureState>()
@@ -123,7 +126,7 @@ export class LightingService {
   }
 
   async testOutput(outputId: string): Promise<TestOutputResult> {
-    return this.deps.manager.test(outputId, this.universes.get(outputId) ?? new Uint8Array(UNIVERSE_SIZE))
+    return this.deps.manager.test(outputId, this.universes.get(outputId) ?? new Uint8Array(UNIVERSE_SIZE), this.outputTests.signal)
   }
 
   private applyIdentify(states: Map<string, FixtureState>, nowMs: number): Map<string, FixtureState> {
@@ -142,7 +145,7 @@ export class LightingService {
   private output(states: Map<string, FixtureState>, nowMs: number, force: boolean, blackout: boolean): void {
     const show = this.show
     this.universes = renderUniverses(this.patch, states)
-    for (const [id, universe] of this.universes) this.deps.manager.send(id, universe)
+    for (const [id, universe] of this.universes) this.deps.manager.send(id, universe, force)
     if (show !== null) {
       try {
         this.deps.ble.update(show, states, blackout)

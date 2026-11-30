@@ -13,6 +13,7 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
   const pct = Math.round(inst.level * 100)
   const words = describeInstance(inst)
   const held = words.short === 'Held'
+  const fading = inst.state === 'fading-out' && !held
   return (
     <li
       className={`instance t-${inst.type} s-${inst.state} ${held ? 'held' : ''}`}
@@ -44,8 +45,8 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
         <button
           type="button"
           onClick={() => void c.release(inst.instanceId)}
-          disabled={inst.state === 'fading-out'}
-          title={inst.state === 'fading-out' ? 'Already on its way out; Cut removes it now' : 'Fade out over its own fade-out time'}
+          disabled={fading}
+          title={fading ? 'Already fading out. Cut removes it now.' : 'Fade out over its own fade-out time'}
           data-testid="instance-release"
         >
           Fade out

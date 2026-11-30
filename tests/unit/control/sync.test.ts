@@ -33,6 +33,28 @@ function withStore() {
 }
 
 describe('a rejected show.replace (blocker 1)', () => {
+  it('does not run Save after its final flush fails, and still permits Open', async () => {
+    const { session } = withStore()
+    session.edit(badEnttec)
+    const invoke = vi.fn(() => Promise.resolve(undefined))
+    await expect(session.fileAction('save', invoke)).rejects.toThrow('has not been applied')
+    expect(invoke).not.toHaveBeenCalled()
+    await session.fileAction('open', invoke)
+    expect(invoke).toHaveBeenCalledOnce()
+  })
+
+  it('restores the accepted snapshot after a grouped edit removes it from undo history', async () => {
+    const { session } = withStore()
+    session.edit(rename('Accepted'), 'same-edit')
+    expect(await session.flush()).toBe(true)
+    const accepted = session.show
+    session.edit(badEnttec, 'same-edit')
+    expect(session.store.get().history.past).not.toContain(accepted)
+    expect(await session.flush()).toBe(false)
+    expect(session.undoToAccepted()).toBe(true)
+    expect(session.show).toBe(accepted)
+  })
+
   it('flush reports it, later edits stay unapplied, and undo back to the last applied version recovers', async () => {
     const { store, session } = withStore()
     session.edit(rename('Applied'))
@@ -227,7 +249,7 @@ describe('Save As re-points every undo entry with main’s own rule (blocker 1, 
   afterEach(() => rmSync(tmp, { recursive: true, force: true }))
 
   /** A session wired to a real ShowStore exactly as main wires it: replace, show.changed, show.mapMediaPaths. */
-  async function wired(delayReplace = false) {
+  async function wired(delayReplace = false, delayMap = false) {
     const store = new ShowStore()
     await store.saveAs(join(tmp, 'a', 'show.cueshow'))
     store.replace(demo())
@@ -236,18 +258,126 @@ describe('Save As re-points every undo entry with main’s own rule (blocker 1, 
     const replace = (show: Show) =>
       delayReplace ? new Promise<ReplaceResult>((resolve) => queue.push(() => resolve(store.replace(show)))) : Promise.resolve(store.replace(show))
     // main's handler for show.mapMediaPaths (src/main/index.ts), on main's own helpers
-    const mapMediaPaths = (paths: string[], from: string | null, to: string) =>
-      Promise.resolve(Object.fromEntries(paths.map((p) => [p, ((abs) => (abs === null ? p : toStoredMediaPath(abs, to)))(resolveMediaPath(p, from))])))
+    const maps: Array<() => void> = []
+    const mapMediaPaths = (paths: string[], from: string | null, to: string) => {
+      const mapped = Object.fromEntries(paths.map((p) => [p, ((abs) => (abs === null ? p : toStoredMediaPath(abs, to)))(resolveMediaPath(p, from))]))
+      return delayMap ? new Promise<Record<string, string>>((resolve) => maps.push(() => resolve(mapped))) : Promise.resolve(mapped)
+    }
     const session = new ShowSession(stateOf(store.current(), store.path()), { replace, mapMediaPaths })
     store.on('changed', (state, cause, moved) => session.onShowChanged(moved ? { ...state, cause, moved } : { ...state, cause }))
     const release = () => queue.splice(0).forEach((r) => r())
-    return { store, session, release }
+    const releaseMap = () => maps.splice(0).forEach((r) => r())
+    return { store, session, release, releaseMap }
   }
 
   const logo = (s: Show) => {
     const c = E.findCue(s, 'cue-logo')
     return c && c.type !== 'light' ? (c.media?.path ?? null) : null
   }
+
+  it('Undo after a rejected edit restores the accepted paths in the newly saved show', async () => {
+    const { store, session, releaseMap } = await wired(false, true)
+    session.edit(rename('Accepted before Save As'))
+    expect(await session.flush()).toBe(true)
+    const target = join(tmp, 'b', 'show.cueshow')
+    await store.saveAs(target)
+    session.edit(badEnttec)
+    releaseMap()
+    expect(await session.flush()).toBe(false)
+    expect(session.undoToAccepted()).toBe(true)
+    expect(session.show).toEqual(store.current())
+    expect(session.store.get().canUndo).toBe(true)
+    expect(resolveMediaPath(logo(session.show) as string, target)).toBe(join(tmp, 'a', 'media', 'logo.png'))
+  })
+
+  it('Undo repairs an old-path replace that landed during Save As before a rejected edit', async () => {
+    const { store, session, release, releaseMap } = await wired(true, true)
+    session.edit(rename('Sent before Save As'))
+    const target = join(tmp, 'b', 'show.cueshow')
+    await store.saveAs(target)
+    release()
+    expect(logo(store.current())).toBe('media/logo.png')
+    session.edit(badEnttec)
+    releaseMap()
+    expect(await session.settled()).toBe(true)
+    release()
+    await vi.waitFor(() => expect(session.store.get().blocked).toBe(true))
+    expect(session.undoToAccepted()).toBe(false)
+    const flushing = session.flush()
+    release()
+    expect(await flushing).toBe(true)
+    expect(session.show).toEqual(store.current())
+    expect(resolveMediaPath(logo(store.current()) as string, target)).toBe(join(tmp, 'a', 'media', 'logo.png'))
+  })
+
+  it.each([false, true])('ignores a pending Save As mapping after opening a document (map fails: %s)', async (fails) => {
+    const original = demo()
+    const replace = vi.fn(() => Promise.resolve<ReplaceResult>({ ok: true }))
+    let complete: (() => void) | undefined
+    const mapMediaPaths = vi.fn(() => new Promise<Record<string, string>>((resolve, reject) => {
+      complete = () => fails ? reject(new Error('mapping failed')) : resolve({ 'media/logo.png': '/old/logo.png' })
+    }))
+    const session = new ShowSession(stateOf(original, '/one/show.cueshow'), { replace, mapMediaPaths })
+    session.onShowChanged({ ...stateOf(original, '/two/show.cueshow'), cause: 'saveAs', moved: { from: '/one/show.cueshow', to: '/two/show.cueshow' } })
+    await Promise.resolve()
+    const pending = session.settled()
+    const opened = { ...original, name: 'Reopened' }
+    session.onShowChanged({ ...stateOf(opened, '/opened/show.cueshow'), cause: 'open' })
+    complete?.()
+    await pending
+    expect(session.show).toBe(opened)
+    expect(session.store.get().filePath).toBe('/opened/show.cueshow')
+    expect(replace).not.toHaveBeenCalled()
+  })
+
+  it('maps paths from the original file when a second Save As supersedes a pending map', async () => {
+    const original = demo()
+    const replace = vi.fn((_show: Show) => Promise.resolve<ReplaceResult>({ ok: true }))
+    const mapMediaPaths = vi.fn((_paths: string[], _from: string | null, _to: string) => Promise.resolve({ 'media/logo.png': '/one/media/logo.png' }))
+    let finishFirst: (() => void) | undefined
+    mapMediaPaths.mockImplementationOnce(() => new Promise((resolve) => {
+      finishFirst = () => resolve({ 'media/logo.png': '/wrong-first-result' })
+    }))
+    const session = new ShowSession(stateOf(original, '/one/show.cueshow'), { replace, mapMediaPaths })
+    session.onShowChanged({ ...stateOf(original, '/two/show.cueshow'), cause: 'saveAs', moved: { from: '/one/show.cueshow', to: '/two/show.cueshow' } })
+    await Promise.resolve()
+    const first = session.settled()
+    session.onShowChanged({ ...stateOf(original, '/three/show.cueshow'), cause: 'saveAs', moved: { from: '/two/show.cueshow', to: '/three/show.cueshow' } })
+    expect(await session.settled()).toBe(true)
+    finishFirst?.()
+    await first
+    expect(mapMediaPaths).toHaveBeenLastCalledWith(expect.any(Array), '/one/show.cueshow', '/three/show.cueshow')
+    expect(logo(session.show)).toBe('/one/media/logo.png')
+    expect(session.store.get().filePath).toBe('/three/show.cueshow')
+    expect(replace).toHaveBeenCalledOnce()
+  })
+
+  it('keeps edits and history when Save As mapping fails, then retries against the original paths', async () => {
+    const original = demo()
+    const replace = vi.fn((_show: Show) => Promise.resolve<ReplaceResult>({ ok: true }))
+    const mapMediaPaths = vi.fn((_paths: string[], _from: string | null, _to: string) => Promise.resolve({ 'media/logo.png': '/one/media/logo.png' }))
+    let fail: (() => void) | undefined
+    mapMediaPaths.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('mapping failed')) }))
+    const session = new ShowSession(stateOf(original, '/one/show.cueshow'), { replace, mapMediaPaths })
+    session.onShowChanged({ ...stateOf(original, '/two/show.cueshow'), cause: 'saveAs', moved: { from: '/one/show.cueshow', to: '/two/show.cueshow' } })
+    await Promise.resolve()
+    session.edit(rename('Edited while saving'))
+    fail?.()
+    expect(await session.settled()).toBe(false)
+    expect(replace).not.toHaveBeenCalled()
+    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('Edited while saving')
+    expect(session.store.get().blocked).toBe(true)
+    expect(session.store.get().canUndo).toBe(true)
+    expect(await session.flush()).toBe(false)
+    expect(mapMediaPaths).toHaveBeenCalledOnce()
+    expect(await session.flush({ retryMediaPaths: true })).toBe(true)
+    expect(mapMediaPaths).toHaveBeenLastCalledWith(expect.any(Array), '/one/show.cueshow', '/two/show.cueshow')
+    expect(logo(session.show)).toBe('/one/media/logo.png')
+    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('Edited while saving')
+    expect(session.undo()).toBe(true)
+    expect(logo(session.show)).toBe('/one/media/logo.png')
+    expect(E.findCue(session.show, 'cue-house-music')?.name).toBe('House music')
+  })
 
   it('a cue deleted before Save As comes back by undo pointing at the same file, and main saves that', async () => {
     const { store, session } = await wired()

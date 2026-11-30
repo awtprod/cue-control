@@ -316,6 +316,41 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   await expect(page.getByTestId('env-handle-fadeout')).toHaveAttribute('aria-valuenow', String(fadeOut))
 })
 
+test('cancelling an envelope drag keeps the last edit and lets the operator drag again', async () => {
+  const page = await launch(tempDemo())
+  await page.setViewportSize({ width: 1100, height: 700 })
+  await selectScene(page, 'Act One')
+  await row(page, 'Door chime').click()
+  const handle = page.getByTestId('env-handle-fadein')
+  const editor = page.getByTestId('envelope-editor')
+  const start = Number(await handle.getAttribute('aria-valuenow'))
+  const beginDrag = async () => {
+    const box = await handle.boundingBox()
+    if (!box) throw new Error('Envelope handle is missing')
+    const x = box.x + box.width / 2
+    const y = box.y + box.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    return { x, y }
+  }
+
+  const first = await beginDrag()
+  await page.mouse.move(first.x + 20, first.y, { steps: 4 })
+  const lastEdit = Number(await handle.getAttribute('aria-valuenow'))
+  expect(lastEdit).toBeGreaterThan(start)
+  await handle.dispatchEvent('pointercancel', { pointerId: 1, pointerType: 'mouse', bubbles: true })
+  await page.mouse.move(first.x + 55, first.y, { steps: 4 })
+  await page.mouse.up()
+  await expect(handle).toHaveAttribute('aria-valuenow', String(lastEdit), { timeout: 2_000 })
+  await expect(editor).not.toHaveClass(/dragging/)
+
+  const second = await beginDrag()
+  await page.mouse.move(second.x + 20, second.y, { steps: 4 })
+  await page.mouse.up()
+  expect(Number(await handle.getAttribute('aria-valuenow'))).toBeGreaterThan(lastEdit)
+  await page.screenshot({ path: join(root, 'test-results/envelope-cancel.png') })
+})
+
 test('moves cues between scenes by dragging, copies and pastes, and opens setup and the monitor gracefully', async () => {
   const page = await launch(tempDemo())
   await selectScene(page, 'Act One')
@@ -865,14 +900,23 @@ test('layout and wording at 1100x700: no sideways inspector, labelled scene colo
 
   // A background picture being taken over reads "Held under the new picture".
   await row(page, 'Opening clip').click()
+  await typeInto(page.getByTestId('timing-fadeout'), '1.5')
   await page.keyboard.press('ControlOrMeta+d')
   await typeInto(page.getByTestId('timing-fadein'), '3')
   const copyId = (await page.getByTestId('inspector').getAttribute('data-cue-id')) as string
   await row(page, 'Opening clip').first().getByTestId('fire').click()
   await page.waitForTimeout(300)
   await page.locator(`[data-testid="cue-row"][data-cue-id="${copyId}"]`).getByTestId('fire').click()
-  await expect(instance(page, 'cue-opening-clip').getByTestId('instance-state')).toHaveText('Held under the new picture')
-  await expect(instance(page, 'cue-opening-clip').getByTestId('remaining')).toHaveText('goes once the new picture is fully in')
+  const held = instance(page, 'cue-opening-clip')
+  const fade = held.getByTestId('instance-release')
+  await expect(held.getByTestId('instance-state')).toHaveText('Held under the new picture')
+  await expect(held.getByTestId('remaining')).toHaveText('goes once the new picture is fully in')
+  await expect(fade).toBeEnabled()
+  await page.screenshot({ path: join(root, 'test-results/held-picture-release.png') })
+  await fade.click()
+  await expect(held.getByTestId('instance-state')).toHaveText('Fading out')
+  await expect(fade).toBeDisabled()
+  await expect(held).toHaveCount(0)
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -1413,6 +1457,62 @@ test('pasting a copied audio cue after Save As keeps its media file and insertio
   expect(saved.scenes[0]?.cues.filter((cue) => cue.name === 'House music').map((cue) => cue.media?.path)).toEqual([original, original])
 })
 
+test('Back to the top skips the followers of a disabled step', async () => {
+  const showPath = tempDemo()
+  const show = createShow('Standby test')
+  show.settings.goDebounceMs = 0
+  const off = createLightCue({ name: 'Disabled leader', number: '1', enabled: false })
+  const follower = createLightCue({ name: 'Follower', number: '1.1', start: { trigger: 'with-previous' } })
+  const next = createLightCue({ name: 'Enabled leader', number: '2' })
+  show.scenes = [{ ...createScene('Act'), cues: [off, follower, next] }]
+  writeFileSync(showPath, JSON.stringify(show))
+
+  const page = await launch(showPath)
+  await sizeControl(1100, 700)
+  const standby = page.getByTestId('playhead')
+  const go = page.getByTestId('go')
+  await expect(standby).toHaveText('2 Enabled leader')
+  for (let repeat = 0; repeat < 2; repeat++) {
+    await go.click()
+    await expect(standby).toHaveText('End of Act')
+    await page.getByTestId('standby-top').click()
+    await expect(standby).toHaveText('2 Enabled leader')
+    await expect(page.getByTestId('standby-cue')).toHaveCount(1)
+  }
+})
+
+test('enabling the first usable cue restores standby in a scene that had none', async () => {
+  const showPath = tempDemo()
+  const show = createShow('Standby test')
+  const off = createLightCue({ name: 'Opening look', number: '1', enabled: false })
+  show.scenes = [createScene('Act'), { ...createScene('Source'), cues: [off] }]
+  writeFileSync(showPath, JSON.stringify(show))
+
+  const page = await launch(showPath)
+  await sizeControl(1100, 700)
+  const standby = page.getByTestId('playhead')
+  const go = page.getByTestId('go')
+  await expect(standby).toHaveText('End of Act')
+  await selectScene(page, 'Source')
+  await row(page, off.name).click()
+  await page.keyboard.press('ControlOrMeta+c')
+  await selectScene(page, 'Act')
+  await page.keyboard.press('ControlOrMeta+v')
+  await expect(row(page, off.name)).toHaveCount(1)
+  await expect(go).toBeDisabled()
+
+  await row(page, off.name).click()
+  await page.getByTestId('cue-enabled').check()
+  await expect(standby).toHaveText('1 Opening look')
+  await expect(go).toBeEnabled()
+  await page.screenshot({ path: join(root, 'test-results/standby-first-enabled.png') })
+  await go.click()
+  await expect(standby).toHaveText('End of Act')
+  await typeInto(page.getByTestId('cue-name-input'), 'Renamed look')
+  await expect(standby).toHaveText('End of Act')
+  await expect(go).toBeDisabled()
+})
+
 test('GO can release the last playing cue after its release rule is edited', async () => {
   const showPath = tempDemo()
   const show = createShow('Release test')
@@ -1442,6 +1542,45 @@ test('GO can release the last playing cue after its release rule is edited', asy
   await page.keyboard.press('Space')
   await expect(instance(page, audio.id)).toHaveCount(0)
   await expect(go).toBeDisabled()
+})
+
+test('the Save As retry preserves edits when media path mapping fails', async () => {
+  const showPath = tempDemo()
+  const page = await launch(showPath)
+  await sizeControl(1100, 700)
+  const originalFolder = dir as string
+  const folder = join(originalFolder, 'elsewhere')
+  mkdirSync(folder)
+  const target = join(folder, 'retry.cueshow')
+  const original = JSON.parse(readFileSync(showPath, 'utf8')) as ReturnType<typeof createShow>
+  const mapping = Object.fromEntries(original.scenes.flatMap((s) => s.cues.flatMap((c) => c.type === 'light' || c.media === null ? [] : [[c.media.path, join(originalFolder, c.media.path)]])))
+  await (app as ElectronApplication).evaluate(({ dialog, ipcMain }, { filePath, mapped }) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
+    ipcMain.removeHandler('show.mapMediaPaths')
+    let fail = true
+    ipcMain.handle('show.mapMediaPaths', (_event, request: { paths: string[] }) => {
+      if (fail) {
+        fail = false
+        throw new Error('Path mapping unavailable')
+      }
+      return Object.fromEntries(request.paths.map((path) => [path, mapped[path] ?? path]))
+    })
+  }, { filePath: target, mapped: mapping })
+
+  await page.getByRole('button', { name: 'Save as…' }).click()
+  const banner = page.getByTestId('sync-error')
+  await expect(banner).toContainText('Save As could not update the media paths. Your edits are still here.')
+  await expect(banner.getByTestId('sync-error-field')).toHaveText('Path mapping unavailable.')
+  await row(page, 'House music').click()
+  await typeInto(page.getByTestId('cue-name-input'), 'Renamed during Save As')
+  await expect(row(page, 'Renamed during Save As')).toHaveCount(1)
+  await page.screenshot({ path: join(root, 'test-results/save-as-retry.png') })
+  await banner.getByRole('button', { name: 'Try again' }).click()
+  await expect(banner).toHaveCount(0)
+  await page.getByTestId('save').click()
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
+  const saved = JSON.parse(readFileSync(target, 'utf8')) as ReturnType<typeof createShow>
+  expect(saved.scenes[0]?.cues[0]).toMatchObject({ name: 'Renamed during Save As', media: { path: join(originalFolder, 'media', 'tone.ogg') } })
 })
 
 test('a file chosen before Save As keeps its path when the probe finishes afterwards', async () => {

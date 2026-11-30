@@ -2,7 +2,7 @@
 // and the fallback rules the audio and output windows share (item 4).
 
 import { beforeEach, describe, expect, it } from 'vitest'
-import { DeviceContexts, type ContextLike } from '../../../src/renderer/audio/devices'
+import { DeviceContexts, RESUME_TIMEOUT_MS, type ContextLike } from '../../../src/renderer/audio/devices'
 import { FakeClock } from './fakes'
 
 class FakeCtx implements ContextLike {
@@ -71,6 +71,74 @@ beforeEach(() => {
 })
 
 describe('device contexts', () => {
+  it.each([true, false])('a replaced sink falls back without disabling its replacement (old open succeeds: %s)', async (succeeds) => {
+    let settleSink = () => {}
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => {
+        const ctx = new FakeCtx()
+        if (FakeCtx.all.length === 1) ctx.setSinkId = () => new Promise((resolve, reject) => {
+          settleSink = () => succeeds ? resolve() : reject(new Error('unplugged during selection'))
+        })
+        return ctx
+      },
+      listOutputs: () => Promise.resolve([...present]),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: () => undefined,
+    })
+    const obsolete = contexts.get('usb-1')
+    present.delete('usb-1')
+    await contexts.devicesChanged()
+    present.add('usb-1')
+    await contexts.devicesChanged()
+    const replacement = await contexts.get('usb-1')
+    settleSink()
+    expect((await obsolete).fallback).toBe(true)
+    expect(contexts.isUnavailable('usb-1')).toBe(false)
+    expect((await contexts.get('usb-1')).ctx).toBe(replacement.ctx)
+    contexts.dispose()
+  })
+
+  it('uses only the latest device list when notifications resolve out of order', async () => {
+    const lists: Array<(ids: string[]) => void> = []
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => new FakeCtx(),
+      listOutputs: () => new Promise((resolve) => lists.push(resolve)),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: (ctx, reason) => lost.push([ctx, reason]),
+    })
+    const usb = (await contexts.get('usb-1')).ctx
+    const older = contexts.devicesChanged()
+    const newer = contexts.devicesChanged()
+    lists[1]!(['usb-1'])
+    await newer
+    lists[0]!([])
+    await older
+    expect(usb.state).toBe('running')
+    expect(lost).toEqual([])
+    contexts.dispose()
+  })
+
+  it('retries background resume when the previous promise never settles', async () => {
+    const { ctx } = await devices.get('usb-1')
+    ctx.resume = () => {
+      ctx.resumes++
+      return new Promise(() => undefined)
+    }
+    ctx.set('interrupted')
+    clock.advance(250)
+    clock.advance(RESUME_TIMEOUT_MS)
+    await flush()
+    clock.advance(500)
+    expect(ctx.resumes).toBe(2)
+    devices.dispose()
+    clock.advance(RESUME_TIMEOUT_MS + 5_000)
+    await flush()
+    expect(clock.pending()).toBe(0)
+  })
   it('one context per device; the same device reuses it', async () => {
     const a = await devices.get('usb-1')
     const b = await devices.get('usb-1')
@@ -108,6 +176,30 @@ describe('device contexts', () => {
     await flush()
     expect(ctx.state).toBe('running')
     expect(clock.pending()).toBe(0)
+  })
+
+  it('retries an unsuccessful initial resume without a state change', async () => {
+    const ctx = new FakeCtx()
+    ctx.state = 'suspended'
+    ctx.resumeWorks = false
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => ctx,
+      retryInitialResume: true,
+      listOutputs: () => Promise.resolve([]),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: () => undefined,
+    })
+    expect((await contexts.get(null)).ctx).toBe(ctx)
+    expect(ctx.resumes).toBe(1)
+    ctx.resumeWorks = true
+    clock.advance(250)
+    await flush()
+    expect(ctx.resumes).toBe(2)
+    expect(ctx.state).toBe('running')
+    expect(clock.pending()).toBe(0)
+    contexts.dispose()
   })
 
   it('item 5: a device that disappears is closed and reported lost; its cues use the default until it returns', async () => {

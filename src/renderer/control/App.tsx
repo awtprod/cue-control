@@ -106,7 +106,8 @@ function Toasts() {
 
 function SyncBanner() {
   const c = useController()
-  const error = useSession((s) => s.syncError)
+  const rebaseError = useSession((s) => s.rebaseError)
+  const error = useSession((s) => s.rebaseError ?? s.syncError)
   const blocked = useSession((s) => s.blocked)
   const show = useSession((s) => s.show)
   if (error === null || !blocked) return null
@@ -114,24 +115,26 @@ function SyncBanner() {
   return (
     <div className="sync-banner" role="alert" data-testid="sync-error">
       <div className="sync-text">
-        <strong>The running show did not accept a change, so nothing you have changed since then has been applied.</strong>
+        <strong>{rebaseError === null ? 'The running show did not accept a change, so nothing you have changed since then has been applied.' : 'Save As could not update the media paths. Your edits are still here.'}</strong>
         <span data-testid="sync-error-field">
           {r.where !== null ? `${r.where}: ${r.reason}.` : `${r.reason}.`}
         </span>
         <span>GO, firing cues, setting standby and saving are paused until the show on screen is accepted. Fade all out and Panic still work.</span>
       </div>
       <div className="sync-actions">
-        <button
-          type="button"
-          className="primary-soft"
-          data-testid="sync-undo"
-          onClick={() => {
-            if (!c.undoToAccepted()) void c.session.flush()
-          }}
-        >
-          Undo back to the last applied version
-        </button>
-        <button type="button" onClick={() => void c.session.flush()}>
+        {rebaseError === null && (
+          <button
+            type="button"
+            className="primary-soft"
+            data-testid="sync-undo"
+            onClick={() => {
+              if (!c.undoToAccepted()) void c.session.flush()
+            }}
+          >
+            Undo back to the last applied version
+          </button>
+        )}
+        <button type="button" onClick={() => void c.session.flush({ retryMediaPaths: true })}>
           Try again
         </button>
       </div>
