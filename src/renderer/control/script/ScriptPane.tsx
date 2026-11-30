@@ -17,6 +17,7 @@ import { ImageView, PdfView, TextView, WordView, type BlockExtras } from './view
 import './script.css'
 
 const GUTTER = 52 // px left of each block for the cue tags
+const FLOW_MARK_GAP = 20 // px, roughly the height of a cue tag
 
 function formatOf(doc: ScriptDoc): ScriptFormat | null {
   return doc.status === 'ready' && doc.ok ? doc.content.format : null
@@ -288,15 +289,48 @@ export function ScriptPane() {
   }, [editable, c])
 
   // ---- marks
+  const marks = useMemo(() => scriptMarks(show), [show])
+  const [blockHeights, setBlockHeights] = useState<ReadonlyMap<number, number>>(() => new Map())
+  useEffect(() => {
+    const root = docRef.current
+    if (fixedWidth || laidOut === 0 || root === null) return
+    const seen = new Set<number>()
+    const shared = new Set<number>()
+    for (const { anchor: { block } } of marks) {
+      if (seen.has(block)) shared.add(block)
+      seen.add(block)
+    }
+    if (shared.size === 0) return
+    const blocks = [...shared].map((block) => ({
+      block,
+      el: root.querySelector<HTMLElement>(`.script-flow .script-block[data-block="${block}"]`),
+    }))
+    const observer = new ResizeObserver(() => {
+      const heights = blocks.map(({ block, el }) => [block, el?.offsetHeight] as const)
+      setBlockHeights((previous) => {
+        const measured = new Map<number, number>()
+        for (const [block, current] of heights) {
+          const height = current || previous.get(block)
+          if (height) measured.set(block, height)
+        }
+        return measured
+      })
+    })
+    for (const { el } of blocks) if (el !== null) observer.observe(el)
+    return () => observer.disconnect()
+  }, [doc, fixedWidth, laidOut, marks])
+
   const infos = useMemo(() => {
     const bad = outOfOrder(show)
     const order = new Map<string, number>()
     let n = 0
     for (const sc of show.scenes) for (const q of sc.cues) order.set(q.id, n++)
-    // Marks a tag height apart or less are one tag (a cue and the cues that go with it).
-    const near = format === 'pdf' || format === 'image' ? 0.025 : 1
+    const near = fixedWidth ? 0.025 : (block: number) => {
+      const height = blockHeights.get(block)
+      return height === undefined ? Number.EPSILON : FLOW_MARK_GAP / height
+    }
     const byBlock = new Map<number, MarkInfo[]>()
-    for (const [block, groups] of groupMarks(scriptMarks(show), near)) {
+    for (const [block, groups] of groupMarks(marks, near)) {
       byBlock.set(
         block,
         groups.map((marks) => {
@@ -307,7 +341,7 @@ export function ScriptPane() {
       )
     }
     return byBlock
-  }, [show, format])
+  }, [show, format, fixedWidth, blockHeights, marks])
 
   // A click selects the tag's cue; on a tag of several, each click selects the next of them.
   const pick = useCallback(
