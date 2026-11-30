@@ -145,6 +145,18 @@ describe('LightingService', () => {
     expect(h.bleCommands[1]?.state.intensity).toBe(0.3)
   })
 
+  it('sends one terminal dark command when the next show omits a lit Bluetooth fixture', async () => {
+    const h = await setup()
+    h.service.frame(0)
+    h.service.setShow(showWith({}))
+    h.service.frame(25)
+    h.service.frame(50)
+    expect(h.bleCommands.map((command) => [command.fixtureId, command.state.intensity, command.retired])).toEqual([
+      ['key', 0.8, undefined],
+      ['key', 0, true],
+    ])
+  })
+
   it('a fixture id of "__proto__" survives into lighting.frame', async () => {
     const h = await setup()
     h.setStates(new Map([['__proto__', lit(0.7)]]))

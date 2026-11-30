@@ -77,8 +77,9 @@ export class LightWriteQueue {
     return this.stalled
   }
 
-  /** Queue frames; an equivalent pending frame is replaced in place (keeping its turn). */
-  submit(commands: readonly NeewerCommand[]): void {
+  /** Replace equivalent frames in place, or discard the waiting look before a terminal power-off. */
+  submit(commands: readonly NeewerCommand[], dropWaiting = false): void {
+    if (dropWaiting) this.pending = []
     for (const c of commands) {
       const key = queueKey(c.kind)
       const i = this.pending.findIndex((p) => queueKey(p.kind) === key)

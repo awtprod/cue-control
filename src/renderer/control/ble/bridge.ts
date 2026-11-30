@@ -7,7 +7,7 @@
 import { errorMessage } from '../../../shared/errorMessage'
 import type { FixtureState } from '../../../shared/engine'
 import type { BleCommand, BleConnection, BleDeviceList, EventChannel, EventPayload, SendChannel, SendPayload } from '../../../shared/ipc'
-import { encodeSetting, isNeewerLight, NEEWER_SERVICE_UUID, NEEWER_WRITE_UUID, needsMac, profileForAdvertisedName, profileForModel, type NeewerProfile } from './neewer'
+import { encodeSetting, isNeewerLight, NEEWER_SERVICE_UUID, NEEWER_WRITE_UUID, needsMac, powerFrame, profileForAdvertisedName, profileForModel, type NeewerProfile } from './neewer'
 import { stateToSetting, WHITE_K } from './setting'
 import { writeFrame, type BleCharacteristic, type BleDevice, type BluetoothLike } from './webBluetooth'
 import { LightWriteQueue, WriteTimeoutError, type QueueClock } from './writeQueue'
@@ -71,6 +71,7 @@ export interface BridgeSnapshot {
 interface Light {
   fixtureId: string
   deviceName: string | null
+  savedName: string | null
   variant: string | null
   device: BleDevice | null
   char: BleCharacteristic | null
@@ -114,6 +115,7 @@ const message = errorMessage
 
 export class BleBridge {
   private readonly lights = new Map<string, Light>()
+  private readonly retiring = new Map<string, { light: Light; bytes: Uint8Array; done: Promise<void>; finish: () => void }>()
   private chooser: ChooserView | null = null
   /** The request id already answered by a re-select auto-pick (so it is answered once). */
   private autoPicked: number | null = null
@@ -184,6 +186,7 @@ export class BleBridge {
     for (const u of this.unsubscribe) u()
     this.unsubscribe = []
     for (const light of this.lights.values()) this.teardown(light, true)
+    for (const retirement of this.retiring.values()) retirement.finish()
     this.lights.clear()
     this.chooser = null
     this.notify()
@@ -252,6 +255,9 @@ export class BleBridge {
       throw new Error(`Could not choose a Bluetooth device: ${text}`, { cause: err })
     }
     if (this.chooser?.fixtureId === fixtureId) this.chooser = null
+    const retiring = this.retiring.get(device.id)
+    if (retiring) await retiring.done
+    if (this.stopped || this.lights.get(fixtureId) !== light) return null
     this.bind(light, device)
     return device.name ?? null
   }
@@ -312,6 +318,7 @@ export class BleBridge {
       light = {
         fixtureId,
         deviceName: null,
+        savedName: null,
         variant: null,
         device: null,
         char: null,
@@ -346,7 +353,20 @@ export class BleBridge {
 
   private onCommand(cmd: BleCommand): void {
     if (this.stopped || cmd.driver !== 'neewer' || typeof cmd.fixtureId !== 'string') return
-    const light = this.light(cmd.fixtureId)
+    if (cmd.retired === true) {
+      const removed = this.lights.get(cmd.fixtureId)
+      if (removed) this.removeLight(removed)
+      return
+    }
+    let light = this.light(cmd.fixtureId)
+    // A command repeating the old saved name can arrive while Choose is still being saved.
+    if (cmd.deviceName !== light.savedName) {
+      if (light.device !== null && light.device.name !== cmd.deviceName) {
+        this.removeLight(light)
+        light = this.light(cmd.fixtureId)
+      }
+      light.savedName = cmd.deviceName
+    }
     light.variant = cmd.variant
     if (cmd.deviceName !== light.deviceName && light.device === null) {
       light.deviceName = cmd.deviceName
@@ -374,8 +394,9 @@ export class BleBridge {
     const name = light.deviceName
     if (name === null || light.lookedUp === name) return
     light.lookedUp = name
+    const current = () => this.lights.get(light.fixtureId) === light && light.device === null && !this.stopped && light.deviceName === name
     const needsReselect = (why: string | null) => {
-      if (light.device !== null || this.stopped || light.deviceName !== name) return
+      if (!current()) return
       light.needsReselect = true
       this.setState(light, 'disconnected', why === null ? needsReselectMessage(name) : `${needsReselectMessage(name)} (${why})`)
     }
@@ -386,11 +407,55 @@ export class BleBridge {
     try {
       const devices = await withTimeout(this.bluetooth.getDevices(), 5_000, this.clock, 'Looking up Bluetooth devices')
       const match = devices.find((d) => d.name === name)
-      if (match && light.device === null && !this.stopped) this.bind(light, match)
+      const retiring = match ? this.retiring.get(match.id) : undefined
+      if (retiring) await retiring.done
+      if (match && current()) this.bind(light, match)
       else needsReselect(null)
     } catch (err) {
       needsReselect(message(err))
     }
+  }
+
+  private removeLight(light: Light): void {
+    this.lights.delete(light.fixtureId)
+    const chooser = this.chooser
+    if (chooser?.fixtureId === light.fixtureId) {
+      if (chooser.requestId !== null) this.api.send('ble.chooseDevice', { requestId: chooser.requestId, deviceId: null })
+      this.chooser = null
+    }
+    this.retire(light)
+    this.notify()
+  }
+
+  private retire(light: Light): void {
+    const { device, queue } = light
+    const shared = device !== null && [...this.lights.values()].some((other) => other.device?.id === device.id)
+    if (shared || device === null || queue === null || queue.blocked) {
+      this.teardown(light, !shared)
+      return
+    }
+    let bytes: Uint8Array
+    try {
+      bytes = powerFrame(false, this.profile(light).power)
+    } catch (err) {
+      console.warn('could not prepare Bluetooth fixture power-off', err)
+      this.teardown(light, true)
+      return
+    }
+    light.wanted = false
+    this.clearReconnect(light)
+    this.clearWriteRetry(light)
+    this.clock.clearTimeout(light.flashTimer)
+    light.flashTimer = null
+    let settle: () => void = () => undefined
+    const done = new Promise<void>((resolve) => { settle = resolve })
+    const finish = () => {
+      this.retiring.delete(device.id)
+      this.teardown(light, true)
+      settle()
+    }
+    this.retiring.set(device.id, { light, bytes, finish, done })
+    queue.submit([{ kind: 'power', bytes }], true)
   }
 
   private onDevices(list: BleDeviceList): void {
@@ -470,6 +535,14 @@ export class BleBridge {
         clock: this.clock,
         onResult: (r) => {
           if (light.queue === null || light.char !== char) return
+          const retirement = this.retiring.get(device.id)
+          if (retirement?.light === light) {
+            if (r.bytes === retirement.bytes || r.error instanceof WriteTimeoutError) {
+              if (r.error !== null) console.warn('Bluetooth fixture power-off did not complete', r.error)
+              retirement.finish()
+            }
+            return
+          }
           if (r.error === null) {
             if (light.queue.pendingCount === 0 && !light.roundFailed && light.retryTimer === null) light.writeRetries = 0
             if (light.connection === 'error' && !light.roundFailed) this.setState(light, 'connected', null)
@@ -514,7 +587,7 @@ export class BleBridge {
    * it connected: the same fixture bound to it again, or another fixture given it since.
    */
   private releaseUnowned(device: BleDevice, gatt: { disconnect(): void }): void {
-    if ([...this.lights.values()].some((l) => l.device === device && l.wanted)) return
+    if (this.retiring.has(device.id) || [...this.lights.values()].some((l) => l.device === device && l.wanted)) return
     try {
       gatt.disconnect()
     } catch (err) {
@@ -561,6 +634,11 @@ export class BleBridge {
 
   private onDisconnected(light: Light, device: BleDevice): void {
     if (light.device !== device || (light.char === null && light.queue === null && light.connection !== 'connected')) return
+    const retirement = this.retiring.get(device.id)
+    if (retirement?.light === light) {
+      retirement.finish()
+      return
+    }
     this.clearWriteRetry(light)
     light.char = null
     light.queue?.cancelAll()

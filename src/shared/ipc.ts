@@ -276,6 +276,8 @@ export interface BleCommand {
   deviceName: string | null
   variant: string | null
   state: FixtureState
+  /** Power off and release the device because the fixture left the show. */
+  retired?: boolean
 }
 
 /** Main -> control: devices found by a pending `navigator.bluetooth.requestDevice()` scan. */
