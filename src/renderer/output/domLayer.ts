@@ -8,7 +8,7 @@
 
 import { FIRST_FRAME_TIMEOUT_MS } from '../../shared/mediaTiming'
 import type { VideoCue } from '../../shared/schema'
-import { dbToGain, durationMs, finalLevel, levelAt, samplePoints, startOffsetSec, type Segment } from '../audio/envelope'
+import { dbToGain, durationMs, finalLevel, levelAt, lateOffsetMs, samplePoints, startOffsetSec, type Segment } from '../audio/envelope'
 import { GainEnvelope } from '../audio/gainEnvelope'
 import { onFileEnded, regionAction, usesNativeLoop } from '../audio/region'
 import type { LayerFactory, LayerHooks, LayerView, PlayCommand } from './stack'
@@ -145,6 +145,7 @@ type VideoFrameMeta = { mediaTime: number; presentedFrames: number }
 class DomLayer implements LayerView {
   private readonly box: HTMLDivElement
   private readonly cue: VideoCue
+  private readonly receivedAt = performance.now()
   private video: HTMLVideoElement | null = null
   private image: HTMLImageElement | null = null
   private anim: Animation | null = null
@@ -222,12 +223,17 @@ class DomLayer implements LayerView {
     this.box.append(v)
     this.env.container.append(this.box)
 
+    // The initial data can still be buffering after metadata and audio routing are ready.
+    const readyToPlay = () => {
+      if (v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) go()
+      else this.on(v, 'canplay', go, true)
+    }
     const go = () => {
       if (this.disposed) return
-      const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : (cue.media?.durationMs ?? null)
-      const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs: this.cmd.lateByMs, mediaMs })
+      const lateMs = this.lateMs()
+      const offset = this.videoOffset(v, lateMs)
       if (Math.abs(v.currentTime - offset) > 0.03) v.currentTime = offset
-      this.watchFrames()
+      this.watchFrames(lateMs)
       v.play().catch((err: unknown) => {
         if (!this.disposed) this.fail(`Video could not start: ${err instanceof Error ? err.message : String(err)}`)
       })
@@ -237,27 +243,49 @@ class DomLayer implements LayerView {
       (ctx) => {
         if (this.disposed) return
         this.routeSound(v, ctx)
-        if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
-        else this.on(v, 'loadedmetadata', go, true)
+        readyToPlay()
       },
       (err: unknown) => {
         this.env.log('warn', 'no audio output for video sound; playing muted', err)
         if (this.disposed) return
         this.routeSound(v, null)
-        if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
-        else this.on(v, 'loadedmetadata', go, true)
+        readyToPlay()
       },
     )
   }
 
+  private lateMs(): number {
+    return this.cmd.lateByMs + (performance.now() - this.receivedAt)
+  }
+
+  private videoOffset(v: HTMLVideoElement, lateMs: number): number {
+    const { inMs, outMs, loop } = this.cue
+    const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : (this.cue.media?.durationMs ?? null)
+    return startOffsetSec({ inMs, outMs, loop, lateMs, mediaMs })
+  }
+
   /** Each presented frame: the first one makes the layer visible; later ones enforce the trim. */
-  private watchFrames(): void {
+  private watchFrames(beforePlay: number): void {
     const v = this.video
     if (!v) return
     const cue = this.cue
+    let checkedFirstFrame = false
     const onFrame = (_now: number, meta: VideoFrameMeta) => {
       this.rvfc = null
       if (this.disposed) return
+      if (!checkedFirstFrame) {
+        checkedFirstFrame = true
+        // Seeking can buffer again. Correct once, while the stale first frame is still hidden.
+        const lateMs = this.lateMs()
+        if (lateOffsetMs(lateMs) - lateOffsetMs(beforePlay) > FRAME_MARGIN_MS) {
+          const offset = this.videoOffset(v, lateMs)
+          if (Math.abs(v.currentTime - offset) > 0.05) {
+            v.currentTime = offset
+            this.rvfc = v.requestVideoFrameCallback(onFrame)
+            return
+          }
+        }
+      }
       if (!this.presented) this.onPresented(Number.isFinite(v.duration) ? Math.round(v.duration * 1000) : null)
       const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : null
       const action = regionAction(meta.mediaTime * 1000, cue, mediaMs, FRAME_MARGIN_MS)
@@ -298,7 +326,7 @@ class DomLayer implements LayerView {
     if (this.disposed || this.presented) return
     this.presented = true
     this.box.dataset['presented'] = '1'
-    this.hooks.presented(durationMs)
+    this.hooks.presented(durationMs, performance.now() - this.receivedAt)
   }
 
   fade(seg: Segment, done: () => void): void {

@@ -980,3 +980,27 @@ for (const { mode, cueId } of [
     expect(Math.abs(v.position - expected)).toBeLessThan(0.1)
   })
 }
+
+test('video starts further into the cue when output setup takes time', async () => {
+  const { control } = await launch()
+  const output = await windowFor('output')
+  await output.evaluate(() => {
+    const create = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'createMediaElementSource')?.value as typeof AudioContext.prototype.createMediaElementSource
+    AudioContext.prototype.createMediaElementSource = function (this: AudioContext, element: HTMLMediaElement) {
+      const until = performance.now() + 350
+      while (performance.now() < until) {
+        // Simulate slow setup before the player can seek.
+      }
+      return create.call(this, element)
+    }
+  })
+  await fire(control, 'v-orange-slow')
+  const id = await instanceOf(control, 'v-orange-slow')
+  await expect.poll(async () => {
+    const layer = await layerOf(output, id)
+    return layer?.presented
+  }).toBe(true)
+  const position = (await hooks(output, (h) => h.positions()))[id]
+  expect(position).toBeGreaterThan(0.30)
+  expect((await layerOf(output, id))?.opacity).toBeGreaterThan(0.14)
+})

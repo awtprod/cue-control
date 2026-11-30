@@ -21,7 +21,7 @@ export type PlayCommand = Extract<RendererMediaCommand, { kind: 'play' }>
 
 export interface LayerHooks {
   /** The first frame is on screen. `durationMs` is the media's real length (null for images/unknown). */
-  presented(durationMs: number | null): void
+  presented(durationMs: number | null, startupMs?: number): void
   /** The media reached its natural end (never for images). */
   ended(): void
   error(message: string): void
@@ -157,7 +157,7 @@ export class OutputStack {
     }
     for (const id of cmd.replaces) this.freezeUnder(id, rec)
     const hooks: LayerHooks = {
-      presented: (durationMs) => this.onPresented(rec, durationMs),
+      presented: (durationMs, startupMs = 0) => this.onPresented(rec, durationMs, startupMs),
       ended: () => this.onEnded(rec),
       error: (message) => this.finish(rec, { kind: 'error', instanceId: rec.id, message }),
     }
@@ -229,13 +229,13 @@ export class OutputStack {
 
   // ------------------------------------------------------------------ view events
 
-  private onPresented(rec: Rec, durationMs: number | null): void {
+  private onPresented(rec: Rec, durationMs: number | null, startupMs: number): void {
     if (rec.terminal || rec.presented) return
     rec.presented = true
     this.deps.emit({ kind: 'started', instanceId: rec.id, durationMs })
     // A layer frozen before its first frame stays at its frozen level (0): it never fades in.
     if (rec.exiting || rec.frozen) return
-    const seg = fadeIn(rec.cmd.fadeInCurve, rec.cmd.fadeInMs, lateOffsetMs(rec.cmd.lateByMs))
+    const seg = fadeIn(rec.cmd.fadeInCurve, rec.cmd.fadeInMs, lateOffsetMs(rec.cmd.lateByMs + startupMs))
     rec.view.fade(seg, () => {
       if (rec.terminal || rec.exiting) return
       rec.fadeInDone = true
