@@ -127,13 +127,13 @@ export const invokeRequestSchemas = {
   /** Start or stop the 10 Hz `lighting.frame` event for the sending window. */
   'lighting.subscribeFrames': z.object({ on: z.boolean() }),
   /**
-   * After Save As moved the show file: re-point stored media paths from one show file to another
+   * Re-point stored media paths between show locations (null means an unsaved show)
    * with main's own rule (src/main/show/paths.ts). Pure path arithmetic; no file is touched.
    */
   'show.mapMediaPaths': z.object({
     paths: z.array(z.string().min(1).max(4_096)).max(20_000),
     from: z.string().min(1).max(4_096).nullable(),
-    to: z.string().min(1).max(4_096),
+    to: z.string().min(1).max(4_096).nullable(),
   }),
   /** Which media files of the loaded show cannot be read right now (main resolves the paths itself). */
   'media.check': none,
@@ -151,6 +151,7 @@ export interface InvokeResults {
   'show.save': SaveResult
   'show.saveAs': SaveResult
   /** null when the dialog was cancelled. */
+  /** A picked file keeps its absolute path until the control window inserts it. */
   'media.pick': MediaRef | null
   'media.reprobe': ReprobeResult
   'transport.go': void

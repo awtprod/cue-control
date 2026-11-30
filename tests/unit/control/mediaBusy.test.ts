@@ -3,7 +3,7 @@
 // else. "Read length again" adopts a re-read ref as one undo step, or says why it still failed.
 
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { ShowStore } from '../../../src/main/show'
 import * as E from '../../../src/renderer/control/model/edits'
@@ -39,6 +39,14 @@ function setup(show: Show) {
       calls.push({ channel, payload })
       if (channel === 'show.replace') return Promise.resolve(store.replace(payload as Show))
       if (channel === 'transport.status') return Promise.resolve(status)
+      if (channel === 'show.mapMediaPaths') {
+        const { paths, from, to } = payload as { paths: string[]; from: string | null; to: string }
+        return Promise.resolve(Object.fromEntries(paths.map((path) => {
+          const abs = posix.isAbsolute(path) ? path : posix.resolve(posix.dirname(from ?? '/shows/demo.cueshow'), path)
+          const relative = posix.relative(posix.dirname(to), abs)
+          return [path, relative.startsWith('..') ? abs : relative]
+        })))
+      }
       if (channel === 'media.check') return Promise.resolve({ missing: [] })
       if (channel === 'media.pick' || channel === 'media.reprobe') {
         const d = deferred<unknown>()
@@ -82,13 +90,29 @@ describe('a media action in flight', () => {
     expect(t.count('transport.go')).toBe(1)
     expect(t.c.mediaBusy('add')).toBe(false)
 
-    t.answer('media.pick', { path: 'media/other.ogg', kind: 'audio', durationMs: 4000, width: null, height: null })
+    t.answer('media.pick', { path: '/shows/media/other.ogg', kind: 'audio', durationMs: 4000, width: null, height: null })
     await first
     expect(t.c.mediaBusy('cue:cue-house-music')).toBe(false)
     expect(t.media()?.path).toBe('media/other.ogg')
     // Settled: the control works again.
     void t.c.replaceMedia('cue-house-music', 'audio')
     await vi.waitFor(() => expect(t.count('media.pick')).toBe(2))
+  })
+
+  it('keeps the chosen file when Save As moves the show during the pick', async () => {
+    const t = setup(demo())
+    const replace = t.c.replaceMedia('cue-house-music', 'audio')
+    await vi.waitFor(() => expect(t.waiting('media.pick')).toBe(1))
+    t.c.session.onShowChanged({
+      ...stateOf(t.c.session.show),
+      filePath: '/elsewhere/demo.cueshow',
+      cause: 'saveAs',
+      moved: { from: '/shows/demo.cueshow', to: '/elsewhere/demo.cueshow' },
+    })
+    t.answer('media.pick', { ...UNKNOWN, path: '/shows/media/other.ogg', durationMs: 4_000 })
+    await replace
+    expect(t.count('show.mapMediaPaths')).toBe(2)
+    expect(t.media()?.path).toBe('/shows/media/other.ogg')
   })
 
   it('adding a cue with a file: one picker at a time from the add buttons; a light cue still adds', async () => {
@@ -153,5 +177,101 @@ describe('Read length again (media.reprobe)', () => {
     await done
     expect(t.media()?.path).toBe('media/other.ogg')
     expect(t.media()?.durationMs).toBe(5000)
+  })
+
+  it('discards a probe result after reopening the same show', async () => {
+    const t = setup(withUnknownLength())
+    const done = t.c.reprobeMedia('cue-house-music')
+    await vi.waitFor(() => expect(t.waiting('media.reprobe')).toBe(1))
+    t.c.session.onShowChanged({ ...stateOf(withUnknownLength()), cause: 'open' })
+    t.answer('media.reprobe', { ok: true, ref: { ...UNKNOWN, durationMs: 3010 }, error: null } satisfies ReprobeResult)
+    await done
+    expect(t.media()).toEqual(UNKNOWN)
+    expect(t.c.mediaBusy('cue:cue-house-music')).toBe(false)
+  })
+})
+
+describe('cutting while media paths settle', () => {
+  it.each(['same show', 'reopened show'])('cuts only the original selection in the %s', async (scenario) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    c.selectScene('scene-preshow')
+    c.select('cue-house-music')
+    const cutting = c.copySelection(true)
+    if (scenario === 'reopened show') c.session.onShowChanged({ ...stateOf(demo()), cause: 'open' })
+    c.select('cue-preshow-wash')
+    rebase.resolve()
+    await cutting
+    expect(E.findCue(c.session.show, 'cue-preshow-wash')).not.toBeNull()
+    expect(c.selectedIds()).toEqual(['cue-preshow-wash'])
+    if (scenario === 'same show') {
+      expect(E.findCue(c.session.show, 'cue-house-music')).toBeNull()
+      await c.paste()
+      expect(c.session.show.scenes[0]?.cues.some((cue) => cue.name === 'House music')).toBe(true)
+    } else {
+      expect(E.findCue(c.session.show, 'cue-house-music')).not.toBeNull()
+    }
+  })
+})
+
+describe('pasting while media paths settle', () => {
+  it.each(['copy', 'cut'])('keeps the original paste position after a pending %s', async (action) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.select('cue-preshow-wash')
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+
+    const cut = action === 'cut'
+    const copying = c.copySelection(cut)
+    const pasting = c.paste()
+    c.select('cue-logo')
+    rebase.resolve()
+    await Promise.all([copying, pasting])
+
+    const names = c.scene?.cues.map((cue) => cue.name)
+    expect(names).toEqual(cut ? ['House music', 'Pre-show wash', 'Logo'] : ['House music', 'Pre-show wash', 'Pre-show wash', 'Logo'])
+    expect(E.findCue(c.session.show, 'cue-preshow-wash') !== null).toBe(!cut)
+  })
+
+  it('cancels Paste when the visible scene changes during the wait', async () => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.select('cue-house-music')
+    await c.copySelection()
+
+    const before = c.session.show
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    const pasting = c.paste()
+    c.selectScene('scene-act1')
+    rebase.resolve()
+    await pasting
+
+    expect(c.session.show).toEqual(before)
+  })
+
+  it.each([false, true])('pastes the pending copy with an existing clipboard: %s', async (hasClipboard) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.selectScene('scene-preshow')
+    if (hasClipboard) {
+      c.select('cue-preshow-wash')
+      await c.copySelection()
+    }
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    c.select('cue-house-music')
+    const copying = c.copySelection()
+    const pasting = c.paste()
+    rebase.resolve()
+    await Promise.all([copying, pasting])
+
+    const cues = c.session.show.scenes[0]?.cues ?? []
+    expect(cues.filter((cue) => cue.name === 'House music')).toHaveLength(2)
+    expect(cues.filter((cue) => cue.id === 'cue-preshow-wash')).toHaveLength(1)
+    expect(cues).toHaveLength(4)
   })
 })

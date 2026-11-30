@@ -141,15 +141,15 @@ export function handleShortcut(c: Controller, e: KeyboardEvent): void {
         return
       case 'c':
         e.preventDefault()
-        c.copySelection()
+        void c.copySelection()
         return
       case 'x':
         e.preventDefault()
-        c.copySelection(true)
+        void c.copySelection(true)
         return
       case 'v':
         e.preventDefault()
-        c.paste()
+        void c.paste()
         return
       case 'e':
         e.preventDefault()

@@ -18,7 +18,6 @@ function deps(over: Partial<PickDeps> = {}): PickDeps & { probed: Array<[string,
       probed.push([p, k])
       return Promise.resolve({ durationMs: 2_000.4, width: 1920, height: 1080, error: null })
     },
-    toStored: (abs) => abs.replace('/shows/', ''),
     log: silentLogger(),
     ...over,
   }
@@ -32,9 +31,9 @@ describe('media.pick', () => {
     }
   })
 
-  it('probes the picked file (bounded) and stores its path the show way', async () => {
+  it('probes the picked file and returns its absolute path', async () => {
     const d = deps()
-    await expect(pickMedia('video', d)).resolves.toEqual({ path: 'media/clip.webm', kind: 'video', durationMs: 2_000, width: 1920, height: 1080 })
+    await expect(pickMedia('video', d)).resolves.toEqual({ path: '/shows/media/clip.webm', kind: 'video', durationMs: 2_000, width: 1920, height: 1080 })
     expect(d.probed).toEqual([['/shows/media/clip.webm', 'video']])
   })
 
@@ -46,9 +45,9 @@ describe('media.pick', () => {
 
   it('a file that will not probe (or a prober that throws) still returns a ref with nulls', async () => {
     const failing = deps({ probe: () => Promise.resolve({ durationMs: null, width: null, height: null, error: 'timed out' }) })
-    await expect(pickMedia('video', failing)).resolves.toEqual({ path: 'media/clip.webm', kind: 'video', durationMs: null, width: null, height: null })
+    await expect(pickMedia('video', failing)).resolves.toEqual({ path: '/shows/media/clip.webm', kind: 'video', durationMs: null, width: null, height: null })
     const throwing = deps({ probe: () => Promise.reject(new Error('boom')) })
-    await expect(pickMedia('audio', throwing)).resolves.toEqual({ path: 'media/clip.webm', kind: 'audio', durationMs: null, width: null, height: null })
+    await expect(pickMedia('audio', throwing)).resolves.toEqual({ path: '/shows/media/clip.webm', kind: 'audio', durationMs: null, width: null, height: null })
   })
 
   it('keeps only what the kind can have', async () => {

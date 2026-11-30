@@ -319,7 +319,8 @@ export class ShowSession {
 
   private send(): void {
     const show = this.show
-    if (show === this.acked) {
+    // An outstanding replacement can still move main away from the acknowledged snapshot.
+    if (show === this.acked && this.inFlight.size === 0) {
       this.patch({})
       return
     }

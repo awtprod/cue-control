@@ -62,6 +62,9 @@ export interface InstanceStatus {
   sceneId: string
   type: Cue['type']
   name: string
+  number: string
+  /** The release rule in force when the instance was triggered. */
+  releaseOnNextGo: boolean
   state: InstanceState
   /** Envelope value 0..1. For a light cue part-way through a dipless replacement, the highest fixture level. */
   level: number

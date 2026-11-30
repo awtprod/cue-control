@@ -6,10 +6,10 @@ import { invokeErrorMessage as message } from './invokeError'
 import type { CueApi, EventPayloads, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
 import type { Cue, CueType, MediaKind, MediaRef, Scene, ScriptAnchor, Show } from '../../../shared/schema'
-import { copyCues, pasteCues } from '../model/clipboard'
+import { copyCues, pasteCues, readClipboard } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
-import { goPlan, type GoPlan } from '../model/steps'
+import { goPlan, nextGoReleaseLabels, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
 import { placementFor } from '../model/script'
 import { createFrameFeed, type FrameFeed } from './frames'
@@ -29,7 +29,7 @@ export class Controller {
   readonly ui: Store<UiState> = createUiStore()
   readonly status: Store<StatusState> = createStatusStore()
   private toastSeq = 0
-  private clipboard: string | null = null
+  private clipboard: { text: string; filePath: string | null } | null = null
   private lastPlayheadScene: string | null = null
   private masterTimer: ReturnType<typeof setTimeout> | null = null
   private masterPending: number | null = null
@@ -208,7 +208,7 @@ export class Controller {
       // Follow standby into a new scene when the operator was looking where standby was, or always in Show mode.
       const u = this.ui.get()
       if (u.mode === 'show' || u.sceneId === this.lastPlayheadScene || u.sceneId === null || prev === null) {
-        this.ui.set((x) => ({ ...x, sceneId: scene }))
+        this.selectScene(scene)
       }
     }
     this.lastPlayheadScene = scene
@@ -302,7 +302,7 @@ export class Controller {
   /** What one GO would do right now; the GO button and Space both follow it. */
   goPlan(): GoPlan {
     const st = this.status.get()
-    return goPlan(this.session.show, st.status?.playhead ?? null, st.byCue.keys())
+    return goPlan(this.session.show, st.status?.playhead ?? null, nextGoReleaseLabels(st.status?.instances ?? []))
   }
 
   async go(): Promise<void> {
@@ -419,6 +419,7 @@ export class Controller {
   // ---------- mode, layout ----------
 
   setMode(mode: Mode): void {
+    this.commitTyping()
     this.ui.set((u) => ({ ...u, mode, dialog: mode === 'show' && u.dialog === 'setup' ? null : u.dialog, renamingSceneId: null }))
   }
 
@@ -506,13 +507,13 @@ export class Controller {
 
   private pruneSelection(): void {
     const show = this.session.show
-    const exists = new Set(show.scenes.flatMap((s) => s.cues.map((c) => c.id)))
     this.ui.set((u) => {
+      const scene = show.scenes.find((s) => s.id === u.sceneId) ?? show.scenes[0]
+      const exists = new Set(scene?.cues.map((c) => c.id))
       const selection = u.selection.filter((id) => exists.has(id))
-      const sceneId = show.scenes.some((s) => s.id === u.sceneId) ? u.sceneId : (show.scenes[0]?.id ?? null)
       return {
         ...u,
-        sceneId,
+        sceneId: scene?.id ?? null,
         selection,
         focus: u.focus !== null && exists.has(u.focus) ? u.focus : (selection[selection.length - 1] ?? null),
         anchor: u.anchor !== null && exists.has(u.anchor) ? u.anchor : null,
@@ -532,6 +533,7 @@ export class Controller {
   }
 
   addScene(): void {
+    this.commitTyping()
     const show = this.session.show
     const at = show.scenes.findIndex((s) => s.id === this.ui.get().sceneId)
     let created: Scene | null = null
@@ -653,20 +655,26 @@ export class Controller {
       this.toast('Show mode is on: switch to Edit to change the show.')
       return
     }
-    if (!this.scene) {
+    const scene = this.scene
+    if (!scene) {
       this.toast('Add a scene first.')
       return
     }
+    const lastSelected = this.selectedIds().at(-1)
+    const afterCueId = scene.cues.some((cue) => cue.id === lastSelected) ? lastSelected : undefined
+    const target = { sceneId: scene.id, afterCueId }
     if (type === 'light') {
-      this.insertCue('light', null, at)
+      this.insertCue('light', null, target, at)
       return
     }
+    const generation = this.session.generation
     void this.whileBusy('add', type === 'audio' ? 'add-audio' : 'add-video', async () => {
       const r = await this.pick(mediaKind ?? type)
+      if (this.session.generation !== generation) return
       if (r.ok && r.ref !== null) {
-        this.insertCue(type, r.ref, at)
+        this.insertCue(type, r.ref, target, at)
         void this.checkMedia()
-      } else if (!r.ok) this.insertCue(type, null, at) // the picker failed: still add the cue, the message says why
+      } else if (!r.ok) this.insertCue(type, null, target, at) // the picker failed: still add the cue, the message says why
     })
   }
 
@@ -693,17 +701,15 @@ export class Controller {
     }
   }
 
-  private insertCue(type: CueType, media: MediaRef | null, placement?: CuePlacement): void {
-    // At a point of the script: placed in script order in the show as it is now (after the picker).
-    const spot = placement === undefined ? null : placementFor(this.session.show, placement.script, this.ui.get().sceneId)
-    const scene = spot === null ? this.scene : (this.session.show.scenes.find((s) => s.id === spot.sceneId) ?? null)
-    if (!scene) {
-      if (placement !== undefined) this.toast('Add a scene first.')
-      return
-    }
-    const sel = this.selectedIds()
-    const lastSel = sel[sel.length - 1]
-    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) : -1
+  private insertCue(type: CueType, media: MediaRef | null, target: { sceneId: string; afterCueId?: string | undefined }, placement?: CuePlacement): void {
+    // Script placements use the current script order, with the originating scene as a fallback.
+    const origin = this.session.show.scenes.find((scene) => scene.id === target.sceneId)
+    if (!origin) return
+    const spot = placement === undefined ? null : placementFor(this.session.show, placement.script, origin.id)
+    const scene = spot === null ? origin : this.session.show.scenes.find((s) => s.id === spot.sceneId)
+    if (!scene) return
+    const at = scene.cues.findIndex((cue) => cue.id === target.afterCueId)
+    if (spot === null && target.afterCueId !== undefined && at < 0) return
     const index = spot !== null ? spot.index : at >= 0 ? at + 1 : scene.cues.length
     let cue: Cue | null = null
     const ok = this.edit((s) => {
@@ -714,17 +720,25 @@ export class Controller {
       return E.updateCue(r.show, r.cue.id, (q) => ({ ...q, script: placed }))
     })
     const added = cue as Cue | null
-    if (!ok || added === null) return
+    if (!ok || added === null || this.scene?.id !== target.sceneId) return
     const id = added.id
     this.ui.set((u) => ({ ...u, sceneId: scene.id, selection: [id], anchor: id, focus: id }))
   }
 
   /** The native picker through main (media.pick), with its probe. Never throws. */
   private async pick(kind: MediaKind): Promise<{ ok: true; ref: MediaRef | null } | { ok: false }> {
-    // A picked path is stored relative to the show file as it is now: wait for a Save As re-pointing.
-    await this.session.settled()
     try {
-      const ref = await this.api.invoke('media.pick', { kind })
+      let ref = await this.api.invoke('media.pick', { kind })
+      if (ref !== null) {
+        await this.session.settled()
+        const { filePath } = this.session.store.get()
+        if (filePath !== null) {
+          const paths = await this.api.invoke('show.mapMediaPaths', { paths: [ref.path], from: null, to: filePath })
+          await this.session.settled()
+          // Keep the picked absolute path if another Save As moved the show during the mapping.
+          if (this.session.store.get().filePath === filePath && Object.hasOwn(paths, ref.path)) ref = { ...ref, path: paths[ref.path] as string }
+        }
+      }
       if (ref !== null && ref.kind !== 'image' && ref.durationMs === null) {
         this.toast(`Added ${ref.path.split(/[\\/]/).pop() ?? 'the file'}, but its length could not be read: the cue plays to the end of the file and then cuts.`)
       }
@@ -737,8 +751,10 @@ export class Controller {
 
   /** "Replace file…" in the inspector: the picker again, for an existing cue. Cancelling keeps the old file. */
   async replaceMedia(cueId: string, kind: MediaKind): Promise<void> {
+    const generation = this.session.generation
     await this.whileBusy(`cue:${cueId}`, kind === 'image' ? 'image' : 'file', async () => {
       const r = await this.pick(kind)
+      if (this.session.generation !== generation) return
       if (r.ok && r.ref !== null) this.setMedia(cueId, r.ref)
     })
   }
@@ -764,9 +780,11 @@ export class Controller {
    * says why. A result for a file the cue no longer has is dropped.
    */
   async reprobeMedia(cueId: string): Promise<void> {
+    const generation = this.session.generation
     await this.whileBusy(`cue:${cueId}`, 'reprobe', async () => {
       // Main reads the loaded show: let it have this window's latest edits first.
       await this.session.settled()
+      if (this.session.generation !== generation) return
       const asked = this.findMedia(cueId)
       if (asked === null) return
       let result: ReprobeResult
@@ -775,6 +793,7 @@ export class Controller {
       } catch (err) {
         result = { ok: false, error: message(err) }
       }
+      if (this.session.generation !== generation) return
       const now = this.findMedia(cueId)
       if (now === null || now.path !== asked.path || now.kind !== asked.kind) return
       if (!result.ok) {
@@ -808,15 +827,18 @@ export class Controller {
     return null
   }
 
-  deleteSelection(): void {
-    const ids = this.selectedIds()
+  deleteSelection(ids = this.selectedIds()): void {
     if (ids.length === 0 || !this.editable) return
+    const deleted = new Set(ids)
+    const replaceSelection = this.selectedIds().some((id) => deleted.has(id))
     const scene = this.scene
     const firstIdx = scene ? scene.cues.findIndex((c) => c.id === ids[0]) : -1
     if (this.edit((s) => E.removeCues(s, ids))) {
-      const after = this.scene?.cues ?? []
-      const next = after[Math.min(Math.max(0, firstIdx), after.length - 1)]?.id ?? null
-      this.ui.set((u) => ({ ...u, selection: next ? [next] : [], focus: next, anchor: next }))
+      if (replaceSelection) {
+        const after = this.scene?.cues ?? []
+        const next = after[Math.min(Math.max(0, firstIdx), after.length - 1)]?.id ?? null
+        this.ui.set((u) => ({ ...u, selection: next ? [next] : [], focus: next, anchor: next }))
+      }
       this.toast(`Deleted ${ids.length === 1 ? 'a cue' : `${ids.length} cues`}. Undo brings ${ids.length === 1 ? 'it' : 'them'} back.`)
     }
   }
@@ -836,30 +858,65 @@ export class Controller {
     }
   }
 
-  copySelection(cut = false): void {
-    const text = copyCues(this.session.show, this.selectedIds())
+  async copySelection(cut = false): Promise<void> {
+    const selection = this.selectedIds()
+    const generation = this.session.generation
+    await this.session.settled()
+    if (this.session.generation !== generation || (cut && !this.editable)) return
+    const ids = E.inShowOrder(this.session.show, selection)
+    const text = copyCues(this.session.show, ids)
     if (text === null) return
     // In-app clipboard only: the operator window has no system clipboard access (text fields keep
     // their native copy and paste).
-    this.clipboard = text
-    if (cut) this.deleteSelection()
-    else this.toast(`Copied ${this.selectedIds().length === 1 ? 'a cue' : `${this.selectedIds().length} cues`}`)
+    this.clipboard = { text, filePath: this.session.store.get().filePath }
+    if (cut) this.deleteSelection(ids)
+    else this.toast(`Copied ${ids.length === 1 ? 'a cue' : `${ids.length} cues`}`)
   }
 
-  paste(): void {
-    const scene = this.scene
-    if (!scene || this.clipboard === null) {
-      if (this.clipboard === null) this.toast('Nothing to paste: copy cues first.')
+  async paste(): Promise<void> {
+    const generation = this.session.generation
+    const origin = this.scene
+    const sceneId = origin?.id
+    const afterCueId = this.selectedIds().at(-1)
+    const afterIndex = origin?.cues.findIndex((cue) => cue.id === afterCueId) ?? -1
+    // The next cue preserves the insertion point if a pending Cut removes the selection.
+    const beforeCueId = afterIndex < 0 ? undefined : origin?.cues[afterIndex + 1]?.id
+    // A preceding Copy or Cut waits for the same Save As rebase before publishing its payload.
+    await this.session.settled()
+    if (this.session.generation !== generation || this.scene?.id !== sceneId) return
+    const clipboard = this.clipboard
+    if (clipboard === null) {
+      this.toast('Nothing to paste: copy cues first.')
       return
     }
-    const sel = this.selectedIds()
-    const lastSel = sel[sel.length - 1]
-    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) + 1 : scene.cues.length
-    const text = this.clipboard
+    if (sceneId === undefined) return
+    const { filePath } = this.session.store.get()
+
+    let paths: Record<string, string> = {}
+    if (clipboard.filePath !== filePath) {
+      const media = new Set(readClipboard(clipboard.text)?.flatMap((c) => c.type !== 'light' && c.media ? [c.media.path] : []))
+      if (media.size > 0) {
+        try {
+          paths = await this.api.invoke('show.mapMediaPaths', { paths: [...media], from: clipboard.filePath, to: filePath })
+        } catch (err) {
+          this.error(`Could not paste cues: ${message(err)}`)
+          return
+        }
+        await this.session.settled()
+      }
+    }
+    const scene = this.scene
+    const current = this.session.store.get()
+    if (scene?.id !== sceneId || this.session.generation !== generation || current.filePath !== filePath) return
+    const after = scene.cues.findIndex((cue) => cue.id === afterCueId)
+    let at = scene.cues.length
+    if (after >= 0) at = after + 1
+    else if (beforeCueId !== undefined) at = scene.cues.findIndex((cue) => cue.id === beforeCueId)
+    if (at < 0) return
     let ids: string[] = []
     if (
       this.edit((s) => {
-        const r = pasteCues(s, text, scene.id, at)
+        const r = pasteCues(s, clipboard.text, scene.id, at, paths)
         if (r === null) return s
         ids = r.ids
         return r.show
@@ -889,7 +946,7 @@ export class Controller {
       if (this.ui.get().sceneId !== sceneId && moved.length > 0) {
         const scene = this.session.show.scenes.find((s) => s.id === sceneId)
         this.toast(`Moved ${moved.length === 1 ? 'a cue' : `${moved.length} cues`} to “${scene?.name ?? ''}”`)
-        this.ui.set((u) => ({ ...u, selection: u.selection.filter((id) => !moved.includes(id)) }))
+        this.pruneSelection()
       }
     }
   }
