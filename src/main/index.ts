@@ -13,6 +13,7 @@ import { createTypedIpc } from './ipc'
 import { preReady as lightingPreReady, register as registerLighting } from './lighting'
 import { createLogger } from './logger'
 import { register as registerMedia } from './media'
+import { register as registerScript } from './script'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
 import { appMenuTemplate } from './appMenu'
@@ -125,6 +126,9 @@ async function main(): Promise<void> {
     mediaPaths: {
       resolve: resolveTrustedMedia,
       toStored: (abs) => toStoredMediaPath(abs, store.path()),
+      settled: async () => {
+        await networkMedia?.settled()
+      },
     },
     log,
   }
@@ -270,6 +274,7 @@ async function main(): Promise<void> {
   const slices: Array<[string, SliceRegister]> = [
     ['lighting', registerLighting],
     ['media', registerMedia],
+    ['script', registerScript],
   ]
   for (const [name, register] of slices) {
     try {

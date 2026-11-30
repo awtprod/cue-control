@@ -2,24 +2,27 @@
 // Components call these; they never talk to window.cue or the session directly for actions.
 
 import type { EngineStatus } from '../../../shared/engine'
-import { errorMessage } from '../../../shared/errorMessage'
+import { invokeErrorMessage as message } from './invokeError'
 import type { CueApi, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
-import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
+import type { Cue, CueType, MediaKind, MediaRef, Scene, ScriptAnchor, Show } from '../../../shared/schema'
 import { copyCues, pasteCues } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
 import { goPlan, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
 import { createFrameFeed, type FrameFeed } from './frames'
+import { ScriptController } from './script'
 import { ShowSession } from './session'
 import type { Store } from './store'
 import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type MediaAction, type Mode, type StatusState, type UiState } from './ui'
 
-/** A failed invoke in plain words: Electron's "Error invoking remote method" wrapper removed, then the shared helper. */
-function message(err: unknown): string {
-  const m = err instanceof Error ? err.message : String(err)
-  return errorMessage(m.replace(/^Error invoking remote method '[^']+':\s*/, ''))
+
+/** Where `addCue` puts a cue added at a point of the script, and that point. */
+export interface CuePlacement {
+  sceneId: string
+  index: number
+  script: ScriptAnchor
 }
 
 export class Controller {
@@ -33,6 +36,8 @@ export class Controller {
   private masterPending: number | null = null
 
   readonly frames: FrameFeed
+  /** The script pane: its document, preferences and cue marks. */
+  readonly scripts: ScriptController
 
   constructor(
     readonly api: CueApi,
@@ -44,6 +49,7 @@ export class Controller {
       mapMediaPaths: (paths, from, to) => api.invoke('show.mapMediaPaths', { paths, from, to }),
     })
     this.ui.set((u) => ({ ...u, sceneId: initial.show.scenes[0]?.id ?? null }))
+    this.scripts = new ScriptController(this, api)
   }
 
   /** Wire main's events. Returns an unsubscribe. */
@@ -67,6 +73,7 @@ export class Controller {
       this.api.on('engine.status', (s) => this.onStatus(s)),
       this.api.on('menu.command', ({ command }) => this.runMenu(command)),
       this.reportPending(),
+      this.scripts.connect(),
     ]
     void this.checkMedia()
     this.api.invoke('transport.status').then(
@@ -178,6 +185,8 @@ export class Controller {
 
   private afterReset(): void {
     void this.checkMedia()
+    // Another show (or the same file opened again): read its script afresh.
+    void this.scripts.load()
     const show = this.session.show
     const playScene = this.status.get().status?.playhead?.sceneId ?? null
     const sceneId = show.scenes.some((s) => s.id === playScene) ? playScene : (show.scenes[0]?.id ?? null)
@@ -633,7 +642,7 @@ export class Controller {
    * is created with the picked file (its probed length and size, named after the file), and
    * cancelling the picker adds nothing.
    */
-  addCue(type: CueType, mediaKind?: MediaKind): void {
+  addCue(type: CueType, mediaKind?: MediaKind, at?: CuePlacement): void {
     if (!this.editable) {
       this.toast('Show mode is on: switch to Edit to change the show.')
       return
@@ -643,15 +652,15 @@ export class Controller {
       return
     }
     if (type === 'light') {
-      this.insertCue('light', null)
+      this.insertCue('light', null, at)
       return
     }
     void this.whileBusy('add', type === 'audio' ? 'add-audio' : 'add-video', async () => {
       const r = await this.pick(mediaKind ?? type)
       if (r.ok && r.ref !== null) {
-        this.insertCue(type, r.ref)
+        this.insertCue(type, r.ref, at)
         void this.checkMedia()
-      } else if (!r.ok) this.insertCue(type, null) // the picker failed: still add the cue, the message says why
+      } else if (!r.ok) this.insertCue(type, null, at) // the picker failed: still add the cue, the message says why
     })
   }
 
@@ -678,22 +687,25 @@ export class Controller {
     }
   }
 
-  private insertCue(type: CueType, media: MediaRef | null): void {
-    const scene = this.scene
+  private insertCue(type: CueType, media: MediaRef | null, placement?: CuePlacement): void {
+    const scene = placement === undefined ? this.scene : (this.session.show.scenes.find((s) => s.id === placement.sceneId) ?? null)
     if (!scene) return
     const sel = this.selectedIds()
     const lastSel = sel[sel.length - 1]
     const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) : -1
+    const index = placement !== undefined ? placement.index : at >= 0 ? at + 1 : scene.cues.length
     let cue: Cue | null = null
     const ok = this.edit((s) => {
-      const r = E.addCue(s, type, { sceneId: scene.id, index: at >= 0 ? at + 1 : scene.cues.length }, media)
+      const r = E.addCue(s, type, { sceneId: scene.id, index }, media)
       cue = r.cue
-      return r.show
+      if (placement === undefined) return r.show
+      const placed = placement.script
+      return E.updateCue(r.show, r.cue.id, (q) => ({ ...q, script: placed }))
     })
     const added = cue as Cue | null
     if (!ok || added === null) return
     const id = added.id
-    this.ui.set((u) => ({ ...u, selection: [id], anchor: id, focus: id }))
+    this.ui.set((u) => ({ ...u, sceneId: scene.id, selection: [id], anchor: id, focus: id }))
   }
 
   /** The native picker through main (media.pick), with its probe. Never throws. */

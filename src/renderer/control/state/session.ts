@@ -244,7 +244,10 @@ export class ShowSession {
   ): void {
     const collect = (h: History<Show>) => {
       const paths = new Set<string>()
-      for (const v of [...h.past, h.present, ...h.future]) for (const sc of v.scenes) for (const c of sc.cues) if (c.type !== 'light' && c.media) paths.add(c.media.path)
+      for (const v of [...h.past, h.present, ...h.future]) {
+        for (const sc of v.scenes) for (const c of sc.cues) if (c.type !== 'light' && c.media) paths.add(c.media.path)
+        if (v.script !== null) paths.add(v.script.path)
+      }
       return paths
     }
     const run = async () => {

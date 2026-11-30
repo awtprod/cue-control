@@ -22,7 +22,7 @@ beforeEach(async () => {
       return () => undefined
     },
     emit: (e) => events.push(e),
-    paths: { resolve: (p) => join(dir, p), toStored: (p) => p },
+    paths: { resolve: (p) => join(dir, p), toStored: (p) => p, settled: () => Promise.resolve() },
     log: createLogger('test'),
   })
 })

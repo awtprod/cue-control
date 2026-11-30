@@ -62,6 +62,7 @@ interface Show {
     customProfiles: FixtureProfile[]
   }
   scenes: Scene[]
+  script: ScriptRef | null          // the script the operator follows (3.4). null = none
 }
 
 interface Scene { id: string; name: string; color: string | null; notes: string; cues: Cue[] }
@@ -81,6 +82,13 @@ interface CueBase {
     durationMs: number | null       // total live time, fade-in start to fade-out end. null = natural (see 4.3)
   }
   release: CueRelease               // what ends the cue early (see 4.4)
+  script: ScriptAnchor | null       // where the cue is marked in the show's script (3.4). null = not marked
+}
+
+interface ScriptRef { path: string }  // stored like MediaRef.path
+interface ScriptAnchor {
+  block: number                     // 0-based: PDF page, image (0), text line or Word paragraph. 0..1 000 000
+  y: number                         // how far down that block the cue line is, 0..1. default 0
 }
 
 type CueRelease =
@@ -195,6 +203,47 @@ Load details (`src/shared/load.ts`, `src/shared/problems.ts`):
 - Id-keyed records (`look`, and any other record keyed by an id) are only ever read by own
   property (`Object.hasOwn`), so ids such as `constructor` or `toString` are ordinary ids.
 - `VideoOutput.fullscreen` defaults to false. Audio and video fades default to `linear`.
+- `script` (show) and `script` (cue) default to null, so files written before they existed load.
+
+### 3.4 Script
+
+A show may carry its script: a PDF, a Word `.docx`, a text file (`.txt .text .md .markdown
+.fountain`, shown as plain text) or an image (`.png .jpg .jpeg .webp .gif`). The control window
+shows it in the script pane beside the cue list, and every cue with a `script` anchor is drawn as a
+line across it with the cue's number in the margin: amber for standby, green while running, the
+cue's colour (else blue) otherwise. Marks within a tag's height of each other share one tag
+("12 +1"), so a cue and the cues that go with it read as one place in the script.
+
+- **Following.** With *Follow standby* on (the default), the pane scrolls whenever standby moves to
+  put the standby cue's mark (or the next marked cue after it in show order) about a third of the
+  way down. Not while cues are being marked. *Go to standby* does it on demand.
+- **Marking (Edit mode).** *Mark cues*, then each click on the script marks the selected cue there
+  and selects the next cue in its scene. A mark can be dragged to move it (with every cue on its
+  tag). Right-click offers "Mark <selected cue> here" and "Add a light / audio / video cue here",
+  which inserts the new cue in script order: after the latest cue marked at or before that point
+  (in its scene), else before the first marked cue after it, else at the end of the current scene.
+  The inspector shows where a cue is marked, with Show, Move and Unmark. A cue marked earlier in
+  the script than a cue above it in the list gets a red-ringed tag.
+- **Anchors are per block**, not per pixel, so they survive zoom and pane width: a PDF page or the
+  image, a line of a text file, a top-level paragraph (or heading, list, table) of a Word file.
+  Replacing the script keeps every anchor; removing it keeps them too, for a revised script.
+- **Reading** happens in main (`src/main/script`), from a path in the show or from the native
+  dialog, never from a renderer, resolved and trust-checked like media (network hosts are part of
+  the show's network review). Only regular files with a script extension, at most 200 MB; a PDF
+  must start with `%PDF-` within 1 KB; text is decoded as UTF-8 (UTF-16 with a byte-order mark,
+  Windows-1252 when not valid UTF-8). Word files are converted to simple HTML by mammoth in a
+  utility process (memory-capped, killed after 30 s, linked files never fetched, only embedded
+  PNG/JPEG/GIF/WebP images kept); the control window sanitises that HTML again with DOMPurify
+  (formatting tags and `data:image` sources only) before showing it.
+- **Drawing.** PDFs are drawn by pdf.js in the control window (its worker is an app file; no eval,
+  XFA off). Only pages near the visible part are drawn, and drawn pages far away are released.
+  Scanned pages (JBIG2, JPEG 2000) use pdf.js's JavaScript decoders, which the build ships at
+  `assets/pdfjs/` (no WebAssembly). Fonts a PDF does not embed fall back to system fonts.
+- **Layout.** The pane is the right-most column. In Show mode the running cues move under the cue
+  list while it is open. In Edit mode on a window too narrow for the inspector and the script side
+  by side, they share one column as two tabs (Show, Move and Mark in script switch to the script).
+- Pane preferences (open, width, zoom, follow) are kept on this computer (`localStorage`), not in
+  the show.
 
 ## 4. Engine semantics
 
@@ -454,7 +503,13 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   `lighting.identify(fixtureId)` (`{ ok: true, message }` when the flash was requested, which is
   not proof that the light showed it; `{ ok: false, error }` and nothing requested when something
   known here stops it: blackout, an output that is off or not working, an unpatched fixture, a
-  Bluetooth light that is not connected), `lighting.subscribeFrames({ on })`.
+  Bluetooth light that is not connected), `lighting.subscribeFrames({ on })`,
+  `script.pick` (native dialog filtered to script files, then reads the picked file; `null` when
+  cancelled) and `script.load` (reads the loaded show's script again, path from main's show, after
+  any network-computer question is answered; `null` when the show has none). Both answer
+  `{ ok: true, path, name, content } | { ok: false, path, name, error }`, `content` being
+  `{ format: 'pdf', bytes } | { format: 'image', mime, bytes } | { format: 'text', text } |
+  { format: 'word', html, warnings }` (3.4).
 - main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
   `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
   `engine.status`, `lighting.frame`
@@ -720,14 +775,16 @@ src/preload/**                contextBridge                                     
 src/main/lighting/**          output loop, DMX encode, drivers                          lighting-io
 src/renderer/control/ble/**   Web Bluetooth bridge                                      lighting-io
 src/main/media/**             window management, command routing, probing               media
+src/main/script/**            script.pick / script.load, Word conversion process        script
                               (CUE_MEDIA=simulated swaps in a simulated player, no windows)
 src/renderer/audio/**         audio player window                                       media
 src/renderer/output/**        video output window                                       media
-src/renderer/control/**       operator UI (everything but ble/)                         control-ui
+src/renderer/control/**       operator UI (everything but ble/), script pane in script/ control-ui
 src/renderer/global.d.ts      types window.cue for every renderer                       foundation
 tests/unit/<area>/**          Vitest unit tests                                          each slice adds its own folder
 tests/e2e/**                  Playwright Electron tests                                  each slice adds its own file
-examples/**                   demo show and its media                                    foundation
+examples/**                   demo show, its media and its script (examples/script,
+                              written by scripts/make-sample-scripts.mts)                foundation
 ```
 
 The foundation leaves a stub module with a `register(ctx)` entry point for each later slice and
@@ -738,11 +795,14 @@ bootstrap. A slice that needs a contract change edits `src/shared` and says so i
 most 3 s on quit. `ctx` holds `engine`, `show` (the store), `ipc` (`handle` / `on` with Zod
 validation, `send`, `broadcast`), `windows` (`create(role, page, opts)` with the secure defaults,
 `get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `temporaryUrl(absPath, kind)`, `onCommand(listener)`), `engineEvents`
-(`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`) and `log`. Renderer pages are
+(`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`, `settled()`: resolves once a pending
+network-computer question has been answered) and `log`. Renderer pages are
 `src/renderer/{control,audio,output}/index.html`; they are already in the build config.
 
 ## 9. Not in v1
 
 Pause/resume, timecode/MIDI/OSC triggers, a remote control page, moving-light attributes beyond
 intensity and colour, effects (chases, strobes), projection mapping, collecting media into the show
-folder, signed installers. Keep the model open to them, build none of them.
+folder, signed installers. Keep the model open to them, build none of them. Script pane: text
+search, a separate script window, PDF annotations or text selection, CJK PDFs whose fonts are not
+embedded, legacy `.doc`, `.rtf`, `.odt` and Final Draft `.fdx` (save those as PDF).

@@ -29,6 +29,8 @@ export const INVOKE_CHANNELS = [
   'lighting.subscribeFrames',
   'show.mapMediaPaths',
   'media.check',
+  'script.pick',
+  'script.load',
 ] as const
 
 /** Renderer -> main, fire and forget (ipcRenderer.send). */

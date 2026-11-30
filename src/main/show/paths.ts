@@ -21,7 +21,7 @@ export function toStoredMediaPath(absolute: string, showFilePath: string | null)
   return rel.split(sep).join('/')
 }
 
-/** Rewrite every media path so it still points at the same file after the show file moves. */
+/** Rewrite every media path (and the script's) so it still points at the same file after the show file moves. */
 export function rebaseMediaPaths(show: Show, fromFile: string | null, toFile: string): Show {
   const next = structuredClone(show)
   for (const scene of next.scenes) {
@@ -30,6 +30,11 @@ export function rebaseMediaPaths(show: Show, fromFile: string | null, toFile: st
       const abs = resolveMediaPath(cue.media.path, fromFile)
       if (abs !== null) cue.media.path = toStoredMediaPath(abs, toFile)
     }
+  }
+  // The script is stored by the same rule as media.
+  if (next.script !== null) {
+    const abs = resolveMediaPath(next.script.path, fromFile)
+    if (abs !== null) next.script.path = toStoredMediaPath(abs, toFile)
   }
   return next
 }

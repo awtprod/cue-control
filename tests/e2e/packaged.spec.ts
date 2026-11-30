@@ -181,7 +181,23 @@ test('the packaged app opens the bundled demo, plays audio, video and light, and
   await expect.poll(async () => (await status(control)).instances.length, { timeout: 20_000, message: 'stop all' }).toBe(0)
   expect((await status(control)).errors).toEqual([])
 
-  // 5. Quit: the app exits on its own with code 0.
+  // 5. The demo's script, from inside the package: pdf.js and its worker load from app.asar and
+  // draw the three pages. Then a Word file is converted by the utility process (its entry is inside
+  // app.asar too). Calling script.pick directly does not change the show, so quitting stays clean.
+  await control.getByTestId('toggle-script').click()
+  await expect(control.getByTestId('script-pane')).toHaveAttribute('data-format', 'pdf', { timeout: 15_000 })
+  await expect(control.getByTestId('script-page')).toHaveCount(3)
+  await expect
+    .poll(() => control.evaluate(() => document.querySelector<HTMLCanvasElement>('[data-testid="script-page"] canvas')?.width ?? 0), { timeout: 15_000, message: 'first page drawn' })
+    .toBeGreaterThan(0)
+  await launched.evaluate(({ dialog }, p) => {
+    dialog.showOpenDialog = () => Promise.resolve({ canceled: false, filePaths: [p] })
+  }, join(root, 'examples/script/lighthouse-keeper.docx'))
+  const word = await control.evaluate(() => (window as unknown as CueWindow).cue.invoke('script.pick'))
+  expect(word?.ok === true && word.content.format === 'word' ? word.content.html : word).toContain('Not while I keep the light.')
+  await control.getByTestId('toggle-script').click()
+
+  // 6. Quit: the app exits on its own with code 0.
   await launched.close()
   app = undefined
   const result = await Promise.race([exited, sleep(30_000).then(() => null)])

@@ -70,6 +70,19 @@ export const MediaRefSchema = z.object({
 })
 export type MediaRef = z.infer<typeof MediaRefSchema>
 
+/** Pages (PDF, image) or blocks (lines of a text file, paragraphs of a Word file) a script may have. */
+export const MAX_SCRIPT_BLOCKS = 1_000_000
+
+/**
+ * Where a cue sits in the show's script (DESIGN.md 3.4): `block` is the PDF page, image, text line
+ * or Word paragraph (0-based), `y` how far down it the cue line is (0 = top, 1 = bottom).
+ */
+export const ScriptAnchorSchema = z.object({
+  block: clampedInt(0, MAX_SCRIPT_BLOCKS),
+  y: clamped(0, 1).default(0),
+})
+export type ScriptAnchor = z.infer<typeof ScriptAnchorSchema>
+
 const cueBaseShape = {
   id,
   number: z.string().default(''),
@@ -80,6 +93,8 @@ const cueBaseShape = {
   start: z.object({ trigger: CueTriggerSchema }),
   timing: CueTimingSchema,
   release: CueReleaseSchema,
+  /** Where the cue is marked in the show's script; null = not placed. */
+  script: ScriptAnchorSchema.nullable().default(null),
 }
 
 export const VOLUME_DB_MIN = -60
@@ -247,6 +262,12 @@ export const FixtureProfileSchema = z.object({
 })
 export type FixtureProfile = z.infer<typeof FixtureProfileSchema>
 
+/** The show's script document (PDF, Word, text or image), stored like a media path. */
+export const ScriptRefSchema = z.object({
+  path: z.string().min(1, 'script path must not be empty'),
+})
+export type ScriptRef = z.infer<typeof ScriptRefSchema>
+
 /** The show schema without the cross-reference checks done in load.ts. */
 export const ShowSchema = z.object({
   version: z.literal(SHOW_FILE_VERSION),
@@ -267,6 +288,8 @@ export const ShowSchema = z.object({
     })
     .default({ outputs: [], fixtures: [], customProfiles: [] }),
   scenes: z.array(SceneSchema).default([]),
+  /** The script the operator follows along in; null = none. */
+  script: ScriptRefSchema.nullable().default(null),
 })
 export type Show = z.infer<typeof ShowSchema>
 /** What a show file or `show.replace` payload may look like before defaults and clamping. */

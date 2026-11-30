@@ -68,6 +68,7 @@ export function createShow(name = 'Untitled show'): Show {
     videoOutputs: [createVideoOutput()],
     lighting: { outputs: [], fixtures: [], customProfiles: [] },
     scenes: [createScene()],
+    script: null,
   }
 }
 
@@ -82,6 +83,7 @@ export function createAudioCue(overrides: Partial<Omit<AudioCue, 'type'>> = {}):
     start: { trigger: 'go' },
     timing: timing(),
     release: { on: 'none' },
+    script: null,
     media: null,
     volumeDb: 0,
     pan: 0,
@@ -108,6 +110,7 @@ export function createVideoCue(
     start: { trigger: 'go' },
     timing: timing(),
     release: { on: 'replaced' },
+    script: null,
     media: null,
     layer: 0,
     fit: 'contain',
@@ -134,6 +137,7 @@ export function createLightCue(overrides: Partial<Omit<LightCue, 'type'>> = {}):
     start: { trigger: 'go' },
     timing: timing({ fadeInMs: 2_000, fadeInCurve: 's-curve', fadeOutMs: 2_000, fadeOutCurve: 's-curve' }),
     release: { on: 'replaced' },
+    script: null,
     look: {},
     ...overrides,
     type: 'light',

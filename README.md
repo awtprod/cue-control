@@ -92,10 +92,15 @@ private file modes; the smoke test checks for this. `npm run icons` regenerates 
 - **Lighting**: Art-Net, sACN and Enttec DMX USB Pro outputs at 40 Hz; DMX fixtures with built-in
   and custom profiles; looks with intensity, colour and white temperature; a live monitor of every
   fixture and channel. Neewer Bluetooth lights through the operator window.
+- **Script**: open the show's script (PDF, Word `.docx`, text, Markdown, Fountain or an image) in a
+  pane beside the cue list. Every cue you mark in it shows as a line with its number; in Show mode
+  the script scrolls to the standby cue as you GO. In Edit mode click to mark cues one after another,
+  drag a mark to move it, or right-click to add a new cue at that point, in script order.
 - **Show files**: one `.cueshow` JSON file per show, validated on load and saved atomically; media
-  next to the show is stored with relative paths.
+  and the script next to the show are stored with relative paths.
 
-`examples/demo.cueshow` is a small three-scene demo with generated test media.
+`examples/demo.cueshow` is a small three-scene demo with generated test media and a three-page PDF
+script with every cue marked (press **Script** in the top bar).
 
 ### Before you switch a lighting output on
 

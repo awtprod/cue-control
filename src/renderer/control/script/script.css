@@ -1,0 +1,79 @@
+/* The script pane. Pages and text sit on paper; cue marks are lines across them with a tag in the
+   left gutter: amber = standby, green = running, the cue's colour (else blue) otherwise. */
+
+.script-pane { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--panel); }
+.script-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.script-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.script-file { color: var(--muted); font-weight: 500; }
+.script-tools { display: flex; align-items: center; gap: 4px; flex: none; }
+.script-close { flex: none; }
+.script-zoom { display: inline-flex; gap: 2px; }
+.script-zoom .zoom-value { min-width: 56px; padding: 4px 6px; font-size: 13px; }
+.script-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.script-bar button { font-size: 13px; padding: 4px 9px; }
+.script-bar button.on { background: var(--select); border-color: var(--select-line); }
+.script-bar button.on.placing { background: var(--standby-tint); border-color: var(--standby); color: var(--text); }
+.script-hint { font-size: 13px; color: var(--muted); }
+.script-file-actions { display: inline-flex; gap: 6px; margin-left: auto; }
+
+.script-scroll { position: relative; flex: 1; min-height: 0; overflow: auto; background: #0b0f14; }
+.script-pane.placing .script-scroll { cursor: crosshair; }
+.script-doc { position: relative; padding: 12px 12px 40vh calc(var(--gutter) + 8px); display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+
+.script-block { position: relative; }
+.script-page { background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5); flex: none; }
+.script-page canvas { display: block; width: 100%; height: 100%; }
+.script-page .page-number { position: absolute; right: 6px; bottom: 4px; font-size: 11px; color: #666; pointer-events: none; }
+.script-image img { display: block; width: 100%; height: auto; user-select: none; }
+
+.script-flow { background: #fbfaf6; color: #15171a; width: 100%; max-width: 100%; padding: 18px 22px; box-shadow: 0 1px 6px rgba(0, 0, 0, 0.5); font-size: calc(15px * var(--script-zoom)); line-height: 1.45; }
+.script-text { font-family: 'Courier Prime', 'Courier New', Courier, ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.script-line { min-height: 1.45em; }
+.script-word { font-family: Georgia, 'Times New Roman', serif; overflow-wrap: anywhere; }
+.script-word p { margin: 0 0 0.35em; min-height: 1em; }
+.script-word h1, .script-word h2, .script-word h3, .script-word h4 { margin: 0.6em 0 0.3em; color: inherit; font-size: 1.15em; }
+.script-word h1 { font-size: 1.4em; }
+.script-word ul, .script-word ol { padding-left: 1.6em; margin: 0 0 0.35em; }
+.script-word ul { list-style: disc; }
+.script-word ol { list-style: decimal; }
+.script-word table { border-collapse: collapse; margin: 0.3em 0; }
+.script-word td, .script-word th { border: 1px solid #bbb; padding: 2px 6px; vertical-align: top; }
+.script-word img { max-width: 100%; height: auto; }
+
+.script-mark { position: absolute; right: 0; height: 0; padding: 0; margin: 0; border: 0; background: none; z-index: 3; cursor: pointer; display: block; --mark: var(--mark-color, #4a8fe0); }
+.script-mark:hover:not(:disabled) { background: none; }
+.script-mark:active:not(:disabled) { transform: none; }
+.script-mark .mark-line { position: absolute; left: var(--gutter); right: 0; top: -1.5px; height: 3px; background: var(--mark); opacity: 0.75; border-radius: 2px; }
+.script-mark .mark-tag { position: absolute; left: 0; top: -11px; width: calc(var(--gutter) - 6px); height: 22px; display: flex; align-items: center; justify-content: center; border-radius: 4px; background: var(--mark); color: #fff; font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.5); }
+.script-mark .mark-more { font-size: 10px; font-weight: 600; margin-left: 2px; opacity: 0.85; }
+.script-mark.selected .mark-tag { outline: 2px solid var(--focus); outline-offset: 1px; }
+.script-mark.selected .mark-line { opacity: 1; }
+.script-mark.standby { --mark: var(--standby); z-index: 5; }
+.script-mark.standby .mark-tag { color: var(--standby-ink); text-shadow: none; }
+.script-mark.standby .mark-line { opacity: 1; height: 4px; top: -2px; }
+.script-mark.live { --mark: var(--live); z-index: 4; }
+.script-mark.live .mark-tag { color: var(--live-ink); text-shadow: none; }
+.script-mark.disabled .mark-line { background: repeating-linear-gradient(90deg, var(--mark) 0 8px, transparent 8px 14px); }
+.script-mark.disabled .mark-tag { opacity: 0.6; }
+.script-mark.out-of-order .mark-tag { box-shadow: 0 0 0 2px var(--danger); }
+.script-mark.dragging { opacity: 0.5; cursor: grabbing; }
+.app.mode-edit .script-mark { cursor: grab; }
+
+.script-guide { position: absolute; right: 0; top: 0; height: 0; border-top: 2px dashed var(--standby); pointer-events: none; z-index: 6; }
+
+.script-menu { position: absolute; z-index: 20; display: flex; flex-direction: column; min-width: 220px; padding: 4px; background: var(--raised); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: 0 6px 22px rgba(0, 0, 0, 0.55); }
+.script-menu button { text-align: left; border: 0; background: none; padding: 7px 10px; font-size: 14px; }
+.script-menu button:hover:not(:disabled), .script-menu button:focus-visible { background: var(--select); }
+
+.script-note { color: var(--muted); padding: 20px; }
+.script-note.error { color: var(--danger); }
+.script-empty { max-width: 420px; padding: 24px 8px; display: flex; flex-direction: column; gap: 12px; align-items: flex-start; color: var(--text); }
+.script-empty-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.insp-script { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tool-actions button.on { background: var(--select); border-color: var(--select-line); }
+
+.side-tabbed { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; background: var(--panel); }
+.side-tabbed > .inspector, .side-tabbed > .script-pane { min-height: 0; }
+.side-tabs { display: flex; gap: 4px; padding: 6px 10px 0; border-bottom: 1px solid var(--line); }
+.side-tabs button { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 0; font-size: 14px; }
+.side-tabs button.on { background: var(--select); border-color: var(--select-line); }

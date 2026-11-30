@@ -28,7 +28,7 @@ files:
   - "!node_modules/@serialport/bindings-cpp/prebuilds/!(${platform}-*)/**"
   - "!node_modules/@serialport/bindings-cpp/prebuilds/${platform}-!(${arch}|*+*)/**"
 
-# The demo show and the media it uses (not the e2e test clips), as <resources>/examples.
+# The demo show, the media it uses (not the e2e test clips) and its script, as <resources>/examples.
 extraResources:
   - from: examples
     to: examples
@@ -37,6 +37,7 @@ extraResources:
       - media/tone.ogg
       - media/logo.png
       - media/test-pattern.webm
+      - script/lighthouse-keeper.pdf
 
 asar: true
 # Native addons cannot be loaded from inside app.asar; Electron loads them from app.asar.unpacked.
