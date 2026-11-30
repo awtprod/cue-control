@@ -91,6 +91,8 @@ export interface BridgeSnapshot {
 
 interface Light {
   fixtureId: string
+  /** Replacing an ambiguous binding keeps the operator's pending choice valid. */
+  chooserIdentity: symbol
   /** The name to show and look for: the bound device's, else the saved one (null after Forget). */
   deviceName: string | null
   /** The unit the show saved for this fixture, as the last command said. */
@@ -257,7 +259,7 @@ export class BleBridge {
   private async request(fixtureId: string, preselect: string | null, preselectId: string | null): Promise<ChosenDevice | null> {
     const bt = this.bluetooth
     if (bt === null) throw new Error(NOT_SUPPORTED_MESSAGE)
-    let light = this.light(fixtureId)
+    const chooserIdentity = this.light(fixtureId).chooserIdentity
     this.chooser = { fixtureId, requestId: null, devices: [], preselect, preselectId }
     this.picked = null
     this.notify()
@@ -298,8 +300,9 @@ export class BleBridge {
     this.picked = null
     const retirement = this.retiring.get(device.id)
     if (retirement) await retirement.done
-    // The fixture left the show (or the bridge stopped) while the chooser was open: bind nothing.
-    if (this.stopped || this.lights.get(fixtureId) !== light) {
+    let light = this.lights.get(fixtureId)
+    // Ignore a late pick after Forget, fixture removal, or a saved device change.
+    if (this.stopped || light?.chooserIdentity !== chooserIdentity) {
       this.notify()
       return null
     }
@@ -376,6 +379,7 @@ export class BleBridge {
     if (!light) {
       light = {
         fixtureId,
+        chooserIdentity: Symbol(),
         deviceName: null,
         savedName: null,
         savedId: null,
@@ -446,6 +450,7 @@ export class BleBridge {
       for (const other of this.lights.values()) {
         if (other === light || !other.nameOnly || deviceName === null || other.device?.name !== deviceName) continue
         const replacement = this.releaseBinding(other)
+        replacement.chooserIdentity = other.chooserIdentity
         replacement.deviceName = other.deviceName
         void this.lookUpGranted(replacement)
       }

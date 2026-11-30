@@ -521,6 +521,35 @@ describe('BleBridge', () => {
       bridge.stop()
     })
 
+    it('honours a pending pick when a same-name fixture arrives and retires the restored light', async () => {
+      const clock = new FakeTimers()
+      const device = new FakeDevice(clock)
+      let resolveRequest: (d: BleDevice) => void = () => undefined
+      const { api, emit } = fakeApi()
+      const bridge = new BleBridge(api, {
+        requestDevice: () => new Promise((resolve) => { resolveRequest = resolve }),
+        getDevices: () => Promise.resolve([device]),
+      }, clock)
+      bridge.start()
+      emit('ble.command', { ...command(0.5), fixtureId: 'left', deviceName: device.name })
+      await clock.advance(200)
+      expect(bridge.getSnapshot().lights.left?.connection).toBe('connected')
+
+      const chosen = bridge.choose('left')
+      emit('ble.devices', { requestId: 9, devices: listed(A), done: false })
+      emit('ble.command', { ...command(0.5), fixtureId: 'right', deviceName: device.name })
+      bridge.pick(A)
+      resolveRequest(device)
+      await clock.advance(200)
+
+      expect(await chosen).toEqual({ deviceName: device.name, deviceId: A })
+      expect(device.disconnects).toBe(1)
+      expect(device.attempted[(device.attemptsAtConnect[1] ?? 0) - 1]).toBe('78 81 01 02 FC')
+      expect(bridge.getSnapshot().lights.left?.connection).toBe('connected')
+      expect(bridge.getSnapshot().lights.right?.hasDevice).toBe(false)
+      bridge.stop()
+    })
+
     it('after a pick in this window, each fixture restores its own unit by id whatever order the granted devices come', async () => {
       for (const reversed of [false, true]) {
         const clock = new FakeTimers()
