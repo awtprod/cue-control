@@ -51,6 +51,7 @@ const audioContext = () =>
     devices,
     deviceId: () => showDevice.current(),
     log,
+    now: () => performance.now(),
     setTimeout: (fn, ms) => window.setTimeout(fn, ms),
     clearTimeout: (h) => window.clearTimeout(h as number),
   })

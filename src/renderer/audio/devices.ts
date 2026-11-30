@@ -85,9 +85,9 @@ export class DeviceContexts<C extends ContextLike> {
 
   /**
    * A context that is running: the one for `deviceId`, else (logged) the system default's. Used by
-   * audio cues and video soundtracks alike. `running: false` when neither runs: `ctx` is then the
-   * requested device's, which is still being resumed in the background. Each resume waits at most
-   * `resumeTimeoutMs`.
+   * audio cues; video soundtracks follow the same rule with their own timing (output/soundRoute.ts).
+   * `running: false` when neither runs: `ctx` is then the requested device's, which is still being
+   * resumed in the background. Each resume waits at most `resumeTimeoutMs`.
    */
   async getRunning(deviceId: string | null, resumeTimeoutMs = RESUME_TIMEOUT_MS): Promise<Resolved<C> & { running: boolean }> {
     const r = await this.get(deviceId)
