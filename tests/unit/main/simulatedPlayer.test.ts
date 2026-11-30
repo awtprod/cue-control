@@ -64,6 +64,7 @@ describe('simulated media player', () => {
 
   it('layer-0 handoff is cancelled when the new layer is faded out first', async () => {
     send({ kind: 'play', instanceId: 'A', cue: cue('a.wav', 10_000), fadeInMs: 0, fadeInCurve: 'linear', lateByMs: 0, replaces: [] })
+    await vi.waitFor(() => expect(events).toHaveLength(1))
     send({ kind: 'play', instanceId: 'B', cue: cue('a.wav', 10_000), fadeInMs: 100, fadeInCurve: 'linear', lateByMs: 0, replaces: ['A'] })
     await vi.waitFor(() => expect(events).toHaveLength(2))
     send({ kind: 'fade-out', instanceId: 'B', fadeOutMs: 0, curve: 'linear' })

@@ -1085,6 +1085,9 @@ test('a pick waiting on main shows "Reading the file…", ignores a second press
   // The rest of the window works: GO runs the standby step.
   await page.getByTestId('go').click()
   await expect(instance(page, 'cue-house-music')).toHaveAttribute('data-state', 'running')
+  await expect(page.getByTestId('scene-title')).toHaveText('Act One')
+  await selectScene(page, 'Pre-show')
+  await row(page, 'House music').click()
   // The pick settles: the file is taken, the control works again.
   await a.evaluate((_e, p) => (globalThis as { __answer?: (p: string) => void }).__answer?.(p), join(dir as string, 'media', 'tone.ogg'))
   await expect(page.getByTestId('media-busy')).toHaveCount(0, { timeout: 20_000 })
@@ -1393,4 +1396,32 @@ test('the Add Scene shortcut commits the active inspector draft', async () => {
   await expect(page.getByTestId('scene-title')).not.toHaveText('Pre-show')
   await selectScene(page, 'Pre-show')
   await expect(row(page, 'House music draft')).toBeVisible()
+})
+
+test('reopening a show discards a pending Replace File result', async () => {
+  const showPath = tempDemo()
+  const replacement = join(dir as string, 'media', 'replacement.ogg')
+  cpSync(join(dir as string, 'media', 'tone.ogg'), replacement)
+  const page = await launch(showPath)
+  const a = app as ElectronApplication
+  await a.evaluate(({ dialog }, file) => {
+    const picker = globalThis as { finishReplacement?: (path: string) => void }
+    dialog.showOpenDialog = () => {
+      if (picker.finishReplacement) return Promise.resolve({ canceled: false, filePaths: [file] })
+      return new Promise((resolve) => {
+        picker.finishReplacement = (path) => resolve({ canceled: false, filePaths: [path] })
+      })
+    }
+  }, showPath)
+  const music = row(page, 'House music')
+  await music.click()
+  await page.getByTestId('choose-file').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { finishReplacement?: unknown }).finishReplacement)).toBe('function')
+  await page.getByTestId('open').click()
+  await expect(music).toHaveAttribute('data-selected', 'false')
+  await music.click()
+  await a.evaluate((_electron, path) => (globalThis as { finishReplacement?: (file: string) => void }).finishReplacement?.(path), replacement)
+  await expect(page.getByTestId('choose-file')).toBeEnabled()
+  await expect(page.getByTestId('media-file')).toContainText('tone.ogg')
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
 })

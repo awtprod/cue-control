@@ -728,8 +728,10 @@ export class Controller {
 
   /** "Replace file…" in the inspector: the picker again, for an existing cue. Cancelling keeps the old file. */
   async replaceMedia(cueId: string, kind: MediaKind): Promise<void> {
+    const generation = this.session.generation
     await this.whileBusy(`cue:${cueId}`, kind === 'image' ? 'image' : 'file', async () => {
       const r = await this.pick(kind)
+      if (this.session.generation !== generation) return
       if (r.ok && r.ref !== null) this.setMedia(cueId, r.ref)
     })
   }
@@ -755,9 +757,11 @@ export class Controller {
    * says why. A result for a file the cue no longer has is dropped.
    */
   async reprobeMedia(cueId: string): Promise<void> {
+    const generation = this.session.generation
     await this.whileBusy(`cue:${cueId}`, 'reprobe', async () => {
       // Main reads the loaded show: let it have this window's latest edits first.
       await this.session.settled()
+      if (this.session.generation !== generation) return
       const asked = this.findMedia(cueId)
       if (asked === null) return
       let result: ReprobeResult
@@ -766,6 +770,7 @@ export class Controller {
       } catch (err) {
         result = { ok: false, error: message(err) }
       }
+      if (this.session.generation !== generation) return
       const now = this.findMedia(cueId)
       if (now === null || now.path !== asked.path || now.kind !== asked.kind) return
       if (!result.ok) {
