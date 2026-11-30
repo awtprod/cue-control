@@ -779,6 +779,55 @@ describe('BleBridge', () => {
       expect(bridge.testFlash('fixture-that-is-not-here')).toBe('This light is not connected.')
       bridge.stop()
     })
+
+    it('blackout while the flash is still waiting to be written: the power-off is the last frame the light gets', async () => {
+      const clock = new FakeTimers()
+      const light = new FakeDevice(clock)
+      const { api, emit } = fakeApi()
+      const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(light) }, clock)
+      bridge.start()
+      emit('ble.command', command(0.5))
+      await bridge.choose('key')
+      await clock.advance(200)
+      // A cue change was written a moment ago, so both flash frames (power on, full) wait their turn.
+      emit('ble.command', command(0.6))
+      await clock.advance(10)
+      const before = light.written.length
+      expect(bridge.testFlash('key')).toBeNull()
+      emit('ble.command', { ...command(0), blackout: true })
+      await clock.advance(TEST_FLASH_MS * 5)
+      // Not "off, then full": a frame written after the power-off could light the lamp again.
+      expect(light.written.slice(before)).toEqual(['78 81 01 02 FC'])
+      expect(clock.pending).toBe(0)
+      bridge.stop()
+    })
+
+    it('Panic right after GO from dark: the frames of the look that were still waiting are not written after the power-off', async () => {
+      const clock = new FakeTimers()
+      const light = new FakeDevice(clock)
+      const { api, emit } = fakeApi()
+      const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(light) }, clock)
+      bridge.start()
+      emit('ble.command', command(0))
+      await bridge.choose('key')
+      await clock.advance(200)
+      expect(light.written).toEqual(['78 81 01 02 FC'])
+      // The link came up dark a moment ago. GO, and Panic before the look's first frame had its turn.
+      emit('ble.command', command(0.01))
+      await clock.advance(60)
+      emit('ble.command', command(0))
+      await clock.advance(10)
+      const before = light.written.length
+      emit('ble.command', command(0.8))
+      emit('ble.command', { ...command(0), blackout: true })
+      await clock.advance(1_000)
+      expect(light.written.slice(before)).toEqual(['78 81 01 02 FC'])
+      // The next look after the blackout is written in full, power first.
+      emit('ble.command', command(0.8))
+      await clock.advance(200)
+      expect(light.written.slice(before + 1)).toEqual(['78 81 01 01 FB', '78 87 05 50 20 32 00 00 A6'])
+      bridge.stop()
+    })
   })
 
   it('with getDevices() the saved light reconnects without a click', async () => {

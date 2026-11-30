@@ -74,8 +74,13 @@ export class LightWriteQueue {
     return this.stalled
   }
 
-  /** Queue frames; a pending frame of the same kind is replaced in place (keeping its turn). */
-  submit(commands: readonly NeewerCommand[]): void {
+  /**
+   * Queue frames; a pending frame of the same kind is replaced in place (keeping its turn).
+   * `dropWaiting`: frames still waiting are dropped first, so `commands` are the last ones written
+   * (a power-off: a frame of the look it ends, written after it, could light the lamp again).
+   */
+  submit(commands: readonly NeewerCommand[], dropWaiting = false): void {
+    if (dropWaiting) this.pending = []
     for (const c of commands) {
       const i = this.pending.findIndex((p) => p.kind === c.kind)
       if (i >= 0) this.pending[i] = c
