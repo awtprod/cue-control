@@ -195,14 +195,14 @@ describe('cutting while media paths settle', () => {
   it.each(['same show', 'reopened show'])('cuts only the original selection in the %s', async (scenario) => {
     const { c } = setup(demo())
     await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
-    const rebase = deferred<void>()
+    const rebase = deferred<boolean>()
     vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
     c.selectScene('scene-preshow')
     c.select('cue-house-music')
     const cutting = c.copySelection(true)
     if (scenario === 'reopened show') c.session.onShowChanged({ ...stateOf(demo()), cause: 'open' })
     c.select('cue-preshow-wash')
-    rebase.resolve()
+    rebase.resolve(true)
     await cutting
     expect(E.findCue(c.session.show, 'cue-preshow-wash')).not.toBeNull()
     expect(c.selectedIds()).toEqual(['cue-preshow-wash'])

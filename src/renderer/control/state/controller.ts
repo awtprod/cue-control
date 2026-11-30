@@ -41,7 +41,9 @@ export class Controller {
     this.frames = createFrameFeed(api)
     this.session = new ShowSession(initial, {
       replace: (show) => api.invoke('show.replace', show),
-      mapMediaPaths: (paths, from, to) => api.invoke('show.mapMediaPaths', { paths, from, to }),
+      mapMediaPaths: (paths, from, to) => api.invoke('show.mapMediaPaths', { paths, from, to }).catch((err: unknown) => {
+        throw new Error(message(err), { cause: err })
+      }),
     })
     this.ui.set((u) => ({ ...u, sceneId: initial.show.scenes[0]?.id ?? null }))
   }
@@ -390,7 +392,7 @@ export class Controller {
   }
 
   async save(as = false): Promise<void> {
-    if (!(await this.ready(as ? 'Save As' : 'Save'))) return
+    this.commitTyping()
     try {
       const r = await this.session.fileAction('save', () => this.api.invoke(as ? 'show.saveAs' : 'show.save'))
       if (r.ok) this.toast('Saved')
@@ -417,23 +419,23 @@ export class Controller {
       this.toast('Show mode is on: switch to Edit to change the show.')
       return false
     }
-    const parkedEmpty = this.parkedOnEmptyScene()
+    const parkedWithoutStep = this.parkedWithoutEnabledStep()
     const changed = this.session.edit(fn, key)
-    if (changed && parkedEmpty !== false) this.standbyOnFirstStep(parkedEmpty)
+    if (changed && parkedWithoutStep !== false) this.standbyOnFirstStep(parkedWithoutStep)
     return changed
   }
 
   /**
-   * Standby parked in a scene that has no cues (a new show, a new scene) would leave GO dead once
-   * cues are added. Returns that scene's id, null when there is no standby at all, false otherwise.
+   * A parked scene with no enabled step needs standby when its first usable step appears.
+   * Returns that scene's id, null when there is no standby at all, false otherwise.
    */
-  private parkedOnEmptyScene(): string | null | false {
+  private parkedWithoutEnabledStep(): string | null | false {
     const ph = this.status.get().status?.playhead
     if (ph === undefined) return false
     if (ph === null) return null
     if (ph.cueId !== null) return false
     const scene = this.session.show.scenes.find((s) => s.id === ph.sceneId)
-    return scene && scene.cues.length === 0 ? scene.id : false
+    return scene && firstEnabledStepIndex(scene) < 0 ? scene.id : false
   }
 
   private standbyOnFirstStep(sceneId: string | null): void {
@@ -709,11 +711,11 @@ export class Controller {
     try {
       let ref = await this.api.invoke('media.pick', { kind })
       if (ref !== null) {
-        await this.session.settled()
+        if (!(await this.session.settled())) return { ok: false }
         const { filePath } = this.session.store.get()
         if (filePath !== null) {
           const paths = await this.api.invoke('show.mapMediaPaths', { paths: [ref.path], from: null, to: filePath })
-          await this.session.settled()
+          if (!(await this.session.settled())) return { ok: false }
           // Keep the picked absolute path if another Save As moved the show during the mapping.
           if (this.session.store.get().filePath === filePath && Object.hasOwn(paths, ref.path)) ref = { ...ref, path: paths[ref.path] as string }
         }
@@ -762,7 +764,7 @@ export class Controller {
     const generation = this.session.generation
     await this.whileBusy(`cue:${cueId}`, 'reprobe', async () => {
       // Main reads the loaded show: let it have this window's latest edits first.
-      await this.session.settled()
+      if (!(await this.session.settled())) return
       if (this.session.generation !== generation) return
       const asked = this.findMedia(cueId)
       if (asked === null) return
@@ -840,7 +842,7 @@ export class Controller {
   async copySelection(cut = false): Promise<void> {
     const selection = this.selectedIds()
     const generation = this.session.generation
-    await this.session.settled()
+    if (!(await this.session.settled())) return
     if (this.session.generation !== generation || (cut && !this.editable)) return
     const ids = E.inShowOrder(this.session.show, selection)
     const text = copyCues(this.session.show, ids)
@@ -858,7 +860,7 @@ export class Controller {
       this.toast('Nothing to paste: copy cues first.')
       return
     }
-    await this.session.settled()
+    if (!(await this.session.settled())) return
     const { show, filePath } = this.session.store.get()
     const sceneId = this.scene?.id
     if (sceneId === undefined) return
@@ -873,7 +875,7 @@ export class Controller {
           this.error(`Could not paste cues: ${message(err)}`)
           return
         }
-        await this.session.settled()
+        if (!(await this.session.settled())) return
       }
     }
     const scene = this.scene
