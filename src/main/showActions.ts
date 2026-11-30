@@ -109,12 +109,13 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
     async open() {
       // Idle: the unsaved-changes question comes before the file dialog, as always. Running: the file
       // is picked and validated first, so the question can name it and a bad file stops nothing.
-      if (!isRunning() && !(await confirmDiscard())) return { ok: false, canceled: true }
+      const wasRunning = isRunning()
+      if (!wasRunning && !(await confirmDiscard())) return { ok: false, canceled: true }
       const path = await dialogs.pickOpenPath()
       if (path === null) return { ok: false, canceled: true }
       const result = await load(path)
       if (!result.ok) return result
-      if (isRunning() && !(await confirmReplace(result.loaded.show.name))) return { ok: false, canceled: true }
+      if ((wasRunning || isRunning()) && !(await confirmReplace(result.loaded.show.name))) return { ok: false, canceled: true }
       engine.stopAll()
       return { ok: true, state: store.adopt(result.loaded) }
     },
