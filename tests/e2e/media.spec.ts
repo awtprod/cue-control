@@ -75,6 +75,7 @@ const cues = [
   // Stored without a length: media.reprobe reads it.
   videoCue('v-no-length', { path: join(mediaDir, 'e2e-no-length.webm'), kind: 'video', durationMs: null, width: null, height: null }),
   audioCue('a-tone', audioRef('e2e-tone.ogg', 6_000), { timing: timing({ fadeInMs: 600, fadeOutMs: 600 }) }),
+  audioCue('a-short-tone', audioRef('tone.ogg', 3_000)),
   // A short video soundtrack whose saved duration would make it look too large to buffer.
   audioCue('a-soundtrack', audioRef('e2e-blue-h264.mp4', 100_000)),
   audioCue('a-bad-device', audioRef('e2e-tone.ogg', 6_000), { outputDeviceId: 'no-such-device-id' }),
@@ -645,26 +646,55 @@ test('closing an output window mid-cue reports the cue and the window comes back
   expect(cap.luma).toBeGreaterThan(150)
 })
 
-test('a preloaded standby cue starts within a few milliseconds of GO; a file picked with media.pick is probed', async () => {
+test('a failed Stop delivery closes the looping player and the next audio cue plays', async () => {
+  const { control } = await launch()
+  const first = await windowFor('audio')
+  await fire(control, 'a-loop-stream')
+  const id = await instanceOf(control, 'a-loop-stream')
+  await expect.poll(async () => (await hooks(first, (h) => h.voices())).find((v) => v.instanceId === id)?.state).toBe('playing')
+
+  await (app as ElectronApplication).evaluate(({ BrowserWindow }, instanceId) => {
+    const player = BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/audio/'))?.webContents
+    if (!player) throw new Error('Audio player missing')
+    const send = player.send.bind(player)
+    player.send = (channel: string, ...args: unknown[]) => {
+      const command = args[0] as { kind?: string; instanceId?: string } | undefined
+      if (channel === 'media.command' && command?.kind === 'stop' && command.instanceId === instanceId) throw new Error('Stop IPC failed')
+      send(channel, ...args)
+    }
+  }, id)
+  await control.evaluate((instanceId) => window.cue.invoke('transport.stop', { instanceId }), id)
+  await expect.poll(() => first.isClosed()).toBe(true)
+  await expect.poll(() => pagesOf('audio').some((p) => p !== first), { timeout: 10_000 }).toBe(true)
+
+  const replacement = await windowFor('audio')
+  await fire(control, 'a-tone')
+  const next = await instanceOf(control, 'a-tone')
+  await expect.poll(async () => (await hooks(replacement, (h) => h.levels()))[next] ?? 0).toBeGreaterThan(0.02)
+})
+
+test('preloaded buffered and streamed audio start quickly after GO; the picker reads actual metadata', async () => {
   const { control } = await launch()
   const audio = await windowFor('audio')
-  await control.evaluate(() => window.cue.invoke('transport.setPlayhead', { cueId: 'a-tone' }))
   await expect.poll(async () => await audio.evaluate<number>(`window.__cueTest && window.__cueTest.voices ? 1 : 0`)).toBe(1)
-  await sleep(600) // let the preload decode
-  const goAt = await control.evaluate(async () => {
-    const at = performance.timeOrigin + performance.now()
-    await window.cue.invoke('transport.go')
-    return at
-  })
-  const id = await instanceOf(control, 'a-tone')
-  await expect.poll(async () => (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'started')?.at ?? 0, { timeout: 3_000 }).toBeGreaterThan(0)
-  const started = (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'started')?.at as number
-  const latency = started - goAt
-  const received = (await hooks(audio, (h) => h.voices())).find((v) => v.instanceId === id)?.receivedAt ?? Number.NaN
-  console.log(`GO -> play received in the audio window: ${(received - goAt).toFixed(1)} ms; -> started: ${latency.toFixed(1)} ms`)
-  test.info().annotations.push({ type: 'go-to-started-ms', description: latency.toFixed(1) })
-  expect((await hooks(audio, (h) => h.voices())).find((v) => v.instanceId === id)?.mode).toBe('buffer')
-  expect(latency).toBeLessThan(50)
+  for (const [cueId, mode] of [['a-short-tone', 'buffer'], ['a-tone', 'stream']] as const) {
+    await control.evaluate((id) => window.cue.invoke('transport.setPlayhead', { cueId: id }), cueId)
+    await sleep(600) // let the standby preload finish
+    const goAt = await control.evaluate(async () => {
+      const at = performance.timeOrigin + performance.now()
+      await window.cue.invoke('transport.go')
+      return at
+    })
+    const id = await instanceOf(control, cueId)
+    await expect.poll(async () => (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'started')?.at ?? 0, { timeout: 3_000 }).toBeGreaterThan(0)
+    const started = (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === id && e.kind === 'started')?.at as number
+    const latency = started - goAt
+    const voice = (await hooks(audio, (h) => h.voices())).find((v) => v.instanceId === id)
+    console.log(`${mode} GO -> play received: ${((voice?.receivedAt ?? Number.NaN) - goAt).toFixed(1)} ms; -> started: ${latency.toFixed(1)} ms`)
+    test.info().annotations.push({ type: `${mode}-go-to-started-ms`, description: latency.toFixed(1) })
+    expect(voice?.mode).toBe(mode)
+    expect(latency).toBeLessThan(50)
+  }
 
   // media.pick: the native dialog is replaced in main for the test; the probe is the real one.
   const pick = async (file: string, kind: 'audio' | 'video' | 'image') => {
@@ -1461,7 +1491,7 @@ test('video: with a late first frame, a cue duration is still a show-clock deadl
 })
 
 for (const { mode, cueId } of [
-  { mode: 'buffer', cueId: 'a-fade-mid' },
+  { mode: 'buffer', cueId: 'a-short-tone' },
   { mode: 'stream', cueId: 'a-long-stale' },
 ]) {
   test(`audio: ${mode} playback seeks past time spent starting in the player`, async () => {
