@@ -511,11 +511,13 @@ describe('BleBridge', () => {
       emit('ble.command', { ...command(0.5), fixtureId: 'left', deviceName: 'NW-RGB660' })
       await clock.advance(200)
       expect(bridge.getSnapshot().lights['left']).toMatchObject({ connection: 'connected' }) // one fixture, one granted unit
+      expect(only.written[0]).toBe('78 81 01 01 FB')
       emit('ble.command', { ...command(0.5), fixtureId: 'right', deviceName: 'NW-RGB660' })
       await clock.advance(200)
       expect(bridge.getSnapshot().lights['left']).toMatchObject({ hasDevice: false, needsReselect: true })
       expect(bridge.getSnapshot().lights['right']).toMatchObject({ hasDevice: false, needsReselect: true })
       expect(only.disconnects).toBe(1)
+      expect(only.written.at(-1)).toBe('78 81 01 02 FC')
       bridge.stop()
     })
 

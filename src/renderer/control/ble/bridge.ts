@@ -445,9 +445,9 @@ export class BleBridge {
       // alone: that name no longer says which unit is whose, so the operator picks.
       for (const other of this.lights.values()) {
         if (other === light || !other.nameOnly || deviceName === null || other.device?.name !== deviceName) continue
-        this.unbind(other)
-        other.lookedUp = null
-        void this.lookUpGranted(other)
+        const replacement = this.releaseBinding(other)
+        replacement.deviceName = other.deviceName
+        void this.lookUpGranted(replacement)
       }
     }
     light.variant = cmd.variant
@@ -531,14 +531,6 @@ export class BleBridge {
     // A saved id that cannot be checked against this device (bound on its name alone) is not a match.
     if (light.savedId !== null) return light.savedId === light.address
     return light.savedName !== null && light.savedName === (light.device?.name ?? light.deviceName)
-  }
-
-  /** Disconnect and drop the bound device; the light keeps its fixture, state and saved names. */
-  private unbind(light: Light): void {
-    this.teardown(light, true)
-    light.device = null
-    light.address = null
-    light.nameOnly = false
   }
 
   /** `ble.fixtures`: disconnect and forget the light of every fixture that is not in the show any more. */

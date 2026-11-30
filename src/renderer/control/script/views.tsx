@@ -199,7 +199,7 @@ export function WordView({ html, extras, onLayout }: { html: string; extras: Blo
   useEffect(() => onLayout(blocks.length), [blocks, onLayout])
   if (blocks.length === 0) return <p className="script-note">This document has no text.</p>
   return (
-    <div className="script-flow script-word" data-testid="script-word">
+    <div className="script-flow script-word" data-testid="script-word" onLoadCapture={() => onLayout(blocks.length)}>
       {blocks.map((b, i) => (
         <div key={i} className="script-block script-para" data-block={i}>
           {/* Sanitised above: formatting tags and embedded images only. */}

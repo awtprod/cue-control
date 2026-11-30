@@ -8,6 +8,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
+import { createLightCue, createShow } from '../../src/shared/defaults'
 import type { CueApi } from '../../src/shared/ipc'
 
 type CueWindow = Window & { cue: CueApi }
@@ -234,6 +235,44 @@ test('a text script: open it, mark cues by clicking, add one from the menu, drag
   const again = await launch(showPath)
   await expect(again.getByTestId('script-pane')).toHaveAttribute('data-format', 'text')
   await expect(again.getByTestId('script-mark')).toHaveCount(4)
+})
+
+test('a late Word image repositions the standby mark', async () => {
+  const show = createShow('Word with a late image')
+  show.script = { path: join(scripts, 'lighthouse-keeper.docx') }
+  show.scenes[0]!.cues.push(createLightCue({ script: { block: 20, y: 0.5 } }))
+  const file = join(dir, 'late-image.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+
+  const page = await launch(file)
+  await page.getByTestId('toggle-script').click()
+  const word = page.getByTestId('script-word')
+  const scroll = page.getByTestId('script-scroll')
+  const mark = page.locator('[data-testid="script-mark"][data-standby="true"]')
+  const markPosition = async () => {
+    const pane = await scroll.boundingBox()
+    const tag = await mark.boundingBox()
+    if (!pane || !tag) return -1
+    return (tag.y - pane.y) / pane.height
+  }
+  const nearTarget = async () => Math.abs(await markPosition() - 0.3)
+  await expect.poll(nearTarget).toBeLessThan(0.05)
+  await scroll.evaluate((el) => { el.style.overflowAnchor = 'none' })
+
+  const src = `data:image/png;base64,${readFileSync(join(root, 'examples/media/logo.png')).toString('base64')}`
+  // Delay an embedded raster image above the mark until after Follow has positioned the script.
+  await word.evaluate((el, data) => new Promise<void>((resolve, reject) => {
+    const block = el.querySelector('.script-para[data-block="0"] > div')
+    if (!block) throw new Error('First Word block is missing')
+    const image = document.createElement('img')
+    image.addEventListener('load', () => resolve(), { once: true })
+    image.addEventListener('error', () => reject(new Error('Embedded test image did not load')), { once: true })
+    block.append(image)
+    image.src = data
+  }), src)
+  await expect(word.locator('img')).toBeVisible()
+  await expect.poll(nearTarget).toBeLessThan(0.05)
+  await page.screenshot({ path: join(root, 'test-results/script-word-image-follow.png') })
 })
 
 test('Word scripts are converted and shown; unreadable files are refused with a reason', async () => {
