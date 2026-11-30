@@ -9,7 +9,7 @@ import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../sh
 import { copyCues, pasteCues, readClipboard } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
-import { goPlan, nextGoReleaseLabels, type GoPlan } from '../model/steps'
+import { firstEnabledStepIndex, goPlan, nextGoReleaseLabels, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
 import { createFrameFeed, type FrameFeed } from './frames'
 import { ShowSession } from './session'
@@ -419,7 +419,7 @@ export class Controller {
     }
     const parkedEmpty = this.parkedOnEmptyScene()
     const changed = this.session.edit(fn, key)
-    if (changed && parkedEmpty !== false) this.standbyOnFirstCue(parkedEmpty)
+    if (changed && parkedEmpty !== false) this.standbyOnFirstStep(parkedEmpty)
     return changed
   }
 
@@ -436,18 +436,20 @@ export class Controller {
     return scene && scene.cues.length === 0 ? scene.id : false
   }
 
-  private standbyOnFirstCue(sceneId: string | null): void {
-    const show = this.session.show
-    const scene = sceneId === null ? show.scenes.find((s) => s.cues.length > 0) : show.scenes.find((s) => s.id === sceneId)
-    const first = scene?.cues.find((c) => c.enabled) ?? scene?.cues[0]
-    if (!first) return
-    // Automatic, so quiet: if the show on screen is not accepted, the red bar already says so.
-    void this.session.flush().then((ok) => (ok ? this.run(this.api.invoke('transport.setPlayhead', { cueId: first.id }), 'Could not set standby') : undefined))
+  private standbyOnFirstStep(sceneId: string | null): void {
+    for (const scene of this.session.show.scenes) {
+      if (sceneId !== null && scene.id !== sceneId) continue
+      const first = scene.cues[firstEnabledStepIndex(scene)]
+      if (!first) continue
+      // Automatic, so quiet: if the show on screen is not accepted, the red bar already says so.
+      void this.session.flush().then((ok) => (ok ? this.run(this.api.invoke('transport.setPlayhead', { cueId: first.id }), 'Could not set standby') : undefined))
+      return
+    }
   }
 
   /** Standby parked at the end of a scene: go back to its first step. */
   standbyToTop(sceneId: string): void {
-    this.standbyOnFirstCue(sceneId)
+    this.standbyOnFirstStep(sceneId)
   }
 
   /** Edits from inspector fields and setup. `key` merges quick repeats (fader drags) into one undo step. */

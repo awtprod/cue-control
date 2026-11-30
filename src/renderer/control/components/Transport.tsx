@@ -5,7 +5,7 @@ import { useMemo } from 'react'
 import type { Cue } from '../../../shared/schema'
 import { cueLabel, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatPercent } from '../model/format'
-import { goPlan, nextGoReleaseLabels } from '../model/steps'
+import { firstEnabledStepIndex, goPlan, nextGoReleaseLabels } from '../model/steps'
 import { shallowArrayEqual } from '../state/store'
 import { useController, useSession, useStatus, useUi } from '../state/hooks'
 import { TypeIcon, UndoIcon } from './icons'
@@ -113,7 +113,8 @@ export function TransportBar() {
   const step = plan.target
   const missingMedia = useUi((u) => u.missingMedia)
   const missingInStep = (step?.cues ?? []).filter((q) => q.enabled && q.type !== 'light' && Object.hasOwn(missingMedia, q.id))
-  const sceneName = show.scenes.find((s) => s.id === playhead?.sceneId)?.name ?? ''
+  const scene = show.scenes.find((s) => s.id === playhead?.sceneId)
+  const sceneName = scene?.name ?? ''
   const lead = step?.cues[0]
 
   return (
@@ -158,8 +159,8 @@ export function TransportBar() {
             <div className="standby-lead none" data-testid="playhead">
               {playhead ? `End of ${sceneName || 'the scene'}` : 'Nothing to stand by on'}
             </div>
-            {playhead && (show.scenes.find((s) => s.id === playhead.sceneId)?.cues.length ?? 0) > 0 && (
-              <button type="button" onClick={() => c.standbyToTop(playhead.sceneId)} data-testid="standby-top">
+            {scene && firstEnabledStepIndex(scene) >= 0 && (
+              <button type="button" onClick={() => c.standbyToTop(scene.id)} data-testid="standby-top">
                 Back to the top of {sceneName || 'the scene'}
               </button>
             )}
