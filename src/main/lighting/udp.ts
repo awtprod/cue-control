@@ -199,6 +199,7 @@ async function openUdp(
     },
     target: `${address}:${port}`,
     probe(packet) {
+      if (inFlight >= MAX_IN_FLIGHT) return Promise.reject(new Error('The output is busy sending DMX frames.'))
       return new Promise((resolve, reject) => {
         inFlight++
         socket.send(packet, port, address, (err) => {
