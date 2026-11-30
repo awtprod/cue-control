@@ -720,7 +720,7 @@ export class Controller {
       return E.updateCue(r.show, r.cue.id, (q) => ({ ...q, script: placed }))
     })
     const added = cue as Cue | null
-    if (!ok || added === null || this.scene?.id !== scene.id) return
+    if (!ok || added === null || this.scene?.id !== target.sceneId) return
     const id = added.id
     this.ui.set((u) => ({ ...u, sceneId: scene.id, selection: [id], anchor: id, focus: id }))
   }

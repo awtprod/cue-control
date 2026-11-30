@@ -206,6 +206,23 @@ describe('cutting while media paths settle', () => {
 })
 
 describe('pasting while media paths settle', () => {
+  it('cancels Paste when the visible scene changes during the wait', async () => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.select('cue-house-music')
+    await c.copySelection()
+
+    const before = c.session.show
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    const pasting = c.paste()
+    c.selectScene('scene-act1')
+    rebase.resolve()
+    await pasting
+
+    expect(c.session.show).toEqual(before)
+  })
+
   it.each([false, true])('pastes the pending copy with an existing clipboard: %s', async (hasClipboard) => {
     const { c } = setup(demo())
     await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
