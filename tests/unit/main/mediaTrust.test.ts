@@ -34,8 +34,18 @@ describe('where a media path points (Windows)', () => {
     expect(mediaLocation('//nas/media/a.wav', W)).toEqual({ kind: 'network', host: 'nas' })
     expect(mediaLocation(String.raw`\/192.0.2.7\c$\a.wav`, W)).toEqual({ kind: 'network', host: '192.0.2.7' })
     expect(mediaLocation(String.raw`\\?\UNC\nas\media\a.wav`, W)).toEqual({ kind: 'network', host: 'nas' })
-    expect(mediaLocation(String.raw`\\.\unc\nas\media\a.wav`, W)).toEqual({ kind: 'network', host: 'nas' })
     expect(mediaLocation(String.raw`\\evil.example@SSL@443\DavWWWRoot\a.wav`, W)).toEqual({ kind: 'network', host: 'evil.example@ssl@443' })
+  })
+
+  it('keeps device paths blocked even when the named host is trusted', async () => {
+    const trust = new MediaTrust({ filePath: null, platform: W })
+    await trust.trust(['nas'])
+    for (const path of ['//./unc/nas/media/a.wav', '//./UNC/NAS/media/a.wav']) {
+      const resolved = resolveMediaPath(path, LOCAL_SHOW, win32)!
+      expect(mediaLocation(resolved, W)).toEqual({ kind: 'device' })
+      expect(trust.allows(resolved, LOCAL_SHOW)).toBe(false)
+    }
+    expect(trust.allows('//?/UNC/nas/media/a.wav', LOCAL_SHOW)).toBe(true)
   })
 
   it('drive and long local paths are local', () => {
@@ -104,6 +114,27 @@ describe('MediaTrust', () => {
     const second = new MediaTrust({ filePath: file, platform: W })
     expect(second.allows(String.raw`\\nas\media\a.wav`, LOCAL_SHOW)).toBe(true)
     expect(second.allows(evil, LOCAL_SHOW)).toBe(false)
+  })
+
+  it('keeps the trust file readable after approving many long multibyte host names', async () => {
+    const file = join(dir, TRUSTED_HOSTS_FILE)
+    const hosts = Array.from({ length: 1000 }, (_, i) => '庫'.repeat(250) + i)
+    const trust = new MediaTrust({ filePath: file, platform: W })
+    const earlier = ['studio', '𐐨'.repeat(140)]
+    await trust.trust(earlier)
+    await trust.trust(hosts)
+    const saved = readFileSync(file)
+    expect(saved.length).toBeLessThanOrEqual(256 * 1024)
+    const persisted: string[] = JSON.parse(saved.toString('utf8')).hosts
+    expect(persisted).toEqual(expect.arrayContaining(earlier))
+    expect(persisted).toContain(hosts[0])
+    const reopened = new MediaTrust({ filePath: file, platform: W })
+    const persistedHosts = new Set(persisted)
+    for (const host of [...earlier, ...hosts]) {
+      const path = '//' + host + '/media/a.wav'
+      expect(trust.allows(path, LOCAL_SHOW)).toBe(persistedHosts.has(host))
+      expect(reopened.allows(path, LOCAL_SHOW)).toBe(persistedHosts.has(host))
+    }
   })
 
   it('no list yet (a profile from before this check), or a damaged one: nothing is trusted, nothing throws', () => {

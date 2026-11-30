@@ -24,6 +24,12 @@ export type MediaLocation =
 // "host@SSL@443"). Anything else in that position is not a name we will ask about or connect to.
 const HOST = /^[\p{L}\p{N}._@-]{1,255}$/u
 
+function hostKey(raw: string | undefined): string | null {
+  if (raw === undefined || !HOST.test(raw)) return null
+  const key = raw.toLowerCase()
+  return HOST.test(key) ? key : null
+}
+
 /** Where an absolute media path points. Only Windows has paths that reach another machine by name. */
 export function mediaLocation(absPath: string, platform: NodeJS.Platform = process.platform): MediaLocation {
   if (platform !== 'win32') return { kind: 'local' }
@@ -32,17 +38,22 @@ export function mediaLocation(absPath: string, platform: NodeJS.Platform = proce
   let host: string | undefined
   if (/^\\\\[?.]\\/.test(p)) {
     if (/^\\\\\?\\[a-z]:\\/i.test(p)) return { kind: 'local' } // \\?\C:\... : a long local path
-    host = /^\\\\[?.]\\UNC\\([^\\]*)/i.exec(p)?.[1]
+    host = /^\\\\\?\\UNC\\([^\\]*)/i.exec(p)?.[1]
   } else {
     host = /^\\\\([^\\]*)/.exec(p)?.[1]
   }
-  return host !== undefined && HOST.test(host) ? { kind: 'network', host: host.toLowerCase() } : { kind: 'device' }
+  const key = hostKey(host)
+  return key === null ? { kind: 'device' } : { kind: 'network', host: key }
 }
 
 export const TRUSTED_HOSTS_FILE = 'trusted-media-hosts.json'
 const MAX_TRUSTED_HOSTS = 1_000
 const MAX_TRUST_FILE_BYTES = 256 * 1024
-const TrustFileSchema = z.object({ version: z.literal(1), hosts: z.array(z.string().max(255)).max(MAX_TRUSTED_HOSTS) })
+const TrustFileSchema = z.object({ version: z.literal(1), hosts: z.array(z.string().refine((h) => [...h].length <= 255)).max(MAX_TRUSTED_HOSTS) })
+
+function trustFileText(hosts: Set<string>): string {
+  return JSON.stringify({ version: 1, hosts: [...hosts].sort() })
+}
 
 export interface MediaTrustOptions {
   /** Where allowed hosts are remembered; null keeps them for this run only. */
@@ -69,7 +80,7 @@ export class MediaTrust {
       const info = statSync(this.filePath)
       if (!info.isFile() || info.size > MAX_TRUST_FILE_BYTES) throw new Error('not a small regular file')
       const parsed = TrustFileSchema.parse(JSON.parse(readFileSync(this.filePath, 'utf8')))
-      for (const h of parsed.hosts) if (HOST.test(h)) this.hosts.add(h.toLowerCase())
+      this.addHosts(parsed.hosts)
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT') options.warn?.(`ignored the list of allowed network computers (${this.filePath}): ${err instanceof Error ? err.message : String(err)}`)
     }
@@ -103,12 +114,26 @@ export class MediaTrust {
     return [...found]
   }
 
+  private addHosts(hosts: readonly string[]): void {
+    let bytes = Buffer.byteLength(trustFileText(this.hosts))
+    for (const raw of hosts) {
+      if (this.hosts.size >= MAX_TRUSTED_HOSTS) break
+      const host = hostKey(raw)
+      if (host === null || this.hosts.has(host)) continue
+      // In the compact hosts array each new entry adds its JSON string and a separating comma.
+      const added = Buffer.byteLength(JSON.stringify(host)) + (this.hosts.size === 0 ? 0 : 1)
+      if (bytes + added > MAX_TRUST_FILE_BYTES) continue
+      this.hosts.add(host)
+      bytes += added
+    }
+  }
+
   /** The operator allowed these hosts: trusted from now on, and remembered on this computer. */
   async trust(hosts: readonly string[]): Promise<void> {
-    for (const h of hosts) if (HOST.test(h) && this.hosts.size < MAX_TRUSTED_HOSTS) this.hosts.add(h.toLowerCase())
+    this.addHosts(hosts)
     const target = this.filePath
     if (target === null) return
-    const write = (): Promise<void> => this.writeFile(target, `${JSON.stringify({ version: 1, hosts: [...this.hosts].sort() }, null, 2)}\n`)
+    const write = (): Promise<void> => this.writeFile(target, trustFileText(this.hosts))
     const next = this.saving.then(write, write)
     this.saving = next.catch(() => undefined)
     return next
