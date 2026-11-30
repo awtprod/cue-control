@@ -187,10 +187,14 @@ describe('UDP send errors are soft', () => {
     drivers.push(driver)
     for (let i = 0; i <= MAX_IN_FLIGHT; i++) driver.send(new Uint8Array(512).fill(255))
     expect(socket.sent).toHaveLength(MAX_IN_FLIGHT)
+    const probe = driver.probe?.(universe)
     driver.send(new Uint8Array(512), true)
     driver.send(new Uint8Array(512), true)
+    await expect(probe).rejects.toThrow('The output is busy sending DMX frames.')
     expect(socket.sent).toHaveLength(MAX_IN_FLIGHT + 1)
     expect(socket.sent.at(-1)?.data.at(-1)).toBe(0)
+    await settle()
+    await expect(driver.probe?.(universe)).resolves.toMatchObject({ proof: 'sending' })
   })
 
   it('waits on sACN termination only for a matching universe on the same CID', async () => {
