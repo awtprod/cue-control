@@ -66,6 +66,12 @@ async function nextOpenDialog(path: string): Promise<void> {
   }, path)
 }
 
+/** On a window too narrow for both, the inspector and the script are tabs: show one of them. */
+async function showTab(page: Page, tab: 'inspector' | 'script'): Promise<void> {
+  const button = page.getByTestId(`side-tab-${tab}`)
+  if ((await button.count()) > 0) await button.click()
+}
+
 /** Fraction of a page canvas's sampled pixels that are not white (ink on the page). */
 function inkOf(page: Page, index: number): Promise<number> {
   return page.evaluate((i) => {
@@ -198,11 +204,13 @@ test('a text script: open it, mark cues by clicking, add one from the menu, drag
 
   // The inspector says where the selected cue is marked, and can unmark it.
   await page.getByTestId('cue-row').nth(1).click()
+  await showTab(page, 'inspector')
   await expect(page.getByTestId('cue-script-where')).toHaveText('Marked at line 22')
   await page.getByTestId('cue-script-clear').click()
   await expect(page.getByTestId('script-mark')).toHaveCount(3)
   await page.getByTestId('undo').click()
   await expect(page.getByTestId('script-mark')).toHaveCount(4)
+  await showTab(page, 'script')
 
   // Save next to a copy of the script: the path is stored relative, the marks with the cues.
   mkdirSync(join(dir, 'show'))
