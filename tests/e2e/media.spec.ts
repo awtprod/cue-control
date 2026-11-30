@@ -855,7 +855,9 @@ test('video: a trimmed clip plays only its region, and a trimmed loop wraps insi
   expect(trimEvents.at(-1), trimReport).not.toBe('error')
   expect(tp.length, trimReport).toBeGreaterThan(5)
   expect(tp[0]).toBeGreaterThanOrEqual(0.45)
-  expect(tp[0]).toBeLessThan(0.75)
+  // The video skips time spent starting to stay on the show clock.
+  const firstFrameDelay = Math.max(0, (trimFrames[0]?.at ?? trimFiredAt) - trimFiredAt) / 1000
+  expect(tp[0], trimReport).toBeLessThan(0.75 + firstFrameDelay)
   for (const x of tp) expect(x).toBeLessThanOrEqual(1.25)
   for (const x of tp) expect(x).toBeGreaterThanOrEqual(0.45)
   // It played forward, and when the layer ended by itself the last frame shown is the one at its
