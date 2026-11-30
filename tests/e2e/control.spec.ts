@@ -1481,6 +1481,38 @@ test('Back to the top skips the followers of a disabled step', async () => {
   }
 })
 
+test('enabling the first usable cue restores standby in a scene that had none', async () => {
+  const showPath = tempDemo()
+  const show = createShow('Standby test')
+  const off = createLightCue({ name: 'Opening look', number: '1', enabled: false })
+  show.scenes = [createScene('Act'), { ...createScene('Source'), cues: [off] }]
+  writeFileSync(showPath, JSON.stringify(show))
+
+  const page = await launch(showPath)
+  await sizeControl(1100, 700)
+  const standby = page.getByTestId('playhead')
+  const go = page.getByTestId('go')
+  await expect(standby).toHaveText('End of Act')
+  await selectScene(page, 'Source')
+  await row(page, off.name).click()
+  await page.keyboard.press('ControlOrMeta+c')
+  await selectScene(page, 'Act')
+  await page.keyboard.press('ControlOrMeta+v')
+  await expect(row(page, off.name)).toHaveCount(1)
+  await expect(go).toBeDisabled()
+
+  await row(page, off.name).click()
+  await page.getByTestId('cue-enabled').check()
+  await expect(standby).toHaveText('1 Opening look')
+  await expect(go).toBeEnabled()
+  await page.screenshot({ path: join(root, 'test-results/standby-first-enabled.png') })
+  await go.click()
+  await expect(standby).toHaveText('End of Act')
+  await typeInto(page.getByTestId('cue-name-input'), 'Renamed look')
+  await expect(standby).toHaveText('End of Act')
+  await expect(go).toBeDisabled()
+})
+
 test('GO can release the last playing cue after its release rule is edited', async () => {
   const showPath = tempDemo()
   const show = createShow('Release test')
@@ -1510,6 +1542,45 @@ test('GO can release the last playing cue after its release rule is edited', asy
   await page.keyboard.press('Space')
   await expect(instance(page, audio.id)).toHaveCount(0)
   await expect(go).toBeDisabled()
+})
+
+test('the Save As retry preserves edits when media path mapping fails', async () => {
+  const showPath = tempDemo()
+  const page = await launch(showPath)
+  await sizeControl(1100, 700)
+  const originalFolder = dir as string
+  const folder = join(originalFolder, 'elsewhere')
+  mkdirSync(folder)
+  const target = join(folder, 'retry.cueshow')
+  const original = JSON.parse(readFileSync(showPath, 'utf8')) as ReturnType<typeof createShow>
+  const mapping = Object.fromEntries(original.scenes.flatMap((s) => s.cues.flatMap((c) => c.type === 'light' || c.media === null ? [] : [[c.media.path, join(originalFolder, c.media.path)]])))
+  await (app as ElectronApplication).evaluate(({ dialog, ipcMain }, { filePath, mapped }) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
+    ipcMain.removeHandler('show.mapMediaPaths')
+    let fail = true
+    ipcMain.handle('show.mapMediaPaths', (_event, request: { paths: string[] }) => {
+      if (fail) {
+        fail = false
+        throw new Error('Path mapping unavailable')
+      }
+      return Object.fromEntries(request.paths.map((path) => [path, mapped[path] ?? path]))
+    })
+  }, { filePath: target, mapped: mapping })
+
+  await page.getByRole('button', { name: 'Save as…' }).click()
+  const banner = page.getByTestId('sync-error')
+  await expect(banner).toContainText('Save As could not update the media paths. Your edits are still here.')
+  await expect(banner.getByTestId('sync-error-field')).toHaveText('Path mapping unavailable.')
+  await row(page, 'House music').click()
+  await typeInto(page.getByTestId('cue-name-input'), 'Renamed during Save As')
+  await expect(row(page, 'Renamed during Save As')).toHaveCount(1)
+  await page.screenshot({ path: join(root, 'test-results/save-as-retry.png') })
+  await banner.getByRole('button', { name: 'Try again' }).click()
+  await expect(banner).toHaveCount(0)
+  await page.getByTestId('save').click()
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
+  const saved = JSON.parse(readFileSync(target, 'utf8')) as ReturnType<typeof createShow>
+  expect(saved.scenes[0]?.cues[0]).toMatchObject({ name: 'Renamed during Save As', media: { path: join(originalFolder, 'media', 'tone.ogg') } })
 })
 
 test('a file chosen before Save As keeps its path when the probe finishes afterwards', async () => {

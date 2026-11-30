@@ -159,7 +159,7 @@ export class ScriptController {
       return
     }
     // A picked path is stored relative to the show file as it is now: wait for a Save As re-pointing.
-    await this.c.session.settled()
+    if (!(await this.c.session.settled())) return
     let r: ScriptLoadResult | null
     try {
       r = await this.api.invoke('script.pick')

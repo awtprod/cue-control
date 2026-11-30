@@ -195,14 +195,14 @@ describe('cutting while media paths settle', () => {
   it.each(['same show', 'reopened show'])('cuts only the original selection in the %s', async (scenario) => {
     const { c } = setup(demo())
     await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
-    const rebase = deferred<void>()
+    const rebase = deferred<boolean>()
     vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
     c.selectScene('scene-preshow')
     c.select('cue-house-music')
     const cutting = c.copySelection(true)
     if (scenario === 'reopened show') c.session.onShowChanged({ ...stateOf(demo()), cause: 'open' })
     c.select('cue-preshow-wash')
-    rebase.resolve()
+    rebase.resolve(true)
     await cutting
     expect(E.findCue(c.session.show, 'cue-preshow-wash')).not.toBeNull()
     expect(c.selectedIds()).toEqual(['cue-preshow-wash'])
@@ -221,14 +221,14 @@ describe('pasting while media paths settle', () => {
     const { c } = setup(demo())
     await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
     c.select('cue-preshow-wash')
-    const rebase = deferred<void>()
+    const rebase = deferred<boolean>()
     vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
 
     const cut = action === 'cut'
     const copying = c.copySelection(cut)
     const pasting = c.paste()
     c.select('cue-logo')
-    rebase.resolve()
+    rebase.resolve(true)
     await Promise.all([copying, pasting])
 
     const names = c.scene?.cues.map((cue) => cue.name)
@@ -243,11 +243,11 @@ describe('pasting while media paths settle', () => {
     await c.copySelection()
 
     const before = c.session.show
-    const rebase = deferred<void>()
+    const rebase = deferred<boolean>()
     vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
     const pasting = c.paste()
     c.selectScene('scene-act1')
-    rebase.resolve()
+    rebase.resolve(true)
     await pasting
 
     expect(c.session.show).toEqual(before)
@@ -261,12 +261,12 @@ describe('pasting while media paths settle', () => {
       c.select('cue-preshow-wash')
       await c.copySelection()
     }
-    const rebase = deferred<void>()
+    const rebase = deferred<boolean>()
     vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
     c.select('cue-house-music')
     const copying = c.copySelection()
     const pasting = c.paste()
-    rebase.resolve()
+    rebase.resolve(true)
     await Promise.all([copying, pasting])
 
     const cues = c.session.show.scenes[0]?.cues ?? []
