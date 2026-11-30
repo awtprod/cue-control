@@ -699,7 +699,11 @@ export class BleBridge {
             return
           }
           if (r.error === null) {
-            if (light.queue.pendingCount === 0 && !light.roundFailed && light.retryTimer === null) light.writeRetries = 0
+            if (light.queue.pendingCount === 0 && !light.roundFailed && light.retryTimer === null) {
+              // A connected link that cannot write still counts against the reconnect budget.
+              light.attempts = 0
+              light.writeRetries = 0
+            }
             if (light.connection === 'error' && !light.roundFailed) this.setState(light, 'connected', null)
             return
           }
@@ -713,7 +717,6 @@ export class BleBridge {
           this.writeFailed(light, device, gatt)
         },
       })
-      light.attempts = 0
       light.lastPower = null
       light.writeRetries = 0
       light.roundFailed = false

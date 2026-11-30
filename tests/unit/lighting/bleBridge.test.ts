@@ -410,6 +410,29 @@ describe('BleBridge', () => {
     bridge.stop()
   })
 
+  it('stops reconnecting when every connected link still fails to write', async () => {
+    const clock = new FakeTimers()
+    const device = new FakeDevice(clock)
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(device) }, clock)
+    bridge.start()
+    emit('ble.command', command(0.5))
+    await bridge.choose('key')
+    await clock.advance(200)
+    device.failWrites = 10_000
+    emit('ble.command', command(0))
+    await clock.advance(180_000)
+    expect(device.connects).toHaveLength(1 + MAX_RECONNECT_ATTEMPTS)
+    expect(clock.pending).toBe(0)
+    expect(bridge.getSnapshot().lights.key?.message).toMatch(/press Reconnect/)
+    device.failWrites = 0
+    bridge.reconnect('key')
+    await clock.advance(200)
+    expect(device.written.at(-1)).toBe('78 81 01 02 FC')
+    expect(bridge.getSnapshot().lights.key?.connection).toBe('connected')
+    bridge.stop()
+  })
+
   it('a fixture saved by name only (an older show) needs re-selecting, and Re-select waits for the operator to pick the unit', async () => {
     const clock = new FakeTimers()
     const device = new FakeDevice(clock)

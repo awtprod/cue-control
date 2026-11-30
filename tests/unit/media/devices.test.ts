@@ -100,6 +100,28 @@ describe('device contexts', () => {
     contexts.dispose()
   })
 
+  it('retries a sink when a fresh device list confirmed it before an obsolete selection failed', async () => {
+    let failSelection: (error: Error) => void = () => undefined
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => {
+        const ctx = new FakeCtx()
+        if (FakeCtx.all.length === 1) ctx.setSinkId = () => new Promise((_, reject) => { failSelection = reject })
+        return ctx
+      },
+      listOutputs: () => Promise.resolve([...present]),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: () => undefined,
+    })
+    const opening = contexts.get('usb-1')
+    await contexts.devicesChanged()
+    failSelection(new Error('sink failed before it came back'))
+    expect((await opening).fallback).toBe(true)
+    expect(await contexts.get('usb-1')).toMatchObject({ deviceKey: 'usb-1', fallback: false })
+    contexts.dispose()
+  })
+
   it('uses only the latest device list when notifications resolve out of order', async () => {
     const lists: Array<(ids: string[]) => void> = []
     const contexts = new DeviceContexts<FakeCtx>({
