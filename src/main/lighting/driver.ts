@@ -10,7 +10,7 @@ export interface DmxDriver {
    * frame rather than queue without bound. Throwing (or calling `onFault`) marks the driver failed;
    * the manager closes it and retries with backoff.
    */
-  send(universe: Uint8Array): void
+  send(universe: Uint8Array, blackout?: boolean): void
   /** Release the socket / port. Must settle; the manager bounds the wait anyway. */
   close(): Promise<void>
   /**
