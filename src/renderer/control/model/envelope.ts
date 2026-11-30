@@ -168,6 +168,17 @@ export type EnvelopeHandle = 'prewait' | 'fadein' | 'fadeout' | 'end'
 const roundTo = (ms: number, step: number) => Math.round(ms / step) * step
 const clampTime = (ms: number) => Math.min(MAX_TIME_MS, Math.max(0, ms))
 
+function editFade(env: Envelope, fade: 'fadeInMs' | 'fadeOutMs', requestedMs: number): Partial<CueTiming> {
+  const other = fade === 'fadeInMs' ? 'fadeOutMs' : 'fadeInMs'
+  const otherMs = Math.floor(env[other])
+  const limit = env.liveMs === null ? MAX_TIME_MS : env.liveMs - otherMs
+  const ms = clampTime(Math.min(Math.round(requestedMs), limit))
+  if (!env.scaled) return { [fade]: ms }
+  if (ms === Math.round(env[fade])) return {}
+  // The graph already scales both fades. Keep the opposite handle where the operator sees it.
+  return { [fade]: ms, [other]: otherMs }
+}
+
 /**
  * New timing for a handle dragged to `x` on a layout frozen at drag start. Times snap to `snapMs`.
  * Fades are kept inside the live time so a drag never makes the engine shorten them.
@@ -175,20 +186,16 @@ const clampTime = (ms: number) => Math.min(MAX_TIME_MS, Math.max(0, ms))
 export function dragHandle(cue: Cue, handle: EnvelopeHandle, x: number, layout: EnvelopeLayout, snapMs = 50): Partial<CueTiming> {
   const t = cue.timing
   const k = layout.pxPerMs > 0 ? layout.pxPerMs : 1
-  const live = naturalLiveMs(cue)
+  const env = computeEnvelope(cue)
   switch (handle) {
     case 'prewait':
       return { preWaitMs: clampTime(roundTo(x / k, snapMs)) }
-    case 'fadein': {
-      let fi = roundTo((x - layout.xStart) / k, snapMs)
-      if (live !== null) fi = Math.min(fi, live - t.fadeOutMs)
-      return { fadeInMs: clampTime(fi) }
-    }
+    case 'fadein':
+      return editFade(env, 'fadeInMs', roundTo((x - layout.xStart) / k, snapMs))
     case 'fadeout': {
       // Open-ended layouts draw the fade-out after an unscaled hold: it is dragged from its far end.
-      let fo = roundTo((layout.openPx > 0 ? x - layout.xOutStart : layout.xEnd - x) / k, snapMs)
-      if (live !== null) fo = Math.min(fo, live - t.fadeInMs)
-      return { fadeOutMs: clampTime(fo) }
+      const fo = roundTo((layout.openPx > 0 ? x - layout.xOutStart : layout.xEnd - x) / k, snapMs)
+      return editFade(env, 'fadeOutMs', fo)
     }
     case 'end': {
       const d = roundTo((x - layout.xStart) / k, snapMs)
@@ -200,22 +207,16 @@ export function dragHandle(cue: Cue, handle: EnvelopeHandle, x: number, layout: 
 /** Keyboard nudging of a handle by `deltaMs`, with the same limits as dragging. */
 export function nudgeHandle(cue: Cue, handle: EnvelopeHandle, deltaMs: number): Partial<CueTiming> {
   const t = cue.timing
-  const live = naturalLiveMs(cue)
+  const env = computeEnvelope(cue)
   switch (handle) {
     case 'prewait':
       return { preWaitMs: clampTime(t.preWaitMs + deltaMs) }
-    case 'fadein': {
-      let fi = t.fadeInMs + deltaMs
-      if (live !== null) fi = Math.min(fi, live - t.fadeOutMs)
-      return { fadeInMs: clampTime(fi) }
-    }
-    case 'fadeout': {
-      let fo = t.fadeOutMs + deltaMs
-      if (live !== null) fo = Math.min(fo, live - t.fadeInMs)
-      return { fadeOutMs: clampTime(fo) }
-    }
+    case 'fadein':
+      return editFade(env, 'fadeInMs', env.fadeInMs + deltaMs)
+    case 'fadeout':
+      return editFade(env, 'fadeOutMs', env.fadeOutMs + deltaMs)
     case 'end': {
-      const base = live ?? t.fadeInMs + t.fadeOutMs
+      const base = env.liveMs ?? t.fadeInMs + t.fadeOutMs
       return { durationMs: clampTime(Math.max(base + deltaMs, t.fadeInMs + t.fadeOutMs)) }
     }
   }
