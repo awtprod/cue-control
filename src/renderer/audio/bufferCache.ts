@@ -81,6 +81,7 @@ export class AudioBufferCache<B extends DecodedAudio> {
       created.promise.then(
         () => {
           created.loading = false
+          if (this.entries.get(url) === created && created.holders.size === 0) this.forget(url)
         },
         (err: unknown) => {
           created.loading = false

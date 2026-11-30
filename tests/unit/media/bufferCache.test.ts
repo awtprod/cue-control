@@ -80,6 +80,18 @@ beforeEach(() => {
 })
 
 describe('decoded-audio cache: loading files count against the budget', () => {
+  it('releases the decoded buffer if its last holder leaves before the completion handler', async () => {
+    make(TEN_S, TEN_S)
+    durations.set('a', 10_000)
+    const loaded = outcome(cache.get('a', 'preload:a', RATE))
+    await flush()
+    decoding[0]?.finish()
+    queueMicrotask(() => cache.drop('a', 'preload:a'))
+    expect(await loaded).toBe('decoded')
+    expect(cache.usedBytes).toBe(0)
+    expect(cache.urls()).toEqual([])
+  })
+
   it('a standby step of 32 clips never has more decoding at once than the budget holds; the rest are streamed', async () => {
     make(TEN_S, 8 * TEN_S) // room for 8 of these clips
     const results: Array<Promise<string>> = []
