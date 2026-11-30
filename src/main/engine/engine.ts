@@ -143,6 +143,36 @@ function keysOf(i: Instance): string[] {
   return i.cue.type === 'light' ? [...i.owned] : [WHOLE]
 }
 
+/** Live instances under one key. A key with nothing live is removed, so the maps hold only what is live. */
+type Index<K> = Map<K, Set<Instance>>
+
+function indexAdd<K>(index: Index<K>, key: K, i: Instance): void {
+  const set = index.get(key)
+  if (set) set.add(i)
+  else index.set(key, new Set([i]))
+}
+
+function indexDrop<K>(index: Index<K>, key: K, i: Instance): void {
+  const set = index.get(key)
+  if (set?.delete(i) && set.size === 0) index.delete(key)
+}
+
+/** Stacking order of started light instances: start time, then firing order (4.6). */
+function byStacking(a: Instance, b: Instance): number {
+  return (a.startAt as number) - (b.startAt as number) || a.seq - b.seq
+}
+
+/**
+ * What runUntil has to do up to `target`: an entry for every transition due by then, soonest first,
+ * then oldest instance; taken from `head`. An instance that changes gets a new entry and its old
+ * one is left behind: an entry counts only if its instance is live and still due at that time.
+ */
+interface DueQueue {
+  target: number
+  list: Array<{ i: Instance; at: number }>
+  head: number
+}
+
 export function createEngine(initialShow: Show, options: EngineOptions): Engine {
   return new CueEngine(initialShow, options)
 }
@@ -165,6 +195,21 @@ class CueEngine implements Engine {
   private outbox: MediaCommand[] = []
   private panicPending = false
   private flushing = false
+  /**
+   * Live instances by what a starting cue looks them up by, so that a start costs what it meets and
+   * not one pass over everything live. Each set is in firing order.
+   */
+  private readonly byCue: Index<string> = new Map()
+  /** Release `scene-change`, by scene; release `cue-start`, by the cue waited for. Until they fade out. */
+  private readonly sceneChange: Index<string> = new Map()
+  private readonly cueStart: Index<string> = new Map()
+  /** Started media with release `replaced` that has not begun its fade-out, by launch. */
+  private readonly replacedMedia: { audio: Index<number>; video: Index<number> } = { audio: new Map(), video: new Map() }
+  /** Started lights by fixture they still drive; `replaceable` is those of them that give way to a newer cue. */
+  private readonly owners: Index<string> = new Map()
+  private readonly replaceable: Index<string> = new Map()
+  /** Set while runUntil is working through what is due. */
+  private queue: DueQueue | null = null
 
   constructor(show: Show, opts: EngineOptions) {
     this.show = show
@@ -320,6 +365,7 @@ class CueEngine implements Engine {
     this.command(() => {
       for (const a of this.instances.values()) a.suppressFollowers = true
       this.instances.clear()
+      for (const index of [this.byCue, this.sceneChange, this.cueStart, this.replacedMedia.audio, this.replacedMedia.video, this.owners, this.replaceable]) index.clear()
       this.outbox.push({ kind: 'stop-all' })
       this.panicPending = true
       this.changed()
@@ -349,9 +395,9 @@ class CueEngine implements Engine {
   lightFrame(nowMs: number): Map<string, FixtureState> {
     this.tick(nowMs)
     const t = Number.isFinite(this.cursor) ? Math.max(this.cursor, nowMs) : nowMs
-    const layers = this.lightLayers(t)
     const out = new Map<string, FixtureState>()
     for (const fixture of this.show.lighting.fixtures) {
+      const layers = this.stacked(t, null, this.owners.get(fixture.id))
       out.set(fixture.id, mixLayers(this.fixtureStack(layers, fixture.id, t), this.lightMaster, this.blackout))
     }
     return out
@@ -576,25 +622,12 @@ class CueEngine implements Engine {
   private trigger(first: Cue, sceneId: string, t: number, launchId: number): void {
     const scene = this.show.scenes.find((s) => s.id === sceneId)
     let index = scene ? scene.cues.findIndex((q) => q.id === first.id) : -1
-    // Live instances by cue, read once rather than once per cue of the group. Read again only if
-    // something else was installed meanwhile (cutting a restarted cue can chain another cue's follower).
-    const liveByCue = new Map<string, Instance[]>()
-    let indexedAt = -1
     for (let cue: Cue | null = first; cue !== null; ) {
-      if (indexedAt !== this.seq) {
-        liveByCue.clear()
-        for (const a of this.snapshot()) {
-          const list = liveByCue.get(a.cue.id)
-          if (list) list.push(a)
-          else liveByCue.set(a.cue.id, [a])
-        }
-        indexedAt = this.seq
-      }
       // Firing a cue that already has a live instance restarts it. Audio and video: the old instance
       // is cut. Light: the new instance takes the old one's fixtures over when it starts, dipless
       // (4.5); a pending pre-wait is simply cancelled. A restart is not the cue finishing, so the old
       // instance never chains its after-previous follower.
-      for (const a of liveByCue.get(cue.id) ?? []) {
+      for (const a of [...(this.byCue.get(cue.id) ?? [])]) {
         if (!this.instances.has(a.id)) continue
         a.suppressFollowers = true
         if (a.cue.type !== 'light' || a.startAt === null) this.done(a, t, { sendStop: true })
@@ -631,9 +664,11 @@ class CueEngine implements Engine {
           exitSent: false,
         }
         this.instances.set(inst.id, inst)
+        indexAdd(this.byCue, cue.id, inst)
+        if (cue.release.on === 'scene-change') indexAdd(this.sceneChange, sceneId, inst)
+        else if (cue.release.on === 'cue-start') indexAdd(this.cueStart, cue.release.cueId, inst)
+        this.touched(inst)
         this.changed()
-        // Its own cue is not triggered again by this loop: no need to index it.
-        if (indexedAt === inst.seq - 1) indexedAt = inst.seq
         startsNow = follower?.start.trigger === 'with-previous'
       }
       cue = startsNow ? follower : null
@@ -646,26 +681,71 @@ class CueEngine implements Engine {
   private runUntil(target: number): void {
     if (!Number.isFinite(target)) return
     this.runTarget = Number.isFinite(this.cursor) ? Math.max(this.cursor, target) : target
-    for (let steps = 0; ; steps++) {
-      if (steps >= MAX_STEPS_PER_CALL) {
-        this.log('error', `event loop exceeded ${MAX_STEPS_PER_CALL} steps; deferring the rest to the next tick`)
-        break
-      }
-      let best: Instance | null = null
-      let bestDue = Number.POSITIVE_INFINITY
-      for (const i of this.instances.values()) {
-        const due = this.nextDue(i)
-        if (due < bestDue || (due === bestDue && best !== null && i.seq < best.seq)) {
-          best = i
-          bestDue = due
+    // What is due is listed once and taken in order: the soonest transition first, the oldest
+    // instance first on a tie. Whatever a step changes or installs is listed again as it happens.
+    const outer = this.queue
+    const q = (this.queue = this.dueBy(target))
+    try {
+      for (let steps = 0; ; ) {
+        const next = q.list[q.head]
+        if (next === undefined) break
+        const best = next.i
+        if (!this.instances.has(best.id) || this.nextDue(best) !== next.at) {
+          q.head++
+          this.touched(best) // it left, or moved since it was listed
+          continue
         }
+        if (steps >= MAX_STEPS_PER_CALL) {
+          this.log('error', `event loop exceeded ${MAX_STEPS_PER_CALL} steps; deferring the rest to the next tick`)
+          break
+        }
+        q.head++
+        steps++
+        const t = Number.isFinite(this.cursor) ? Math.max(this.cursor, next.at) : next.at
+        this.cursor = t
+        this.advance(best, t)
+        this.touched(best)
       }
-      if (best === null || bestDue > target) break
-      const t = Number.isFinite(this.cursor) ? Math.max(this.cursor, bestDue) : bestDue
-      this.cursor = t
-      this.advance(best, t)
+    } finally {
+      // Only a listener calling back into the engine from inside a step gets here with an outer list.
+      this.queue = outer
+      if (outer !== null) {
+        outer.list = this.dueBy(outer.target).list
+        outer.head = 0
+      }
     }
     if (!Number.isFinite(this.cursor) || target > this.cursor) this.cursor = target
+  }
+
+  private dueBy(target: number): DueQueue {
+    const list: DueQueue['list'] = []
+    for (const i of this.instances.values()) {
+      const at = this.nextDue(i)
+      if (at <= target) list.push({ i, at })
+    }
+    list.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.i.seq - b.i.seq))
+    return { target, list, head: 0 }
+  }
+
+  /**
+   * `a` was installed, or changed in a way that can move its next transition: if runUntil is at
+   * work and that transition is due by its target, list it. Every such change calls this.
+   */
+  private touched(a: Instance): void {
+    const q = this.queue
+    if (q === null || !this.instances.has(a.id)) return
+    const at = this.nextDue(a)
+    if (!(at <= q.target)) return
+    let lo = q.head
+    let hi = q.list.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      const e = q.list[mid] as DueQueue['list'][number]
+      if (e.at < at || (e.at === at && e.i.seq < a.seq)) lo = mid + 1
+      else hi = mid
+    }
+    const there = q.list[lo]
+    if (there === undefined || there.i !== a || there.at !== at) q.list.splice(lo, 0, { i: a, at })
   }
 
   /** Whether the instance's own envelope still drives anything. */
@@ -756,15 +836,28 @@ class CueEngine implements Engine {
 
     this.applyStartReleases(i, t)
     if (!this.instances.has(i.id)) return
-    if (i.cue.type === 'light') this.takeOverLights(i, t)
+    const givesWay = i.cue.release.on === 'replaced' && i.fadeOut === null
+    if (i.cue.type === 'light') {
+      for (const f of i.owned) {
+        indexAdd(this.owners, f, i)
+        if (givesWay) indexAdd(this.replaceable, f, i)
+      }
+      this.takeOverLights(i, t)
+    } else if (givesWay) {
+      indexAdd(this.replacedMedia[i.cue.type], i.launchId, i)
+    }
 
     if (isMedia(cue)) {
-      const replaces = [...this.instances.values()]
-        .filter((h) => {
-          const p = h.parts.get(WHOLE)
-          return h !== i && p !== undefined && (p.mode === 'hold' || p.mode === 'handoff') && p.under === i.id
-        })
-        .map((h) => h.id)
+      // Only a video is ever held under another instance (replace()).
+      const replaces =
+        cue.type !== 'video'
+          ? []
+          : [...this.instances.values()]
+              .filter((h) => {
+                const p = h.parts.get(WHOLE)
+                return h !== i && p !== undefined && (p.mode === 'hold' || p.mode === 'handoff') && p.under === i.id
+              })
+              .map((h) => h.id)
       i.lateByMs = Math.max(0, this.runTarget - t)
       this.outbox.push({
         kind: 'play',
@@ -839,7 +932,7 @@ class CueEngine implements Engine {
 
   /** "Starts" = leaves prewait. Apply scene-change, cue-start and replaced rules for the starting cue b. */
   private applyStartReleases(b: Instance, t: number): void {
-    for (const a of this.snapshot()) {
+    for (const a of this.releasedBy(b)) {
       if (a === b || !this.instances.has(a.id)) continue
       const r = a.cue.release
       if (r.on === 'scene-change') {
@@ -850,6 +943,47 @@ class CueEngine implements Engine {
         if (a.startAt !== null && a.fadeOut === null) this.replace(a, b, t)
       }
     }
+  }
+
+  /**
+   * The live instances whose release rule the start of `b` can meet, oldest first. Everything else
+   * live is left alone: other rules, the same scene, and `replaced` media of b's own launch or of a
+   * kind b does not replace (see replace()).
+   */
+  private releasedBy(b: Instance): Instance[] {
+    const out: Instance[] = []
+    for (const [sceneId, set] of this.sceneChange) if (sceneId !== b.sceneId) for (const a of set) out.push(a)
+    for (const a of this.cueStart.get(b.cue.id) ?? []) out.push(a)
+    if (b.cue.type === 'video' || (b.cue.type === 'audio' && b.cue.release.on === 'replaced')) {
+      for (const [launchId, set] of this.replacedMedia[b.cue.type]) if (launchId !== b.launchId) for (const a of set) out.push(a)
+    }
+    return out.sort((x, y) => x.seq - y.seq)
+  }
+
+  /** Take `a` out of the index of its release rule (`scene-change` and `cue-start` go in when installed, `replaced` when started). */
+  private unindexRelease(a: Instance): void {
+    const r = a.cue.release
+    if (r.on === 'scene-change') indexDrop(this.sceneChange, a.sceneId, a)
+    else if (r.on === 'cue-start') indexDrop(this.cueStart, r.cueId, a)
+    else if (r.on !== 'replaced') return
+    else if (a.cue.type !== 'light') indexDrop(this.replacedMedia[a.cue.type], a.launchId, a)
+    else for (const f of a.owned) indexDrop(this.replaceable, f, a)
+  }
+
+  /**
+   * Of `sets`, the light instances started by `t`, in stacking order (bottom first). With `c`, only
+   * those stacked under it: exactly the layers the live frame has under it.
+   */
+  private stacked(t: number, c: Instance | null, ...sets: Array<ReadonlySet<Instance> | undefined>): Instance[] {
+    const at = c === null ? Number.POSITIVE_INFINITY : (c.startAt as number)
+    const out = new Set<Instance>()
+    for (const set of sets) {
+      if (set === undefined) continue
+      for (const a of set) {
+        if (a.startAt !== null && a.startAt <= t && (a.startAt < at || (c !== null && a.startAt === at && a.seq < c.seq))) out.add(a)
+      }
+    }
+    return [...out].sort(byStacking)
   }
 
   private replace(a: Instance, b: Instance, t: number): void {
@@ -869,6 +1003,7 @@ class CueEngine implements Engine {
       }
       // Layer 0: A holds underneath until the output window hands over (see MediaCommand.play.replaces).
       a.parts.set(WHOLE, { mode: 'hold', level: this.baseLevel(a, t), under: b.id })
+      this.touched(a)
       this.transferHolders(a, WHOLE, b)
       this.changed()
     }
@@ -883,17 +1018,19 @@ class CueEngine implements Engine {
   private takeOverLights(c: Instance, t: number): void {
     if (c.cue.type !== 'light') return
     const victims = new Set<Instance>()
-    // Exactly the layers the live frame has under C (start order, then firing order).
-    const layers = this.lightLayers(t)
-    const older = layers.slice(0, layers.indexOf(c))
+    const sameCue = this.byCue.get(c.cue.id)
     for (const f of Object.keys(c.cue.look)) {
-      const losing = older.filter(
+      const losing = this.stacked(t, c, this.replaceable.get(f), sameCue).filter(
         (a) => a.owned.has(f) && (a.cue.id === c.cue.id || (a.cue.release.on === 'replaced' && a.fadeOut === null)),
       )
       if (losing.length === 0) continue
-      if (c.fadeInMs > 0) c.floors.set(f, mixRaw(this.fixtureStack(older, f, t)))
+      // Only an instance that still drives the fixture has a layer (or a floor) on it.
+      if (c.fadeInMs > 0) c.floors.set(f, mixRaw(this.fixtureStack(this.stacked(t, c, this.owners.get(f)), f, t)))
       for (const a of losing) {
         a.owned.delete(f)
+        indexDrop(this.owners, f, a)
+        indexDrop(this.replaceable, f, a)
+        this.touched(a)
         a.floors.delete(f)
         victims.add(a)
       }
@@ -904,13 +1041,6 @@ class CueEngine implements Engine {
       this.changed()
       this.settle(a, t)
     }
-  }
-
-  /** Started light instances at `t` in stacking order: start time, then firing order (4.6). */
-  private lightLayers(t: number): Instance[] {
-    return [...this.instances.values()]
-      .filter((i) => i.cue.type === 'light' && i.startAt !== null && i.startAt <= t)
-      .sort((a, b) => (a.startAt as number) - (b.startAt as number) || a.seq - b.seq)
   }
 
   /**
@@ -929,6 +1059,9 @@ class CueEngine implements Engine {
    */
   private setFadeOut(a: Instance, t: number, ms: number, curve: Curve): void {
     a.fadeOut = { startAt: t, from: this.baseLevel(a, t), floorFrom: this.floorWeight(a, t), ms, curve }
+    // On its way out, no release rule can do anything more to it, and a newer cue no longer replaces it.
+    this.unindexRelease(a)
+    this.touched(a)
   }
 
   /** The layers instance `i` contributes to fixture `f` at `t`, bottom first: its floor, then its own look. */
@@ -967,6 +1100,7 @@ class CueEngine implements Engine {
     for (const [k, p] of a.parts) {
       if (p.mode !== 'hold' && p.mode !== 'handoff') continue
       a.parts.set(k, { mode: 'fade', from: p.level, startAt: t, ms, curve })
+      this.touched(a)
       touched = true
     }
     const base = this.hasBaseKeys(a) && a.fadeOut === null
@@ -990,6 +1124,7 @@ class CueEngine implements Engine {
         return
       }
       for (const [k, p] of a.parts) if (p.mode === 'fade') a.parts.set(k, { mode: 'gone' })
+      this.touched(a)
     }
     this.settle(a, t)
   }
@@ -1009,6 +1144,7 @@ class CueEngine implements Engine {
     b.fullReached = true
     b.floors.clear()
     this.changed()
+    if (b.cue.type !== 'video') return // only a video is ever held under (replace())
     const keys = new Set(keysOf(b))
     for (const a of this.snapshot()) {
       if (a === b) continue
@@ -1016,6 +1152,7 @@ class CueEngine implements Engine {
       for (const [k, p] of a.parts) {
         if (p.mode !== 'hold' || p.under !== b.id || !keys.has(k)) continue
         a.parts.set(k, a.cue.type === 'video' ? { mode: 'handoff', level: p.level, under: b.id, deadline: t + HANDOFF_SAFETY_MS } : { mode: 'gone' })
+        this.touched(a)
         touched = true
       }
       if (touched) this.settle(a, t)
@@ -1024,12 +1161,14 @@ class CueEngine implements Engine {
 
   /** B is leaving (on `keys`, or entirely when null): holders under it start their own fade-out from the held level. */
   private releaseHoldersUnder(b: Instance, keys: ReadonlySet<string> | null, t: number): void {
+    if (b.cue.type !== 'video') return // only a video is ever held under (replace())
     for (const a of this.snapshot()) {
       if (a === b) continue
       let converted = false
       for (const [k, p] of a.parts) {
         if ((p.mode === 'hold' || p.mode === 'handoff') && p.under === b.id && (keys === null || keys.has(k))) {
           a.parts.set(k, { mode: 'fade', from: p.level, startAt: t, ms: a.cue.timing.fadeOutMs, curve: a.cue.timing.fadeOutCurve })
+          this.touched(a)
           converted = true
         }
       }
@@ -1038,6 +1177,7 @@ class CueEngine implements Engine {
         this.changed()
         if (a.cue.timing.fadeOutMs <= 0) {
           for (const [k, p] of a.parts) if (p.mode === 'fade' && p.ms <= 0) a.parts.set(k, { mode: 'gone' })
+          this.touched(a)
           this.settle(a, t)
         }
       }
@@ -1070,6 +1210,9 @@ class CueEngine implements Engine {
 
   private done(a: Instance, t: number, opts: DoneOptions): void {
     if (!this.instances.delete(a.id)) return
+    indexDrop(this.byCue, a.cue.id, a)
+    this.unindexRelease(a)
+    for (const f of a.owned) indexDrop(this.owners, f, a)
     if (opts.sendStop && a.playSent && !a.exitSent) {
       this.outbox.push({ kind: 'stop', instanceId: a.id })
       a.exitSent = true
