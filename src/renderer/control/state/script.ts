@@ -159,15 +159,16 @@ export class ScriptController {
       return
     }
     // A picked path is stored relative to the show file as it is now: wait for a Save As re-pointing.
-    if (!(await this.c.session.settled())) return
+    const generation = this.c.session.generation
+    if (!(await this.c.session.settled()) || this.c.session.generation !== generation) return
     let r: ScriptLoadResult | null
     try {
       r = await this.api.invoke('script.pick')
     } catch (err) {
-      this.c.error(`The file picker failed: ${message(err)}`)
+      if (this.c.session.generation === generation) this.c.error(`The file picker failed: ${message(err)}`)
       return
     }
-    if (r === null) return
+    if (this.c.session.generation !== generation || r === null) return
     if (!r.ok) {
       this.c.error(`Could not open ${r.name}: ${r.error}.`)
       return
