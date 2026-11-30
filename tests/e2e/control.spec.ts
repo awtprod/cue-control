@@ -1388,6 +1388,26 @@ test('undoing a scene move clears the selection before Delete', async () => {
   await expect(row(page, 'Door chime')).toBeVisible()
 })
 
+test('moving a cue out of the visible scene clears its keyboard focus', async () => {
+  const page = await launch(tempDemo())
+  const standby = page.getByTestId('playhead')
+  await expect(standby).toHaveText('1 House music')
+  await selectScene(page, 'Act One')
+  await row(page, 'Warm special').click()
+  await row(page, 'Warm special').dragTo(scene(page, 'Curtain call'))
+  await expect(row(page, 'Warm special')).toHaveCount(0)
+  await expect(page.getByTestId('scene-title')).toHaveText('Act One')
+
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('ControlOrMeta+Enter')
+  await page.keyboard.press('Enter')
+  await row(page, 'Opening look').click()
+  await page.keyboard.press('ControlOrMeta+Enter')
+  await expect(instance(page, 'cue-opening-look')).toBeVisible()
+  await expect(instance(page, 'cue-warm-special')).toHaveCount(0)
+  await expect(standby).toHaveText('1 House music')
+})
+
 test('the Add Scene shortcut commits the active inspector draft', async () => {
   const page = await launch(tempDemo())
   await row(page, 'House music').click()

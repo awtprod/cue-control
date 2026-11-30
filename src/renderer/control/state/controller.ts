@@ -913,7 +913,7 @@ export class Controller {
       if (this.ui.get().sceneId !== sceneId && moved.length > 0) {
         const scene = this.session.show.scenes.find((s) => s.id === sceneId)
         this.toast(`Moved ${moved.length === 1 ? 'a cue' : `${moved.length} cues`} to “${scene?.name ?? ''}”`)
-        this.ui.set((u) => ({ ...u, selection: u.selection.filter((id) => !moved.includes(id)) }))
+        this.pruneSelection()
       }
     }
   }
