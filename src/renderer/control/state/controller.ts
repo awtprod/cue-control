@@ -875,7 +875,12 @@ export class Controller {
 
   async paste(): Promise<void> {
     const generation = this.session.generation
-    const sceneId = this.scene?.id
+    const origin = this.scene
+    const sceneId = origin?.id
+    const afterCueId = this.selectedIds().at(-1)
+    const afterIndex = origin?.cues.findIndex((cue) => cue.id === afterCueId) ?? -1
+    // The next cue preserves the insertion point if a pending Cut removes the selection.
+    const beforeCueId = afterIndex < 0 ? undefined : origin?.cues[afterIndex + 1]?.id
     // A preceding Copy or Cut waits for the same Save As rebase before publishing its payload.
     await this.session.settled()
     if (this.session.generation !== generation || this.scene?.id !== sceneId) return
@@ -903,9 +908,11 @@ export class Controller {
     const scene = this.scene
     const current = this.session.store.get()
     if (scene?.id !== sceneId || this.session.generation !== generation || current.filePath !== filePath) return
-    const sel = this.selectedIds()
-    const lastSel = sel[sel.length - 1]
-    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) + 1 : scene.cues.length
+    const after = scene.cues.findIndex((cue) => cue.id === afterCueId)
+    let at = scene.cues.length
+    if (after >= 0) at = after + 1
+    else if (beforeCueId !== undefined) at = scene.cues.findIndex((cue) => cue.id === beforeCueId)
+    if (at < 0) return
     let ids: string[] = []
     if (
       this.edit((s) => {

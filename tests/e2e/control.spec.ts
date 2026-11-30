@@ -1372,8 +1372,9 @@ test('scene badges wrap instead of being cut at 1100x700 (item 14)', async () =>
   expect(cut).toEqual([])
 })
 
-test('pasting a copied audio cue after Save As keeps the original media file', async () => {
+test('pasting a copied audio cue after Save As keeps its media file and insertion point', async () => {
   const page = await launch(tempDemo())
+  const a = app as ElectronApplication
   await row(page, 'House music').click()
   await page.keyboard.press('ControlOrMeta+c')
   await expect(page.getByTestId('toast-info').filter({ hasText: 'Copied a cue' })).toBeVisible()
@@ -1381,17 +1382,34 @@ test('pasting a copied audio cue after Save As keeps the original media file', a
   const folder = join(dir as string, 'elsewhere')
   mkdirSync(folder)
   const target = join(folder, 'copy.cueshow')
-  await app?.evaluate(({ dialog }, filePath) => {
+  await a.evaluate(({ dialog }, filePath) => {
     dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
   }, target)
   await page.keyboard.press('ControlOrMeta+Shift+s')
   await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  const original = join(dir as string, 'media', 'tone.ogg')
+  await expect(page.getByTestId('media-path')).toHaveText(original)
+  await a.evaluate(({ ipcMain }) => {
+    type Handler = (event: unknown, payload: unknown) => unknown
+    const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers
+    const channel = 'show.mapMediaPaths'
+    const mapPaths = handlers.get(channel) as Handler
+    const pending = globalThis as { resumePaste?: () => void }
+    handlers.set(channel, async (event, payload) => {
+      await new Promise<void>((resolve) => { pending.resumePaste = resolve })
+      handlers.set(channel, mapPaths)
+      return mapPaths(event, payload)
+    })
+  })
+  await row(page, 'Pre-show wash').click()
   await page.keyboard.press('ControlOrMeta+v')
-  await expect(row(page, 'House music')).toHaveCount(2)
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { resumePaste?: unknown }).resumePaste)).toBe('function')
+  await row(page, 'Logo').click()
+  await a.evaluate(() => (globalThis as { resumePaste?: () => void }).resumePaste?.())
+  await expect(rows(page).getByTestId('cue-name')).toHaveText(['House music', 'Pre-show wash', 'House music', 'Logo'])
   await page.getByTestId('save').click()
   await expect(page.getByTestId('unsaved')).toHaveCount(0)
   const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
-  const original = join(dir as string, 'media', 'tone.ogg')
   expect(saved.scenes[0]?.cues.filter((cue) => cue.name === 'House music').map((cue) => cue.media?.path)).toEqual([original, original])
 })
 

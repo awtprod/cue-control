@@ -217,6 +217,25 @@ describe('cutting while media paths settle', () => {
 })
 
 describe('pasting while media paths settle', () => {
+  it.each(['copy', 'cut'])('keeps the original paste position after a pending %s', async (action) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.select('cue-preshow-wash')
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+
+    const cut = action === 'cut'
+    const copying = c.copySelection(cut)
+    const pasting = c.paste()
+    c.select('cue-logo')
+    rebase.resolve()
+    await Promise.all([copying, pasting])
+
+    const names = c.scene?.cues.map((cue) => cue.name)
+    expect(names).toEqual(cut ? ['House music', 'Pre-show wash', 'Logo'] : ['House music', 'Pre-show wash', 'Pre-show wash', 'Logo'])
+    expect(E.findCue(c.session.show, 'cue-preshow-wash') !== null).toBe(!cut)
+  })
+
   it('cancels Paste when the visible scene changes during the wait', async () => {
     const { c } = setup(demo())
     await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
