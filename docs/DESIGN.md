@@ -485,6 +485,11 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 - A show replaced from outside the control window (closing it, a show file opened from the OS) first
   asks the window for its pending edits (`show.flushRequest`, 1 s). Edits it reported and then did
   not confirm in time are never dropped silently: the question that follows says so (`src/main/closeFlush.ts`).
+  A show opened from the OS goes to the window as `show.changed` with a marker (`replaced`). The
+  window answers it (`show.flushed`) in the step in which it takes that show, and until then main
+  drops the window's `show.replace`: a busy window's late edit was made to the previous show. A page
+  that starts (its first `show.get`) holds nothing older and ends that too; a starting page also
+  keeps a `show.changed` that arrives before its controller listens.
 - main -> control: `menu.command { command }` from the application menu (`src/main/appMenu.ts`):
   File (New, Open, Save, Save As) and Edit (Undo, Redo) run through the control window's own
   handlers and rules; Cut/Copy/Paste/Select All are the standard roles for text fields. The menu
