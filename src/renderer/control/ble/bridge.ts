@@ -767,7 +767,8 @@ export class BleBridge {
       const setting = stateToSetting(light.latest, profile)
       const commands = encodeSetting(setting, profile).filter((c) => c.kind !== 'power' || light.lastPower !== setting.power)
       light.lastPower = setting.power
-      light.queue.submit(commands)
+      // Going dark (a cue, Blackout, Panic): nothing queued for the look before may follow the power-off.
+      light.queue.submit(commands, !setting.power && commands.length > 0)
     } catch (err) {
       this.setState(light, 'error', message(err))
     }

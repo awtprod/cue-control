@@ -46,17 +46,29 @@ describe('LightWriteQueue', () => {
     expect(t.writes).toHaveLength(2) // intermediate values never sent
   })
 
-  it('different kinds keep their order and spacing', async () => {
+  it('independent frames keep their order and spacing', async () => {
     const clock = new FakeTimers()
     const t = transport(clock)
     const q = new LightWriteQueue(t.write, { clock })
-    q.submit([cmd('power', 1), cmd('cct', 2), cmd('hsi', 3)])
+    q.submit([cmd('power', 1), cmd('brightness', 2), cmd('cctOnlyTemperature', 3)])
     await clock.advance(200)
     expect(t.writes).toEqual([
       { at: 0, b: 1 },
       { at: 50, b: 2 },
       { at: 100, b: 3 },
     ])
+  })
+
+  it.each([['cct', 'hsi'], ['hsi', 'cct']] as const)('the newest %s look replaces a waiting %s look', async (latest, other) => {
+    const clock = new FakeTimers()
+    const t = transport(clock)
+    const q = new LightWriteQueue(t.write, { clock })
+    q.submit([cmd('status', 0)]) // occupy the link
+    q.submit([cmd('power', 1), cmd(latest, 2)])
+    q.submit([cmd(other, 3)])
+    q.submit([cmd(latest, 4)])
+    await clock.advance(200)
+    expect(t.writes.map((w) => w.b)).toEqual([0, 1, 4])
   })
 
   it('a replaced frame keeps its place in line', async () => {
@@ -68,6 +80,19 @@ describe('LightWriteQueue', () => {
     q.submit([cmd('power', 9)])
     await clock.advance(200)
     expect(t.writes.map((w) => w.b)).toEqual([0, 9, 2])
+  })
+
+  it('dropWaiting: the frames still waiting are dropped, the one in flight finishes, and the new frames are the last written', async () => {
+    const clock = new FakeTimers()
+    const t = transport(clock)
+    const q = new LightWriteQueue(t.write, { clock })
+    q.submit([cmd('cct', 1)])
+    await flush()
+    q.submit([cmd('power', 2), cmd('cct', 3)]) // waiting behind the 50 ms spacing
+    q.submit([cmd('power', 4)], true)
+    expect(q.pendingCount).toBe(1)
+    await clock.advance(500)
+    expect(t.writes.map((w) => w.b)).toEqual([1, 4])
   })
 
   it('after a write times out it writes nothing more until the link is re-established (cancelAll)', async () => {

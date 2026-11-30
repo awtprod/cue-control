@@ -1,5 +1,5 @@
-// Per-light write queue: at least `minIntervalMs` between writes, newest-wins coalescing per
-// command kind (a fade or a slider replaces the pending frame instead of piling up), a timeout on
+// Per-light write queue: at least `minIntervalMs` between writes, newest-wins coalescing of
+// equivalent commands (a fade or slider replaces the pending frame), a timeout on
 // every write, and a hard bound on what can be pending. Pure TypeScript with an injected clock.
 
 import type { CommandKind, NeewerCommand } from './neewer'
@@ -44,6 +44,10 @@ export const DEFAULT_MIN_INTERVAL_MS = 50
 export const DEFAULT_WRITE_TIMEOUT_MS = 3_000
 export const DEFAULT_MAX_PENDING = 8
 
+// A full CCT or HSI frame selects the lamp's colour mode and replaces the whole look.
+// White-only lamps use separate brightness and temperature frames, which each keep their own turn.
+const queueKey = (kind: CommandKind) => kind === 'hsi' ? 'cct' : kind
+
 export class LightWriteQueue {
   private pending: NeewerCommand[] = []
   private lastWriteAt: number | null = null
@@ -74,10 +78,16 @@ export class LightWriteQueue {
     return this.stalled
   }
 
-  /** Queue frames; a pending frame of the same kind is replaced in place (keeping its turn). */
-  submit(commands: readonly NeewerCommand[]): void {
+  /**
+   * Queue frames, replacing a waiting frame with the same key in place.
+   * `dropWaiting`: frames still waiting are dropped first, so `commands` are the last ones written
+   * (a power-off: a frame of the look it ends, written after it, could light the lamp again).
+   */
+  submit(commands: readonly NeewerCommand[], dropWaiting = false): void {
+    if (dropWaiting) this.pending = []
     for (const c of commands) {
-      const i = this.pending.findIndex((p) => p.kind === c.kind)
+      const key = queueKey(c.kind)
+      const i = this.pending.findIndex((p) => queueKey(p.kind) === key)
       if (i >= 0) this.pending[i] = c
       else {
         this.pending.push(c)
