@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { app, dialog, Menu, protocol, screen, type BrowserWindow } from 'electron'
 import type { EngineStatus, MediaCommand } from '../shared/engine'
-import type { ShowState } from '../shared/ipc'
+import type { OpenResult, ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
 import { absoluteShowPath, isRemotePath, isShowFileName, showPathFromArgs } from './args'
 import { Emitter, type MainContext, type SliceRegister } from './context'
@@ -312,8 +312,8 @@ async function main(): Promise<void> {
         .catch((err: unknown) => log.error('could not show the startup error', err))
     }
   })
-  // Closing: first ask the control window to send its pending edits (bounded), then Save / Don't
-  // Save / Cancel if the show is unsaved, so an edit made just before closing is never missed.
+  // Closing or opening a show from the OS: ask the control window to send any pending edits first,
+  // so the unsaved-changes prompt includes edits in the window as well as those main already has.
   const flusher = createFlushRequester({
     send: (requestId) => {
       if (control.isDestroyed() || control.webContents.isDestroyed()) return false
@@ -373,6 +373,15 @@ async function main(): Promise<void> {
   }
   // A show file opened from the OS while running: through the same guarded, validated path as
   // File > Open (unsaved-changes prompt, parse and validate before anything is replaced). One at a time.
+  const openPathFromOs = async (path: string): Promise<OpenResult> => {
+    if (needsFlushBeforeClose({ dirty: store.isDirty(), renderer: rendererState })) {
+      const answer = await flusher.request()
+      if (answer.unapplied || (answer.timedOut && (rendererState?.pending || rendererState?.unapplied))) {
+        return { ok: false, canceled: false, error: 'The control window could not apply its pending edits. Return to Cue Control and use File > Open.' }
+      }
+    }
+    return actions.openPath(path)
+  }
   let osOpenChain: Promise<void> = Promise.resolve()
   openFromOs = (path: string) => {
     osOpenChain = osOpenChain.then(async () => {
@@ -381,7 +390,7 @@ async function main(): Promise<void> {
         ? { ok: false as const, canceled: false as const, error: `Not a Cue Control show file (${SHOW_FILE_EXTENSION}).` }
         : isRemotePath(path)
           ? { ok: false as const, canceled: false as const, error: 'Shows on network locations are not opened this way. Use File > Open.' }
-          : await actions.openPath(path)
+          : await openPathFromOs(path)
       if (result.ok) {
         log.info(`opened show "${result.state.show.name}" from the OS`)
         return
