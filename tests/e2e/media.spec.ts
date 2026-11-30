@@ -75,8 +75,8 @@ const cues = [
   // Stored without a length: media.reprobe reads it.
   videoCue('v-no-length', { path: join(mediaDir, 'e2e-no-length.webm'), kind: 'video', durationMs: null, width: null, height: null }),
   audioCue('a-tone', audioRef('e2e-tone.ogg', 6_000), { timing: timing({ fadeInMs: 600, fadeOutMs: 600 }) }),
-  // Never probed -> streamed. A video container's soundtrack, which audio cues may also play.
-  audioCue('a-stream', audioRef('e2e-blue-h264.mp4', null)),
+  // A short video soundtrack whose saved duration would make it look too large to buffer.
+  audioCue('a-soundtrack', audioRef('e2e-blue-h264.mp4', 100_000)),
   audioCue('a-bad-device', audioRef('e2e-tone.ogg', 6_000), { outputDeviceId: 'no-such-device-id' }),
   audioCue('a-missing', audioRef('e2e-missing.ogg', 1_000)),
   videoCue('v-gray', videoRef('e2e-gray.webm', 2_000)),
@@ -447,10 +447,10 @@ test('audio: the measured level follows the fade-in, holds, and reaches silence 
   await expect.poll(async () => (await status(control)).instances.length).toBe(0)
   expect((await status(control)).errors).toEqual([])
 
-  // A file whose length was never probed is streamed, and still plays and reports its real length.
-  await fire(control, 'a-stream')
-  const sid = await instanceOf(control, 'a-stream')
-  await expect.poll(async () => (await hooks(audio, (h) => h.voices())).find((v) => v.instanceId === sid)?.mode, { timeout: 5_000 }).toBe('stream')
+  // The file fits the decoded buffer budget once we check its real length.
+  await fire(control, 'a-soundtrack')
+  const sid = await instanceOf(control, 'a-soundtrack')
+  await expect.poll(async () => (await hooks(audio, (h) => h.voices())).find((v) => v.instanceId === sid)?.mode, { timeout: 5_000 }).toBe('buffer')
   await expect.poll(async () => (await hooks(audio, (h) => h.levels()))[sid] ?? 0, { timeout: 5_000 }).toBeGreaterThan(0.02)
   const sStarted = (await hooks(audio, (h) => h.events())).find((e) => e.instanceId === sid && e.kind === 'started')
   expect(Math.abs((sStarted?.durationMs ?? 0) - 1_000)).toBeLessThan(100)
@@ -1462,7 +1462,7 @@ test('video: with a late first frame, a cue duration is still a show-clock deadl
 
 for (const { mode, cueId } of [
   { mode: 'buffer', cueId: 'a-fade-mid' },
-  { mode: 'stream', cueId: 'a-stream' },
+  { mode: 'stream', cueId: 'a-long-stale' },
 ]) {
   test(`audio: ${mode} playback seeks past time spent starting in the player`, async () => {
     const { control } = await launch()
