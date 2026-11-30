@@ -380,6 +380,10 @@ export class BleBridge {
       }
     }
     light.latest = cmd.state
+    if (cmd.state.intensity === 0 && light.flashTimer !== null) {
+      this.clock.clearTimeout(light.flashTimer)
+      light.flashTimer = null
+    }
     if (light.device === null) {
       this.promptForSavedDevice(light)
       this.notify()
@@ -662,7 +666,7 @@ export class BleBridge {
       const setting = stateToSetting(light.latest, profile)
       const commands = encodeSetting(setting, profile).filter((c) => c.kind !== 'power' || light.lastPower !== setting.power)
       light.lastPower = setting.power
-      light.queue.submit(commands)
+      light.queue.submit(commands, !setting.power && commands.length > 0)
     } catch (err) {
       this.setState(light, 'error', message(err))
     }

@@ -107,6 +107,16 @@ describe('LightingService', () => {
     expect(h.sent.get('a')?.at(-1)?.[0]).toBe(0) // identify is gone
   })
 
+  it('Panic resends darkness to Bluetooth even when every fixture was already dark', async () => {
+    const h = await setup()
+    h.setStates(new Map())
+    h.service.frame(0)
+    h.service.frame(10)
+    expect(h.bleCommands.map((c) => c.state.intensity)).toEqual([0])
+    h.service.blackout(20)
+    expect(h.bleCommands.map((c) => c.state.intensity)).toEqual([0, 0])
+  })
+
   it('identify flashes a fixture over the mix for a bounded time', async () => {
     const h = await setup()
     h.setStates(new Map())

@@ -15,7 +15,7 @@ export const IDENTIFY_FLASH_MS = 250
 
 export interface BleSink {
   /** Called every frame with the mixed states; sends `ble.command` for changed Bluetooth fixtures. */
-  update(show: Show, states: ReadonlyMap<string, FixtureState>): void
+  update(show: Show, states: ReadonlyMap<string, FixtureState>, force: boolean): void
   connections(): LightingFrame['ble']
 }
 
@@ -107,7 +107,7 @@ export class LightingService {
     for (const [id, universe] of this.universes) this.deps.manager.send(id, universe, force)
     if (show !== null) {
       try {
-        this.deps.ble.update(show, states)
+        this.deps.ble.update(show, states, force)
       } catch (err) {
         this.deps.log.error('bluetooth update failed', err)
       }

@@ -27,7 +27,7 @@ export class BleCommandSender implements BleSink {
   /** `send` delivers to the control window and returns false when there is none (nothing is remembered then). */
   constructor(private readonly send: (cmd: BleCommand) => boolean) {}
 
-  update(show: Show, states: ReadonlyMap<string, FixtureState>): void {
+  update(show: Show, states: ReadonlyMap<string, FixtureState>, force = false): void {
     const fixtures = show.lighting.fixtures.filter((fixture) => fixture.kind === 'ble')
     const seen = new Set(fixtures.map((fixture) => fixture.id))
     for (const [id, last] of this.lastSent) {
@@ -37,7 +37,7 @@ export class BleCommandSender implements BleSink {
     for (const fixture of fixtures) {
       const s = states.get(fixture.id) ?? DARK
       const key = `${fixture.deviceName ?? ''}|${fixture.variant ?? ''}|${bleStateKey(s)}`
-      if (this.lastSent.get(fixture.id)?.key === key) continue
+      if (!force && this.lastSent.get(fixture.id)?.key === key) continue
       const command = { fixtureId: fixture.id, driver: fixture.driver, deviceName: fixture.deviceName, variant: fixture.variant, state: { ...s } }
       if (this.send(command)) this.lastSent.set(fixture.id, { key, command })
     }

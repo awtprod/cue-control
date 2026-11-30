@@ -10,8 +10,9 @@ import {
 } from '../../../src/renderer/control/ble/bridge'
 import { hex, NEEWER_SERVICE_UUID, NEEWER_WRITE_UUID } from '../../../src/renderer/control/ble/neewer'
 import type { BleCharacteristic, BleDevice, BleGattServer, BluetoothLike } from '../../../src/renderer/control/ble/webBluetooth'
+import { BleCommandSender } from '../../../src/main/lighting/bleCommands'
 import type { BleCommand, EventChannel, EventPayload, SendChannel, SendPayload } from '../../../src/shared/ipc'
-import { FakeTimers, flush } from './helpers'
+import { FakeTimers, flush, showWith } from './helpers'
 
 class FakeDevice extends EventTarget implements BleDevice {
   written: string[] = []
@@ -326,6 +327,33 @@ describe('BleBridge', () => {
     resolveRequest(new FakeDevice(clock))
     await choosing
     await flush()
+    bridge.stop()
+  })
+
+  it('Panic sends power-off before the waiting test-flash command can light the fixture', async () => {
+    const clock = new FakeTimers()
+    const device = new FakeDevice(clock)
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(device) }, clock)
+    bridge.start()
+    const show = showWith({ fixtures: [{ id: 'key', name: 'key', kind: 'ble', driver: 'neewer', deviceName: device.name, variant: null }] })
+    const sender = new BleCommandSender((cmd) => {
+      emit('ble.command', cmd)
+      return true
+    })
+    sender.update(show, new Map())
+    await bridge.choose('key')
+    await clock.advance(200)
+    expect(device.written).toEqual(['78 81 01 02 FC'])
+
+    bridge.testFlash('key')
+    await flush()
+    expect(device.written.at(-1)).toBe('78 81 01 01 FB')
+    sender.update(show, new Map(), true)
+    await clock.advance(150)
+    expect(device.written).toEqual(['78 81 01 02 FC', '78 81 01 01 FB', '78 81 01 02 FC'])
+    await clock.advance(600)
+    expect(device.written).toHaveLength(3)
     bridge.stop()
   })
 
