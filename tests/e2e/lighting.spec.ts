@@ -6,6 +6,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, wri
 import { randomInt } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 
 import type { CueApi } from '../../src/shared/ipc'
@@ -46,17 +47,22 @@ function isolatedLaunchArgs(profileDir: string, ...appArgs: string[]): string[] 
 /** Bind the listener to a random 127.x.y.z (falls back to 127.0.0.1 where only that exists). */
 async function bindUnique(port: number): Promise<string> {
   const candidates = [`127.${1 + randomInt(254)}.${randomInt(256)}.${1 + randomInt(254)}`, '127.0.0.1']
+  const deadline = Date.now() + 15_000
   for (const address of candidates) {
-    const s = createSocket({ type: 'udp4', reuseAddr: true })
-    const ok = await new Promise<boolean>((resolve) => {
-      s.once('error', () => resolve(false))
-      s.bind(port, address, () => resolve(true))
-    })
-    if (ok) {
-      socket = s
-      return address
-    }
-    await new Promise<void>((resolve) => s.close(() => resolve()))
+    do {
+      const s = createSocket('udp4')
+      const error = await new Promise<NodeJS.ErrnoException | null>((resolve) => {
+        s.once('error', resolve)
+        s.bind(port, address, () => resolve(null))
+      })
+      if (error === null) {
+        socket = s
+        return address
+      }
+      await new Promise<void>((resolve) => s.close(() => resolve()))
+      if (address !== '127.0.0.1' || error.code !== 'EADDRINUSE') break
+      await delay(250)
+    } while (Date.now() < deadline)
   }
   throw new Error(`could not bind a UDP listener on port ${port}`)
 }
