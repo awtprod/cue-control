@@ -5,7 +5,7 @@ import { useMemo } from 'react'
 import type { Cue } from '../../../shared/schema'
 import { cueLabel, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatPercent } from '../model/format'
-import { goPlan } from '../model/steps'
+import { goPlan, nextGoReleaseLabels } from '../model/steps'
 import { shallowArrayEqual } from '../state/store'
 import { useController, useScript, useSession, useStatus, useUi } from '../state/hooks'
 import { TypeIcon, UndoIcon } from './icons'
@@ -111,9 +111,9 @@ export function TransportBar() {
   const lightMaster = useStatus((s) => s.status?.lightMaster ?? 1)
   const blackout = useStatus((s) => s.status?.blackout ?? false)
   const show = useSession((s) => s.show)
-  const liveIds = useStatus((s) => [...s.byCue.keys()], shallowArrayEqual)
+  const releaseLabels = useStatus((s) => nextGoReleaseLabels(s.status?.instances ?? []), shallowArrayEqual)
   // Exactly what GO will do (DESIGN.md 4.1): the GO button, Space and this panel all use it.
-  const plan = useMemo(() => goPlan(show, playhead, liveIds), [show, playhead, liveIds])
+  const plan = useMemo(() => goPlan(show, playhead, releaseLabels), [show, playhead, releaseLabels])
   const step = plan.target
   const missingMedia = useUi((u) => u.missingMedia)
   const missingInStep = (step?.cues ?? []).filter((q) => q.enabled && q.type !== 'light' && Object.hasOwn(missingMedia, q.id))
@@ -167,7 +167,7 @@ export function TransportBar() {
         )}
         {plan.ends.length > 0 && (
           <div className="standby-ends" data-testid="standby-ends">
-            GO also ends: {plan.ends.map((cue) => cueLabel(cue)).join(', ')}
+            GO also ends: {plan.ends.join(', ')}
           </div>
         )}
       </div>

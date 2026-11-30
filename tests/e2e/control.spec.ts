@@ -1252,3 +1252,57 @@ test('scene badges wrap instead of being cut at 1100x700 (item 14)', async () =>
   )
   expect(cut).toEqual([])
 })
+
+test('pasting a copied audio cue after Save As keeps the original media file', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'House music').click()
+  await page.keyboard.press('ControlOrMeta+c')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Copied a cue' })).toBeVisible()
+
+  const folder = join(dir as string, 'elsewhere')
+  mkdirSync(folder)
+  const target = join(folder, 'copy.cueshow')
+  await app?.evaluate(({ dialog }, filePath) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
+  }, target)
+  await page.keyboard.press('ControlOrMeta+Shift+s')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  await page.keyboard.press('ControlOrMeta+v')
+  await expect(row(page, 'House music')).toHaveCount(2)
+  await page.getByTestId('save').click()
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
+  const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
+  const original = join(dir as string, 'media', 'tone.ogg')
+  expect(saved.scenes[0]?.cues.filter((cue) => cue.name === 'House music').map((cue) => cue.media?.path)).toEqual([original, original])
+})
+
+test('GO can release the last playing cue after its release rule is edited', async () => {
+  const showPath = tempDemo()
+  const show = createShow('Release test')
+  show.settings.goDebounceMs = 0
+  const audio = createAudioCue({
+    id: 'release-test-audio',
+    name: 'Loop',
+    number: '1',
+    loop: true,
+    media: { kind: 'audio', path: 'media/tone.ogg', durationMs: 6_000, width: null, height: null },
+    release: { on: 'next-go' },
+  })
+  show.scenes = [{ ...createScene('Act'), cues: [audio] }]
+  writeFileSync(showPath, JSON.stringify(show))
+
+  const page = await launch(showPath)
+  const go = page.getByTestId('go')
+  await go.click()
+  await expect(instance(page, audio.id)).toBeVisible()
+  await expect(page.getByTestId('playhead')).toHaveText('End of Act')
+  await row(page, 'Loop').click()
+  await page.getByTestId('release-kind').selectOption('none')
+  await page.getByTestId('mode-show').click()
+  await expect(page.getByTestId('standby-ends')).toHaveText('GO also ends: 1 Loop')
+  await expect(go).toBeEnabled()
+  await page.screenshot({ path: join(root, 'test-results/parked-go-release.png') })
+  await page.keyboard.press('Space')
+  await expect(instance(page, audio.id)).toHaveCount(0)
+  await expect(go).toBeDisabled()
+})

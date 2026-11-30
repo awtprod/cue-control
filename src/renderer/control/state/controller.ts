@@ -6,10 +6,10 @@ import { invokeErrorMessage as message } from './invokeError'
 import type { CueApi, EventPayloads, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
 import type { Cue, CueType, MediaKind, MediaRef, Scene, ScriptAnchor, Show } from '../../../shared/schema'
-import { copyCues, pasteCues } from '../model/clipboard'
+import { copyCues, pasteCues, readClipboard } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
-import { goPlan, type GoPlan } from '../model/steps'
+import { goPlan, nextGoReleaseLabels, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
 import { placementFor } from '../model/script'
 import { createFrameFeed, type FrameFeed } from './frames'
@@ -29,7 +29,7 @@ export class Controller {
   readonly ui: Store<UiState> = createUiStore()
   readonly status: Store<StatusState> = createStatusStore()
   private toastSeq = 0
-  private clipboard: string | null = null
+  private clipboard: { text: string; filePath: string | null } | null = null
   private lastPlayheadScene: string | null = null
   private masterTimer: ReturnType<typeof setTimeout> | null = null
   private masterPending: number | null = null
@@ -302,7 +302,7 @@ export class Controller {
   /** What one GO would do right now; the GO button and Space both follow it. */
   goPlan(): GoPlan {
     const st = this.status.get()
-    return goPlan(this.session.show, st.status?.playhead ?? null, st.byCue.keys())
+    return goPlan(this.session.show, st.status?.playhead ?? null, nextGoReleaseLabels(st.status?.instances ?? []))
   }
 
   async go(): Promise<void> {
@@ -836,30 +836,51 @@ export class Controller {
     }
   }
 
-  copySelection(cut = false): void {
+  async copySelection(cut = false): Promise<void> {
+    await this.session.settled()
     const text = copyCues(this.session.show, this.selectedIds())
     if (text === null) return
     // In-app clipboard only: the operator window has no system clipboard access (text fields keep
     // their native copy and paste).
-    this.clipboard = text
+    this.clipboard = { text, filePath: this.session.store.get().filePath }
     if (cut) this.deleteSelection()
     else this.toast(`Copied ${this.selectedIds().length === 1 ? 'a cue' : `${this.selectedIds().length} cues`}`)
   }
 
-  paste(): void {
-    const scene = this.scene
-    if (!scene || this.clipboard === null) {
-      if (this.clipboard === null) this.toast('Nothing to paste: copy cues first.')
+  async paste(): Promise<void> {
+    const clipboard = this.clipboard
+    if (clipboard === null) {
+      this.toast('Nothing to paste: copy cues first.')
       return
     }
+    await this.session.settled()
+    const { show, filePath } = this.session.store.get()
+    const sceneId = this.scene?.id
+    if (sceneId === undefined) return
+
+    let paths: Record<string, string> = {}
+    if (clipboard.filePath !== filePath) {
+      const media = new Set(readClipboard(clipboard.text)?.flatMap((c) => c.type !== 'light' && c.media ? [c.media.path] : []))
+      if (media.size > 0) {
+        try {
+          paths = await this.api.invoke('show.mapMediaPaths', { paths: [...media], from: clipboard.filePath, to: filePath })
+        } catch (err) {
+          this.error(`Could not paste cues: ${message(err)}`)
+          return
+        }
+        await this.session.settled()
+      }
+    }
+    const scene = this.scene
+    const current = this.session.store.get()
+    if (scene?.id !== sceneId || current.show.id !== show.id || current.filePath !== filePath) return
     const sel = this.selectedIds()
     const lastSel = sel[sel.length - 1]
     const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) + 1 : scene.cues.length
-    const text = this.clipboard
     let ids: string[] = []
     if (
       this.edit((s) => {
-        const r = pasteCues(s, text, scene.id, at)
+        const r = pasteCues(s, clipboard.text, scene.id, at, paths)
         if (r === null) return s
         ids = r.ids
         return r.show
