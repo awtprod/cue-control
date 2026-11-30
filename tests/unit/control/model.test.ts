@@ -158,6 +158,18 @@ describe('envelope', () => {
     expect(nudgeHandle(cue, 'prewait', -100)).toEqual({ preWaitMs: 0 })
     expect(nudgeHandle(cue, 'end', -1_000)).toEqual({ durationMs: 9_000 })
   })
+
+  it('edits the shown fades when the saved fades did not fit the cue', () => {
+    const cue = audio()
+    cue.timing = { ...cue.timing, durationMs: 1_000, fadeInMs: 1_000, fadeOutMs: 1_000 }
+    const layout = layoutEnvelope(computeEnvelope(cue), 1_000)
+
+    expect(nudgeHandle(cue, 'fadein', -100)).toEqual({ fadeInMs: 400, fadeOutMs: 500 })
+    expect(nudgeHandle(cue, 'fadeout', -100)).toEqual({ fadeInMs: 500, fadeOutMs: 400 })
+    expect(dragHandle(cue, 'fadein', layout.xFull - 100 * layout.pxPerMs, layout)).toEqual({ fadeInMs: 400, fadeOutMs: 500 })
+    expect(dragHandle(cue, 'fadeout', layout.xOutStart + 100 * layout.pxPerMs, layout)).toEqual({ fadeInMs: 500, fadeOutMs: 400 })
+    expect(nudgeHandle(cue, 'fadein', 100)).toEqual({})
+  })
 })
 
 describe('plain-language start and end', () => {

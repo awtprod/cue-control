@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Locator, type Page } from '@playwright/test'
 import { createAudioCue, createLightCue, createScene, createShow, createVideoCue } from '../../src/shared/defaults'
+import type { Show } from '../../src/shared/schema'
 
 const root = join(__dirname, '../..')
 let app: ElectronApplication | undefined
@@ -314,6 +315,35 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   await rows(page).first().click()
   await expect(page.getByTestId('timing-fadein')).toHaveValue('1.5')
   await expect(page.getByTestId('env-handle-fadeout')).toHaveAttribute('aria-valuenow', String(fadeOut))
+})
+
+test('nudging a shortened envelope edits the fades shown in the inspector', async () => {
+  const path = tempDemo()
+  const show = JSON.parse(readFileSync(path, 'utf8')) as Show
+  const chime = show.scenes.flatMap((s) => s.cues).find((cue) => cue.name === 'Door chime')
+  if (!chime) throw new Error('The example show has no Door chime cue')
+  chime.timing = { ...chime.timing, durationMs: 1_000, fadeInMs: 1_000, fadeOutMs: 1_000 }
+  writeFileSync(path, JSON.stringify(show))
+
+  const page = await launch(path)
+  await page.setViewportSize({ width: 1100, height: 700 })
+  await selectScene(page, 'Act One')
+  await row(page, 'Door chime').click()
+  const fadeIn = page.getByTestId('timing-fadein')
+  const fadeOut = page.getByTestId('timing-fadeout')
+  await expect(fadeIn).toHaveValue('1')
+  await expect(fadeOut).toHaveValue('1')
+  const handle = page.getByTestId('env-handle-fadein')
+  await handle.press('ArrowLeft')
+  await expect(fadeIn).toHaveValue('0.4')
+  await expect(fadeOut).toHaveValue('0.5')
+  await page.getByTestId('undo').click()
+  await expect(fadeIn).toHaveValue('1')
+  await expect(fadeOut).toHaveValue('1')
+  await handle.press('ArrowLeft')
+  await expect(fadeIn).toHaveValue('0.4')
+  await expect(fadeOut).toHaveValue('0.5')
+  await page.screenshot({ path: join(root, 'test-results/envelope-shortened.png') })
 })
 
 test('cancelling an envelope drag keeps the last edit and lets the operator drag again', async () => {
