@@ -31,11 +31,15 @@ export function readClipboard(text: string): Cue[] | null {
  * Paste into a scene at an index. Video cues whose output does not exist in this show move to the
  * first output, so pasting between shows does not leave them pointing nowhere.
  */
-export function pasteCues(show: Show, text: string, sceneId: string, index: number): { show: Show; ids: string[] } | null {
+export function pasteCues(show: Show, text: string, sceneId: string, index: number, paths: Readonly<Record<string, string>> = {}): { show: Show; ids: string[] } | null {
   const cues = readClipboard(text)
   if (cues === null) return null
   const outputs = new Set(show.videoOutputs.map((o) => o.id))
   const first = show.videoOutputs[0]?.id
-  const fixed = cues.map((c) => (c.type === 'video' && !outputs.has(c.outputId) && first !== undefined ? { ...c, outputId: first } : c))
+  const fixed = cues.map((cue) => {
+    const c = cue.type === 'video' && !outputs.has(cue.outputId) && first !== undefined ? { ...cue, outputId: first } : cue
+    if (c.type === 'light' || !c.media || !Object.hasOwn(paths, c.media.path)) return c
+    return { ...c, media: { ...c.media, path: paths[c.media.path] as string } }
+  })
   return { show: insertCues(show, sceneId, index, fixed), ids: fixed.map((c) => c.id) }
 }

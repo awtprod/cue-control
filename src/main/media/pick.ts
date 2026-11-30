@@ -20,7 +20,6 @@ export interface PickDeps {
   showOpenDialog(options: { title: string; filters: FileFilter[] }): Promise<string | null>
   /** Probe an absolute path; resolves (never rejects) within a bound of its own. */
   probe(absPath: string, kind: MediaKind): Promise<ProbeResult>
-  toStored(absPath: string): string
   log: Logger
 }
 
@@ -60,7 +59,7 @@ async function describe(absPath: string, storedPath: string, kind: MediaKind, de
 export async function pickMedia(kind: MediaKind, deps: PickDeps): Promise<MediaRef | null> {
   const absPath = await deps.showOpenDialog({ title: `Choose ${kind === 'image' ? 'an image' : `a ${kind} file`}`, filters: filtersFor(kind) })
   if (absPath === null) return null
-  return (await describe(absPath, deps.toStored(absPath), kind, deps)).ref
+  return (await describe(absPath, absPath, kind, deps)).ref
 }
 
 export interface ReprobeDeps {

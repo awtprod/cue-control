@@ -115,6 +115,21 @@ describe('ShowSession', () => {
     expect(session.store.get().canRedo).toBe(true)
   })
 
+  it('sends an undo to the acknowledged snapshot while the edit is in flight', async () => {
+    const answers: Array<(result: ReplaceResult) => void> = []
+    const { session, sent } = setup(() => new Promise<ReplaceResult>((resolve) => answers.push(resolve)))
+    const before = session.show
+    session.edit(rename('Editing'))
+    const flush = session.flush()
+    expect(session.undo()).toBe(true)
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toBe(before)
+    answers[0]?.({ ok: true })
+    answers[1]?.({ ok: true })
+    expect(await flush).toBe(true)
+    expect(session.store.get().pending).toBe(false)
+  })
+
   it('ignores the echo of its own replace but resets on New', async () => {
     const { session } = setup()
     session.edit(rename('Edited'))

@@ -1,7 +1,9 @@
 // Steps (DESIGN.md 4.1): a GO cue plus every following cue up to the next GO cue. The first cue of
 // a scene always starts a step, whatever its trigger.
 
+import type { InstanceStatus } from '../../../shared/engine'
 import type { Cue, Scene, Show } from '../../../shared/schema'
+import { cueLabel } from './describe'
 
 export interface Step {
   /** Index of the step's first cue in the scene. */
@@ -130,16 +132,22 @@ export interface GoPlan {
   /** The cues GO starts, or null. */
   target: ReturnType<typeof goTarget>
   /** Live cues GO ends (their release is "until the next GO"). */
-  ends: Cue[]
+  ends: readonly string[]
   /** GO does something. The GO button and the Space key both follow this. */
   enabled: boolean
 }
 
+/** Labels from the running instances, which keep the release rule they were fired with. */
+export function nextGoReleaseLabels(instances: readonly InstanceStatus[]): string[] {
+  const labels = new Map<string, string>()
+  for (const instance of instances) {
+    if (instance.releaseOnNextGo && !labels.has(instance.cueId)) labels.set(instance.cueId, cueLabel(instance))
+  }
+  return [...labels.values()]
+}
+
 /** Everything one GO would do, for the GO button, the Space key and the standby panel alike. */
-export function goPlan(show: Show, playhead: Playhead | null, liveCueIds: Iterable<string>): GoPlan {
+export function goPlan(show: Show, playhead: Playhead | null, ends: readonly string[]): GoPlan {
   const target = goTarget(show, playhead)
-  const live = new Set(liveCueIds)
-  const ends: Cue[] = []
-  for (const s of show.scenes) for (const c of s.cues) if (live.has(c.id) && c.release.on === 'next-go') ends.push(c)
   return { target, ends, enabled: target !== null || ends.length > 0 }
 }

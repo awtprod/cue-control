@@ -15,6 +15,8 @@ const inst = (over: Partial<InstanceStatus> = {}): InstanceStatus => ({
   sceneId: 's1',
   type: 'light',
   name: 'Wash',
+  number: '',
+  releaseOnNextGo: false,
   state: 'running',
   level: 1,
   elapsedMs: 1_000,

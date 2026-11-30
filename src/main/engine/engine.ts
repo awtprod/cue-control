@@ -1246,7 +1246,7 @@ class CueEngine implements Engine {
   }
 
   private instanceStatus(i: Instance, t: number): InstanceStatus {
-    const base = { instanceId: i.id, cueId: i.cue.id, sceneId: i.sceneId, type: i.cue.type, name: i.cue.name, error: null }
+    const base = { instanceId: i.id, cueId: i.cue.id, sceneId: i.sceneId, type: i.cue.type, name: i.cue.name, number: i.cue.number, releaseOnNextGo: i.cue.release.on === 'next-go', error: null }
     if (i.startAt === null) {
       const startsAt = i.triggerAt + i.cue.timing.preWaitMs
       return { ...base, state: 'prewait', level: 0, elapsedMs: Math.max(0, t - i.triggerAt), remainingMs: Math.max(0, startsAt - t) }

@@ -319,3 +319,20 @@ test('while marking cues, the right-click menu and dragging a mark do not also m
   await expect(page.locator(`[data-testid="cue-row"][data-cue-id="${firstId}"]`)).toHaveAttribute('data-selected', 'true')
   expect((await cues())?.find((c) => c.id === firstId)?.block).toBeNull()
 })
+
+test('adding a cue from the script selects it in the destination scene', async () => {
+  const page = await launch(demoCopy())
+  await page.locator('[data-scene-id="scene-act1"] .scene-select').click()
+  await page.locator('[data-cue-id="cue-door-chime"][data-testid="cue-row"]').click()
+  await page.getByTestId('toggle-script').click()
+  await showTab(page, 'script')
+  await expect(page.getByTestId('script-pane')).toHaveAttribute('data-format', 'pdf')
+  await page.getByTestId('script-page').first().locator('canvas').click({ button: 'right', position: { x: 80, y: 120 } })
+  await page.getByTestId('script-menu-light').click()
+
+  await expect(page.getByTestId('scene-title')).toHaveText('Pre-show')
+  const selected = page.locator('[data-testid="cue-row"][data-selected="true"]')
+  await expect(selected.getByTestId('cue-name')).toHaveText('Light cue')
+  await showTab(page, 'inspector')
+  await expect(page.getByTestId('cue-name-input')).toHaveValue('Light cue')
+})

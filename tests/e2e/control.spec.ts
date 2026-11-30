@@ -1234,6 +1234,9 @@ test('a pick waiting on main shows "Reading the file…", ignores a second press
   // The rest of the window works: GO runs the standby step.
   await page.getByTestId('go').click()
   await expect(instance(page, 'cue-house-music')).toHaveAttribute('data-state', 'running')
+  await expect(page.getByTestId('scene-title')).toHaveText('Act One')
+  await selectScene(page, 'Pre-show')
+  await row(page, 'House music').click()
   // The pick settles: the file is taken, the control works again.
   await a.evaluate((_e, p) => (globalThis as { __answer?: (p: string) => void }).__answer?.(p), join(dir as string, 'media', 'tone.ogg'))
   await expect(page.getByTestId('media-busy')).toHaveCount(0, { timeout: 20_000 })
@@ -1367,4 +1370,245 @@ test('scene badges wrap instead of being cut at 1100x700 (item 14)', async () =>
     [...document.querySelectorAll('.scene-meta .badge, .problem-badge')].filter((el) => el.scrollWidth > el.clientWidth + 1 || el.getBoundingClientRect().right > (el.closest('.scene-item, .cue-row') as HTMLElement).getBoundingClientRect().right + 1).map((el) => el.textContent),
   )
   expect(cut).toEqual([])
+})
+
+test('pasting a copied audio cue after Save As keeps its media file and insertion point', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  await row(page, 'House music').click()
+  await page.keyboard.press('ControlOrMeta+c')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Copied a cue' })).toBeVisible()
+
+  const folder = join(dir as string, 'elsewhere')
+  mkdirSync(folder)
+  const target = join(folder, 'copy.cueshow')
+  await a.evaluate(({ dialog }, filePath) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
+  }, target)
+  await page.keyboard.press('ControlOrMeta+Shift+s')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  const original = join(dir as string, 'media', 'tone.ogg')
+  await expect(page.getByTestId('media-path')).toHaveText(original)
+  await a.evaluate(({ ipcMain }) => {
+    type Handler = (event: unknown, payload: unknown) => unknown
+    const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers
+    const channel = 'show.mapMediaPaths'
+    const mapPaths = handlers.get(channel) as Handler
+    const pending = globalThis as { resumePaste?: () => void }
+    handlers.set(channel, async (event, payload) => {
+      await new Promise<void>((resolve) => { pending.resumePaste = resolve })
+      handlers.set(channel, mapPaths)
+      return mapPaths(event, payload)
+    })
+  })
+  await row(page, 'Pre-show wash').click()
+  await page.keyboard.press('ControlOrMeta+v')
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { resumePaste?: unknown }).resumePaste)).toBe('function')
+  await row(page, 'Logo').click()
+  await a.evaluate(() => (globalThis as { resumePaste?: () => void }).resumePaste?.())
+  await expect(rows(page).getByTestId('cue-name')).toHaveText(['House music', 'Pre-show wash', 'House music', 'Logo'])
+  await page.getByTestId('save').click()
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
+  const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
+  expect(saved.scenes[0]?.cues.filter((cue) => cue.name === 'House music').map((cue) => cue.media?.path)).toEqual([original, original])
+})
+
+test('GO can release the last playing cue after its release rule is edited', async () => {
+  const showPath = tempDemo()
+  const show = createShow('Release test')
+  show.settings.goDebounceMs = 0
+  const audio = createAudioCue({
+    id: 'release-test-audio',
+    name: 'Loop',
+    number: '1',
+    loop: true,
+    media: { kind: 'audio', path: 'media/tone.ogg', durationMs: 6_000, width: null, height: null },
+    release: { on: 'next-go' },
+  })
+  show.scenes = [{ ...createScene('Act'), cues: [audio] }]
+  writeFileSync(showPath, JSON.stringify(show))
+
+  const page = await launch(showPath)
+  const go = page.getByTestId('go')
+  await go.click()
+  await expect(instance(page, audio.id)).toBeVisible()
+  await expect(page.getByTestId('playhead')).toHaveText('End of Act')
+  await row(page, 'Loop').click()
+  await page.getByTestId('release-kind').selectOption('none')
+  await page.getByTestId('mode-show').click()
+  await expect(page.getByTestId('standby-ends')).toHaveText('GO also ends: 1 Loop')
+  await expect(go).toBeEnabled()
+  await page.screenshot({ path: join(root, 'test-results/parked-go-release.png') })
+  await page.keyboard.press('Space')
+  await expect(instance(page, audio.id)).toHaveCount(0)
+  await expect(go).toBeDisabled()
+})
+
+test('a file chosen before Save As keeps its path when the probe finishes afterwards', async () => {
+  const page = await launch(tempDemo())
+  const picked = join(dir as string, 'media', 'tone.ogg')
+  const folder = join(dir as string, 'elsewhere')
+  mkdirSync(folder)
+  const target = join(folder, 'during-probe.cueshow')
+  await stubPicker(picked)
+  const a = app as ElectronApplication
+  await a.evaluate(({ BrowserWindow, dialog }, filePath) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
+    const audio = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().includes('/renderer/audio/'))
+    if (!audio) throw new Error('audio window missing')
+    const wc = audio.webContents
+    const send = wc.send.bind(wc)
+    const probe = globalThis as { releaseProbe?: () => void }
+    wc.send = (channel: string, ...args: unknown[]) => {
+      if (channel !== 'media.probe') {
+        send(channel, ...args)
+        return
+      }
+      probe.releaseProbe = () => {
+        wc.send = send
+        send(channel, ...args)
+      }
+    }
+  }, target)
+  await page.getByTestId('add-audio').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { releaseProbe?: () => void }).releaseProbe)).toBe('function')
+  await page.keyboard.press('ControlOrMeta+Shift+s')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  await a.evaluate(() => (globalThis as { releaseProbe?: () => void }).releaseProbe?.())
+  await expect(page.getByTestId('media-busy')).toHaveCount(0)
+  await expect(page.getByTestId('unsaved')).toBeVisible()
+  await page.getByTestId('save').click()
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
+  const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
+  expect(saved.scenes[0]?.cues.find((cue) => cue.name === 'tone')?.media?.path).toBe(picked)
+})
+
+test('the Show mode shortcut commits the active inspector draft', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'House music').click()
+  await page.getByTestId('cue-name-input').fill('House music draft')
+  await page.keyboard.press('ControlOrMeta+Shift+l')
+  await expect(page.getByTestId('mode-show')).toHaveAttribute('aria-checked', 'true')
+  await expect(row(page, 'House music draft')).toBeVisible()
+  await page.keyboard.press('ControlOrMeta+Shift+l')
+  await expect(page.getByTestId('cue-name-input')).toHaveValue('House music draft')
+})
+
+test('an audio pick adds the cue at the original selection after changing scenes', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  await a.evaluate(({ dialog }) => {
+    dialog.showOpenDialog = () => new Promise((resolve) => {
+      const picker = globalThis as { answerPick?: (path: string) => void }
+      picker.answerPick = (path) => resolve({ canceled: false, filePaths: [path] })
+    })
+  })
+  await row(page, 'House music').click()
+  await page.getByTestId('add-audio').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { answerPick?: unknown }).answerPick)).toBe('function')
+  await selectScene(page, 'Act One')
+  await a.evaluate((_electron, file) => (globalThis as { answerPick?: (path: string) => void }).answerPick?.(file), join(dir as string, 'media', 'tone.ogg'))
+  await expect(page.getByTestId('media-busy')).toHaveCount(0)
+  await expect(row(page, 'tone')).toHaveCount(0)
+  await selectScene(page, 'Pre-show')
+  await expect(rows(page).nth(1).getByTestId('cue-name')).toHaveText('tone')
+})
+
+test('holding Enter on GO fires only one step after the debounce expires', async () => {
+  const page = await launch(tempDemo())
+  const playhead = page.getByTestId('playhead')
+  await page.getByTestId('go').focus()
+  await page.keyboard.down('Enter')
+  await expect(playhead).toContainText('Opening clip')
+  await page.waitForTimeout(350)
+  await page.keyboard.down('Enter')
+  await page.keyboard.up('Enter')
+  await page.waitForTimeout(350)
+  await expect(playhead).toContainText('Opening clip')
+  await page.getByTestId('go').focus()
+  await page.keyboard.press('Enter')
+  await expect(playhead).toContainText('Door chime')
+})
+
+test('following standby clears the prior scene selection before Delete', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'House music').click()
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('scene-title')).toHaveText('Act One')
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Delete')
+  await selectScene(page, 'Pre-show')
+  await expect(row(page, 'House music')).toBeVisible()
+})
+
+test('undoing a scene move clears the selection before Delete', async () => {
+  const page = await launch(tempDemo())
+  await selectScene(page, 'Act One')
+  await row(page, 'Door chime').dragTo(scene(page, 'Curtain call'))
+  await selectScene(page, 'Curtain call')
+  await row(page, 'Door chime').click()
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(row(page, 'Door chime')).toHaveCount(0)
+  await page.keyboard.press('Delete')
+  await selectScene(page, 'Act One')
+  await expect(row(page, 'Door chime')).toBeVisible()
+})
+
+test('moving a cue out of the visible scene clears its keyboard focus', async () => {
+  const page = await launch(tempDemo())
+  const standby = page.getByTestId('playhead')
+  await expect(standby).toHaveText('1 House music')
+  await selectScene(page, 'Act One')
+  await row(page, 'Warm special').click()
+  await row(page, 'Warm special').dragTo(scene(page, 'Curtain call'))
+  await expect(row(page, 'Warm special')).toHaveCount(0)
+  await expect(page.getByTestId('scene-title')).toHaveText('Act One')
+
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('ControlOrMeta+Enter')
+  await page.keyboard.press('Enter')
+  await row(page, 'Opening look').click()
+  await page.keyboard.press('ControlOrMeta+Enter')
+  await expect(instance(page, 'cue-opening-look')).toBeVisible()
+  await expect(instance(page, 'cue-warm-special')).toHaveCount(0)
+  await expect(standby).toHaveText('1 House music')
+})
+
+test('the Add Scene shortcut commits the active inspector draft', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'House music').click()
+  await page.getByTestId('cue-name-input').fill('House music draft')
+  await page.keyboard.press('ControlOrMeta+Shift+n')
+  await expect(page.getByTestId('scene-title')).not.toHaveText('Pre-show')
+  await selectScene(page, 'Pre-show')
+  await expect(row(page, 'House music draft')).toBeVisible()
+})
+
+test('reopening a show discards a pending Replace File result', async () => {
+  const showPath = tempDemo()
+  const replacement = join(dir as string, 'media', 'replacement.ogg')
+  cpSync(join(dir as string, 'media', 'tone.ogg'), replacement)
+  const page = await launch(showPath)
+  const a = app as ElectronApplication
+  await a.evaluate(({ dialog }, file) => {
+    const picker = globalThis as { finishReplacement?: (path: string) => void }
+    dialog.showOpenDialog = () => {
+      if (picker.finishReplacement) return Promise.resolve({ canceled: false, filePaths: [file] })
+      return new Promise((resolve) => {
+        picker.finishReplacement = (path) => resolve({ canceled: false, filePaths: [path] })
+      })
+    }
+  }, showPath)
+  const music = row(page, 'House music')
+  await music.click()
+  await page.getByTestId('choose-file').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { finishReplacement?: unknown }).finishReplacement)).toBe('function')
+  await page.getByTestId('open').click()
+  await expect(music).toHaveAttribute('data-selected', 'false')
+  await music.click()
+  await a.evaluate((_electron, path) => (globalThis as { finishReplacement?: (file: string) => void }).finishReplacement?.(path), replacement)
+  await expect(page.getByTestId('choose-file')).toBeEnabled()
+  await expect(page.getByTestId('media-file')).toContainText('tone.ogg')
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
 })
