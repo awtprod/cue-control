@@ -75,7 +75,7 @@ export interface Playhead {
   cueId: string | null
 }
 
-function firstStepOf(scene: Scene): number {
+export function firstEnabledStepIndex(scene: Scene): number {
   return scene.cues.findIndex((c, i) => isStepStart(scene.cues, i) && c.enabled)
 }
 
@@ -89,7 +89,7 @@ function nextStepAfter(show: Show, sceneIndex: number, cueIndex: number): { scen
   }
   if (show.settings.autoAdvanceScenes) {
     for (let s = sceneIndex + 1; s < show.scenes.length; s++) {
-      const i = firstStepOf(show.scenes[s] as Scene)
+      const i = firstEnabledStepIndex(show.scenes[s] as Scene)
       if (i >= 0) return { sceneIndex: s, index: i }
     }
   }

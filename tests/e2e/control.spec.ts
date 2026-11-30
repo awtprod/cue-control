@@ -900,14 +900,23 @@ test('layout and wording at 1100x700: no sideways inspector, labelled scene colo
 
   // A background picture being taken over reads "Held under the new picture".
   await row(page, 'Opening clip').click()
+  await typeInto(page.getByTestId('timing-fadeout'), '1.5')
   await page.keyboard.press('ControlOrMeta+d')
   await typeInto(page.getByTestId('timing-fadein'), '3')
   const copyId = (await page.getByTestId('inspector').getAttribute('data-cue-id')) as string
   await row(page, 'Opening clip').first().getByTestId('fire').click()
   await page.waitForTimeout(300)
   await page.locator(`[data-testid="cue-row"][data-cue-id="${copyId}"]`).getByTestId('fire').click()
-  await expect(instance(page, 'cue-opening-clip').getByTestId('instance-state')).toHaveText('Held under the new picture')
-  await expect(instance(page, 'cue-opening-clip').getByTestId('remaining')).toHaveText('goes once the new picture is fully in')
+  const held = instance(page, 'cue-opening-clip')
+  const fade = held.getByTestId('instance-release')
+  await expect(held.getByTestId('instance-state')).toHaveText('Held under the new picture')
+  await expect(held.getByTestId('remaining')).toHaveText('goes once the new picture is fully in')
+  await expect(fade).toBeEnabled()
+  await page.screenshot({ path: join(root, 'test-results/held-picture-release.png') })
+  await fade.click()
+  await expect(held.getByTestId('instance-state')).toHaveText('Fading out')
+  await expect(fade).toBeDisabled()
+  await expect(held).toHaveCount(0)
 })
 
 // ---------------------------------------------------------------------------------------------
@@ -1446,6 +1455,30 @@ test('pasting a copied audio cue after Save As keeps its media file and insertio
   await expect(page.getByTestId('unsaved')).toHaveCount(0)
   const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
   expect(saved.scenes[0]?.cues.filter((cue) => cue.name === 'House music').map((cue) => cue.media?.path)).toEqual([original, original])
+})
+
+test('Back to the top skips the followers of a disabled step', async () => {
+  const showPath = tempDemo()
+  const show = createShow('Standby test')
+  show.settings.goDebounceMs = 0
+  const off = createLightCue({ name: 'Disabled leader', number: '1', enabled: false })
+  const follower = createLightCue({ name: 'Follower', number: '1.1', start: { trigger: 'with-previous' } })
+  const next = createLightCue({ name: 'Enabled leader', number: '2' })
+  show.scenes = [{ ...createScene('Act'), cues: [off, follower, next] }]
+  writeFileSync(showPath, JSON.stringify(show))
+
+  const page = await launch(showPath)
+  await sizeControl(1100, 700)
+  const standby = page.getByTestId('playhead')
+  const go = page.getByTestId('go')
+  await expect(standby).toHaveText('2 Enabled leader')
+  for (let repeat = 0; repeat < 2; repeat++) {
+    await go.click()
+    await expect(standby).toHaveText('End of Act')
+    await page.getByTestId('standby-top').click()
+    await expect(standby).toHaveText('2 Enabled leader')
+    await expect(page.getByTestId('standby-cue')).toHaveCount(1)
+  }
 })
 
 test('GO can release the last playing cue after its release rule is edited', async () => {
