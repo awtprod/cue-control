@@ -122,7 +122,17 @@ export function TransportBar() {
 
   return (
     <section className="transport" aria-label="Transport">
-      <button type="button" className="go" data-testid="go" onClick={() => void c.go()} disabled={!plan.enabled} title="Fire the standby step (Space)">
+      <button
+        type="button"
+        className="go"
+        data-testid="go"
+        onClick={() => void c.go()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && e.repeat) e.preventDefault()
+        }}
+        disabled={!plan.enabled}
+        title="Fire the standby step (Space)"
+      >
         <span className="go-word">GO</span>
         <span className="go-key">Space</span>
       </button>

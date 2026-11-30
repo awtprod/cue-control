@@ -654,20 +654,26 @@ export class Controller {
       this.toast('Show mode is on: switch to Edit to change the show.')
       return
     }
-    if (!this.scene) {
+    const scene = this.scene
+    if (!scene) {
       this.toast('Add a scene first.')
       return
     }
+    const lastSelected = this.selectedIds().at(-1)
+    const afterCueId = scene.cues.some((cue) => cue.id === lastSelected) ? lastSelected : undefined
+    const target = { sceneId: scene.id, afterCueId }
     if (type === 'light') {
-      this.insertCue('light', null, at)
+      this.insertCue('light', null, target, at)
       return
     }
+    const generation = this.session.generation
     void this.whileBusy('add', type === 'audio' ? 'add-audio' : 'add-video', async () => {
       const r = await this.pick(mediaKind ?? type)
+      if (this.session.generation !== generation) return
       if (r.ok && r.ref !== null) {
-        this.insertCue(type, r.ref, at)
+        this.insertCue(type, r.ref, target, at)
         void this.checkMedia()
-      } else if (!r.ok) this.insertCue(type, null, at) // the picker failed: still add the cue, the message says why
+      } else if (!r.ok) this.insertCue(type, null, target, at) // the picker failed: still add the cue, the message says why
     })
   }
 
@@ -694,17 +700,15 @@ export class Controller {
     }
   }
 
-  private insertCue(type: CueType, media: MediaRef | null, placement?: CuePlacement): void {
-    // At a point of the script: placed in script order in the show as it is now (after the picker).
-    const spot = placement === undefined ? null : placementFor(this.session.show, placement.script, this.ui.get().sceneId)
-    const scene = spot === null ? this.scene : (this.session.show.scenes.find((s) => s.id === spot.sceneId) ?? null)
-    if (!scene) {
-      if (placement !== undefined) this.toast('Add a scene first.')
-      return
-    }
-    const sel = this.selectedIds()
-    const lastSel = sel[sel.length - 1]
-    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) : -1
+  private insertCue(type: CueType, media: MediaRef | null, target: { sceneId: string; afterCueId?: string | undefined }, placement?: CuePlacement): void {
+    // Script placements use the current script order, with the originating scene as a fallback.
+    const origin = this.session.show.scenes.find((scene) => scene.id === target.sceneId)
+    if (!origin) return
+    const spot = placement === undefined ? null : placementFor(this.session.show, placement.script, origin.id)
+    const scene = spot === null ? origin : this.session.show.scenes.find((s) => s.id === spot.sceneId)
+    if (!scene) return
+    const at = scene.cues.findIndex((cue) => cue.id === target.afterCueId)
+    if (spot === null && target.afterCueId !== undefined && at < 0) return
     const index = spot !== null ? spot.index : at >= 0 ? at + 1 : scene.cues.length
     let cue: Cue | null = null
     const ok = this.edit((s) => {
@@ -715,7 +719,7 @@ export class Controller {
       return E.updateCue(r.show, r.cue.id, (q) => ({ ...q, script: placed }))
     })
     const added = cue as Cue | null
-    if (!ok || added === null) return
+    if (!ok || added === null || this.scene?.id !== scene.id) return
     const id = added.id
     this.ui.set((u) => ({ ...u, sceneId: scene.id, selection: [id], anchor: id, focus: id }))
   }
