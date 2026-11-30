@@ -8,7 +8,7 @@ import { copyCues, pasteCues } from '../../../src/renderer/control/model/clipboa
 import { describeInstance } from '../../../src/renderer/control/model/describe'
 import * as E from '../../../src/renderer/control/model/edits'
 import { dmxOutputOfKind, enttecOutput, newBleFixture, newDmxFixture, newProfile, setBleField } from '../../../src/renderer/control/model/setup'
-import { goPlan, goTarget } from '../../../src/renderer/control/model/steps'
+import { goPlan, goTarget, nextGoReleaseLabels } from '../../../src/renderer/control/model/steps'
 import { stableJson } from '../../../src/renderer/control/state/session'
 import { isTyping, togglesWithEnter } from '../../../src/renderer/control/shortcuts'
 import { createShow } from '../../../src/shared/defaults'
@@ -157,9 +157,13 @@ describe('what GO fires (item 6)', () => {
     const show = demo()
     expect(goPlan(show, { sceneId: 'scene-preshow', cueId: 'cue-house-music' }, []).enabled).toBe(true)
     expect(goPlan(show, { sceneId: 'scene-curtain', cueId: null }, []).enabled).toBe(false)
-    const parked = goPlan(show, { sceneId: 'scene-curtain', cueId: null }, ['cue-walkout-music'])
+    const engine = createEngine(show, { clock: () => 0 })
+    engine.fire('cue-walkout-music')
+    const edited = E.setRelease(show, ['cue-walkout-music'], { on: 'none' })
+    engine.setShow(edited)
+    const parked = goPlan(edited, { sceneId: 'scene-curtain', cueId: null }, nextGoReleaseLabels(engine.status().instances))
     expect(parked.enabled).toBe(true)
-    expect(parked.ends.map((c) => c.id)).toEqual(['cue-walkout-music'])
+    expect(parked.ends).toEqual(['20.1 Walk-out music'])
     const allOff = E.setEnabled(show, ['cue-door-chime', 'cue-warm-special', 'cue-blackout', 'cue-bows', 'cue-fade-to-black'], false)
     expect(goPlan(allOff, { sceneId: 'scene-act1', cueId: 'cue-door-chime' }, []).enabled).toBe(false)
   })
