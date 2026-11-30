@@ -193,7 +193,7 @@ export class Controller {
       // Follow standby into a new scene when the operator was looking where standby was, or always in Show mode.
       const u = this.ui.get()
       if (u.mode === 'show' || u.sceneId === this.lastPlayheadScene || u.sceneId === null || prev === null) {
-        this.ui.set((x) => ({ ...x, sceneId: scene }))
+        this.selectScene(scene)
       }
     }
     this.lastPlayheadScene = scene
@@ -491,13 +491,13 @@ export class Controller {
 
   private pruneSelection(): void {
     const show = this.session.show
-    const exists = new Set(show.scenes.flatMap((s) => s.cues.map((c) => c.id)))
     this.ui.set((u) => {
+      const scene = show.scenes.find((s) => s.id === u.sceneId) ?? show.scenes[0]
+      const exists = new Set(scene?.cues.map((c) => c.id))
       const selection = u.selection.filter((id) => exists.has(id))
-      const sceneId = show.scenes.some((s) => s.id === u.sceneId) ? u.sceneId : (show.scenes[0]?.id ?? null)
       return {
         ...u,
-        sceneId,
+        sceneId: scene?.id ?? null,
         selection,
         focus: u.focus !== null && exists.has(u.focus) ? u.focus : (selection[selection.length - 1] ?? null),
         anchor: u.anchor !== null && exists.has(u.anchor) ? u.anchor : null,
@@ -517,6 +517,7 @@ export class Controller {
   }
 
   addScene(): void {
+    this.commitTyping()
     const show = this.session.show
     const at = show.scenes.findIndex((s) => s.id === this.ui.get().sceneId)
     let created: Scene | null = null
