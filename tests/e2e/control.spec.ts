@@ -554,6 +554,7 @@ test('running cards are drawn again only when what they show changes, and Fade o
 test('a GO that starts 450 cues at once fills the Running panel a batch at a time, ends with every card, and Panic clears it', async () => {
   dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
   const show = createShow('Many')
+  show.settings.goDebounceMs = 0 // Both GO presses must reach the engine regardless of renderer speed.
   show.lighting.outputs = [{ id: 'out', name: 'Off', kind: 'artnet', enabled: false, host: '127.0.0.1', universe: 0, interfaceAddress: null }]
   show.lighting.fixtures = [{ id: 'f1', name: 'Dimmer', kind: 'dmx', outputId: 'out', address: 1, profileId: 'dimmer' }]
   const sc = createScene('One')
