@@ -210,6 +210,33 @@ describe('BleBridge', () => {
     bridge.stop()
   })
 
+  it('assigns a retiring device to only one of two fixtures that saved it', async () => {
+    const clock = new FakeTimers()
+    const device = new FakeDevice(clock)
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, {
+      requestDevice: () => Promise.resolve(device),
+      getDevices: () => Promise.resolve([device]),
+    }, clock)
+    bridge.start()
+    const chosen = bridge.choose('key')
+    emit('ble.devices', { requestId: 1, devices: [{ deviceId: 'AA:01', deviceName: device.name }], done: false })
+    bridge.pick('AA:01')
+    await chosen
+    const cue = { ...command(0.5), deviceName: device.name, deviceId: 'AA:01' }
+    emit('ble.command', cue)
+    await clock.advance(0)
+
+    emit('ble.fixtures', { fixtureIds: ['first', 'second'] })
+    emit('ble.command', { ...cue, fixtureId: 'first' })
+    emit('ble.command', { ...cue, fixtureId: 'second' })
+    await clock.advance(200)
+    expect(bridge.getSnapshot().lights.first).toMatchObject({ hasDevice: true, connection: 'connected' })
+    expect(bridge.getSnapshot().lights.second).toMatchObject({ hasDevice: false, needsReselect: true })
+    expect(device.connects).toHaveLength(2)
+    bridge.stop()
+  })
+
   it.each(['success', 'failure'])('keeps a replacement light connected after late %s from the old binding', async (outcome) => {
     const clock = new FakeTimers()
     const old = new FakeDevice(clock, 'NW-A', 'a')

@@ -487,7 +487,8 @@ export class BleBridge {
       const devices = await withTimeout(this.bluetooth.getDevices(), 5_000, this.clock, 'Looking up Bluetooth devices')
       if (!current()) return
       // A unit another fixture already drives is never given to a second fixture on its own.
-      const free = devices.filter((d) => d.name === name && ![...this.lights.values()].some((l) => l !== light && l.device === d))
+      const available = (device: BleDevice) => ![...this.lights.values()].some((l) => l !== light && l.device?.id === device.id)
+      const free = devices.filter((d) => d.name === name && available(d))
       let match: BleDevice | undefined
       if (savedId !== null) {
         // The saved id decides, whatever order the devices come in.
@@ -500,6 +501,10 @@ export class BleBridge {
         const retirement = this.retiring.get(match.id)
         if (retirement) await retirement.done
         if (!current()) return
+        if (!available(match) || (savedId === null && this.nameIsShared(light, name))) {
+          needsReselect(null)
+          return
+        }
         this.bind(light, match, this.addresses.get(match.id) ?? null)
         light.nameOnly = savedId === null
       } else needsReselect(null)
