@@ -316,6 +316,41 @@ test('build on the demo show, edit an envelope, run it, save and relaunch', asyn
   await expect(page.getByTestId('env-handle-fadeout')).toHaveAttribute('aria-valuenow', String(fadeOut))
 })
 
+test('cancelling an envelope drag keeps the last edit and lets the operator drag again', async () => {
+  const page = await launch(tempDemo())
+  await page.setViewportSize({ width: 1100, height: 700 })
+  await selectScene(page, 'Act One')
+  await row(page, 'Door chime').click()
+  const handle = page.getByTestId('env-handle-fadein')
+  const editor = page.getByTestId('envelope-editor')
+  const start = Number(await handle.getAttribute('aria-valuenow'))
+  const beginDrag = async () => {
+    const box = await handle.boundingBox()
+    if (!box) throw new Error('Envelope handle is missing')
+    const x = box.x + box.width / 2
+    const y = box.y + box.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    return { x, y }
+  }
+
+  const first = await beginDrag()
+  await page.mouse.move(first.x + 20, first.y, { steps: 4 })
+  const lastEdit = Number(await handle.getAttribute('aria-valuenow'))
+  expect(lastEdit).toBeGreaterThan(start)
+  await handle.dispatchEvent('pointercancel', { pointerId: 1, pointerType: 'mouse', bubbles: true })
+  await page.mouse.move(first.x + 55, first.y, { steps: 4 })
+  await page.mouse.up()
+  await expect(handle).toHaveAttribute('aria-valuenow', String(lastEdit), { timeout: 2_000 })
+  await expect(editor).not.toHaveClass(/dragging/)
+
+  const second = await beginDrag()
+  await page.mouse.move(second.x + 20, second.y, { steps: 4 })
+  await page.mouse.up()
+  expect(Number(await handle.getAttribute('aria-valuenow'))).toBeGreaterThan(lastEdit)
+  await page.screenshot({ path: join(root, 'test-results/envelope-cancel.png') })
+})
+
 test('moves cues between scenes by dragging, copies and pastes, and opens setup and the monitor gracefully', async () => {
   const page = await launch(tempDemo())
   await selectScene(page, 'Act One')
