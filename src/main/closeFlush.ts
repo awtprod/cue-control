@@ -55,6 +55,24 @@ export interface FlushRequester {
   request(): Promise<FlushAnswer>
   /** The control window's `show.flushed`. Unknown or late ids are ignored. */
   answer(requestId: number, unapplied: boolean): void
+  /**
+   * The show is being replaced from outside the control window (a show opened from the OS). Returns
+   * the marker that goes to the window with the new show (`show.changed`'s `replaced`). The window
+   * handles its messages in order and answers the marker in the same step in which it takes the new
+   * show, so whatever it sends before that answer (a busy window answering an earlier request
+   * late) was an edit to the previous show, and whatever it sends after it is an edit to this one.
+   */
+  showReplaced(): number
+  /** True from `showReplaced` until the window answers its marker: its edits are for the previous show. */
+  holdsStaleEdits(): boolean
+  /** A new page was loaded into the window (the one before it is gone). */
+  pageLoaded(): void
+  /**
+   * The window read the show from main. A page does that once, before anything else, so the first
+   * read after `pageLoaded` (or after the app started) is a page starting from the current show:
+   * it holds nothing older and never got the marker, which is dropped. A later read changes nothing.
+   */
+  showRead(): void
 }
 
 export function createFlushRequester(deps: FlushRequesterDeps): FlushRequester {
@@ -63,6 +81,8 @@ export function createFlushRequester(deps: FlushRequesterDeps): FlushRequester {
   const timeoutMs = deps.timeoutMs ?? CLOSE_FLUSH_TIMEOUT_MS
   const pending = new Map<number, (a: FlushAnswer) => void>()
   let seq = 0
+  let marker: number | null = null
+  let pageIsNew = true
   return {
     request() {
       const id = ++seq
@@ -82,7 +102,24 @@ export function createFlushRequester(deps: FlushRequesterDeps): FlushRequester {
         }
       })
     },
+    showReplaced() {
+      marker = ++seq
+      return marker
+    },
+    holdsStaleEdits: () => marker !== null,
+    pageLoaded() {
+      pageIsNew = true
+    },
+    showRead() {
+      if (!pageIsNew) return
+      pageIsNew = false
+      marker = null
+    },
     answer(requestId, unapplied) {
+      if (requestId === marker) {
+        marker = null
+        return
+      }
       const done = pending.get(requestId)
       if (!done) return
       pending.delete(requestId)

@@ -3,7 +3,7 @@
 
 import type { EngineStatus } from '../../../shared/engine'
 import { errorMessage } from '../../../shared/errorMessage'
-import type { CueApi, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
+import type { CueApi, EventPayloads, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
 import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
 import { copyCues, pasteCues } from '../model/clipboard'
@@ -49,11 +49,7 @@ export class Controller {
   /** Wire main's events. Returns an unsubscribe. */
   connect(): () => void {
     const offs = [
-      this.api.on('show.changed', (state) => {
-        const generation = this.session.generation
-        this.session.onShowChanged(state)
-        if (this.session.generation !== generation) this.afterReset()
-      }),
+      this.api.on('show.changed', (state) => this.showChanged(state)),
       this.api.on('show.dirty', ({ dirty }) => this.session.onDirty(dirty)),
       // Main is deciding whether closing needs Save / Don't Save: send pending edits first.
       this.api.on('show.flushRequest', ({ requestId }) => {
@@ -74,6 +70,17 @@ export class Controller {
       (err: unknown) => this.error(`Could not read the engine status: ${message(err)}`),
     )
     return () => offs.forEach((off) => off())
+  }
+
+  /** Main's `show.changed`. */
+  showChanged(state: EventPayloads['show.changed']): void {
+    const generation = this.session.generation
+    this.session.onShowChanged(state)
+    if (this.session.generation !== generation) this.afterReset()
+    // Main replaced the show without this window asking and drops this window's edits until it hears
+    // that the new show was taken. Answered here, in the same step: every edit sent before was for
+    // the previous show, every edit sent after is for this one.
+    if (state.replaced !== undefined) this.api.send('show.flushed', { requestId: state.replaced, unapplied: false })
   }
 
   /** Tell main whether this window holds unsent or rejected edits, so a clean close needs no round trip. */

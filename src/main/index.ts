@@ -138,15 +138,46 @@ async function main(): Promise<void> {
     // Another show: hosts refused for the last one are asked about again. Then ask about new ones.
     if (cause === 'open' || cause === 'launch' || cause === 'new') networkMedia?.forget()
     networkMedia?.review()
-    ipc.broadcast('show.changed', moved ? { ...state, cause, moved } : { ...state, cause })
+    // A show opened from the OS replaces the document without the control window asking for it:
+    // its edits are held back until it has taken this show (see FlushRequester.showReplaced).
+    const replaced = openingFromOs && cause === 'open' ? { replaced: flusher.showReplaced() } : {}
+    ipc.broadcast('show.changed', { ...state, cause, ...(moved ? { moved } : {}), ...replaced })
   })
   store.on('dirty', (dirty) => ipc.broadcast('show.dirty', { dirty }))
 
   const controlWindow = (): BrowserWindow | null => windows.get('control')
 
+  // Closing and a show opened from the OS: main asks the control window for its pending edits first
+  // (bounded), so an edit made just before is never missed.
+  const flusher = createFlushRequester({
+    send: (requestId) => {
+      const control = controlWindow()
+      if (!control || control.isDestroyed() || control.webContents.isDestroyed()) return false
+      ipc.send(control.webContents, 'show.flushRequest', { requestId })
+      return true
+    },
+  })
+  let openingFromOs = false
+
   // ---- show.*
-  ipc.handle('show.get', () => store.get())
-  ipc.handle('show.replace', (show) => store.replace(show), { onInvalid: (error) => ({ ok: false, error }) })
+  ipc.handle('show.get', (_payload, sender) => {
+    if (windows.roleOf(sender) === 'control') flusher.showRead()
+    return store.get()
+  })
+  // After a show opened from the OS replaced the document, whatever the control window sends before
+  // it has taken the new show was typed into the previous one (see FlushRequester.showReplaced): it
+  // is dropped, never applied to the show that was just opened.
+  ipc.handle(
+    'show.replace',
+    (show, sender) => {
+      if (flusher.holdsStaleEdits() && windows.roleOf(sender) === 'control') {
+        log.warn('dropped an edit the control window made to the show that was open before')
+        return { ok: true }
+      }
+      return store.replace(show)
+    },
+    { onInvalid: (error) => ({ ok: false, error }) },
+  )
   const fileFilters = [{ name: 'Cue Control show', extensions: [SHOW_FILE_EXTENSION.slice(1)] }]
   const dialogs: ShowDialogs = {
     async pickOpenPath() {
@@ -362,18 +393,12 @@ async function main(): Promise<void> {
         .catch((err: unknown) => log.error('could not show the startup error', err))
     }
   })
-  // Closing: first ask the control window to send its pending edits (bounded), then Save / Don't
-  // Save / Cancel if the show is unsaved, so an edit made just before closing is never missed.
-  const flusher = createFlushRequester({
-    send: (requestId) => {
-      if (control.isDestroyed() || control.webContents.isDestroyed()) return false
-      ipc.send(control.webContents, 'show.flushRequest', { requestId })
-      return true
-    },
-  })
+  // Closing: first ask the control window to send its pending edits, then Save / Don't Save / Cancel
+  // if the show is unsaved.
   ipc.on('show.flushed', ({ requestId, unapplied }, sender) => {
     if (windows.roleOf(sender) === 'control') flusher.answer(requestId, unapplied)
   })
+  control.webContents.on('did-navigate', () => flusher.pageLoaded())
   // What the control window last reported: nothing pending lets a clean close skip the round trip.
   let rendererState: RendererEdits = null
   ipc.on('show.pending', (state, sender) => {
@@ -429,7 +454,13 @@ async function main(): Promise<void> {
   // File > Open runs in the control window, which sends its edits first; here main has to ask for them.
   const openPathFromOs = async (path: string) => {
     const edits = await settleWindowEdits('opening a show from the OS')
-    return actions.openPath(path, { unapplied: edits === 'unapplied', unconfirmed: edits === 'unconfirmed' })
+    // The window may still be busy with the previous show; its late edits must not land in this one.
+    openingFromOs = true
+    try {
+      return await actions.openPath(path, { unapplied: edits === 'unapplied', unconfirmed: edits === 'unconfirmed' })
+    } finally {
+      openingFromOs = false
+    }
   }
   let osOpenChain: Promise<void> = Promise.resolve()
   openFromOs = (path: string) => {

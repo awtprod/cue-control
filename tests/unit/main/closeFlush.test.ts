@@ -25,6 +25,67 @@ describe('close: ask the control window to flush first (bounded)', () => {
     }
   })
 
+  it('after a show is replaced from outside, the window’s edits are stale until it answers the marker sent with the new show', async () => {
+    vi.useFakeTimers()
+    try {
+      const sent: number[] = []
+      const r = createFlushRequester({ send: (id) => (sent.push(id), true) })
+      r.showRead() // the window's page started
+      expect(r.holdsStaleEdits()).toBe(false)
+      const p = r.request() // the busy window never answers in time
+      vi.advanceTimersByTime(CLOSE_FLUSH_TIMEOUT_MS)
+      await p
+      const marker = r.showReplaced()
+      expect(sent, 'the marker travels with the new show, not as a request of its own').toHaveLength(1)
+      expect(r.holdsStaleEdits()).toBe(true)
+      r.answer(sent[0] as number, false) // its late answer to the request from before the new show
+      expect(r.holdsStaleEdits()).toBe(true)
+      r.showRead() // the same page reading the show again proves nothing
+      expect(r.holdsStaleEdits()).toBe(true)
+      r.answer(marker, false) // it took the new show
+      expect(r.holdsStaleEdits()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a second replacement waits for its own marker', () => {
+    const r = createFlushRequester({ send: () => true })
+    r.showRead()
+    const first = r.showReplaced()
+    const second = r.showReplaced()
+    r.answer(first, false)
+    expect(r.holdsStaleEdits()).toBe(true)
+    r.answer(second, false)
+    expect(r.holdsStaleEdits()).toBe(false)
+  })
+
+  it('a page that starts after the replacement reads the new show and holds nothing stale, though it never got the marker', () => {
+    const r = createFlushRequester({ send: () => true })
+    // Replaced before the window's first page read anything (a show opened from the OS at startup).
+    r.showReplaced()
+    expect(r.holdsStaleEdits()).toBe(true)
+    r.showRead()
+    expect(r.holdsStaleEdits()).toBe(false)
+
+    // Replaced while the window loads again: the page before it may still send (it is stale) until
+    // the new page has read the show.
+    r.showReplaced()
+    r.pageLoaded()
+    expect(r.holdsStaleEdits()).toBe(true)
+    r.showRead()
+    expect(r.holdsStaleEdits()).toBe(false)
+
+    // Read first, replaced after (the page listens late): only the marker's answer ends it.
+    r.pageLoaded()
+    r.showRead()
+    const marker = r.showReplaced()
+    r.showRead()
+    expect(r.holdsStaleEdits()).toBe(true)
+    r.answer(marker, false)
+    expect(r.holdsStaleEdits()).toBe(false)
+  })
+
   it('does not wait for a window that is gone', async () => {
     const r = createFlushRequester({ send: () => false })
     await expect(r.request()).resolves.toEqual({ unapplied: false, timedOut: true, sent: false })

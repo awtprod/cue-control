@@ -1,5 +1,6 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
+import type { EventPayloads } from '../../shared/ipc'
 import { App } from './App'
 import { startBridges } from './slots'
 import { Controller } from './state/controller'
@@ -19,10 +20,18 @@ function fatal(message: string) {
   )
 }
 
+// Main can replace the show (one opened from the OS) after it answered `show.get` and before the
+// controller listens: the last such change is kept and handed to the controller once it does.
+let missed: EventPayloads['show.changed'] | null = null
+const stopKeeping = window.cue.on('show.changed', (state) => {
+  missed = state
+})
 window.cue.invoke('show.get').then(
   (state) => {
     const controller = new Controller(window.cue, state)
     controller.connect()
+    stopKeeping()
+    if (missed) controller.showChanged(missed)
     const stopBridges = startBridges()
     window.addEventListener('pagehide', stopBridges, { once: true })
     root.render(
