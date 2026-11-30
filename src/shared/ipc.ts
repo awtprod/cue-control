@@ -214,7 +214,8 @@ export const sendPayloadSchemas = {
   }),
   /**
    * Control window -> main: the answer to `show.flushRequest`. `unapplied` is true when the working
-   * copy holds edits main rejected (they cannot be saved).
+   * copy holds edits main rejected (they cannot be saved). Also the answer to a `show.changed` that
+   * carries `replaced` (its value as `requestId`, `unapplied` false).
    */
   'show.flushed': z.object({ requestId: z.number().int().nonnegative(), unapplied: z.boolean() }),
   /** Control window -> main: whether it holds edits main has not accepted (pending) or rejected (unapplied). */
@@ -342,8 +343,13 @@ export interface MediaProbeRequest {
 }
 
 export interface EventPayloads {
-  /** `moved` is set for `saveAs`: the show file path before and after (to re-point relative media paths). */
-  'show.changed': ShowState & { cause: ShowChangeCause; moved?: { from: string | null; to: string } }
+  /**
+   * `moved` is set for `saveAs`: the show file path before and after (to re-point relative media paths).
+   * `replaced` is set when main replaced the show without the control window asking (a show opened
+   * from the OS): the control window answers `show.flushed` with it as `requestId` in the same step
+   * in which it takes the show, and main drops the edits that reach it before that answer.
+   */
+  'show.changed': ShowState & { cause: ShowChangeCause; moved?: { from: string | null; to: string }; replaced?: number }
   /** The application menu (main) asks the control window to run one of its actions. */
   'menu.command': { command: MenuCommand }
   /** Main is about to decide whether closing needs Save / Don't Save / Cancel: send pending edits, then answer `show.flushed`. */

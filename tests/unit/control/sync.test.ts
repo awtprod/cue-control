@@ -304,3 +304,39 @@ describe('list keyboard from a fresh start', () => {
     expect(c.ui.get().focus).toBe('cue-blackout')
   })
 })
+
+describe('a show main replaced without this window asking (opened from the OS)', () => {
+  it('the window answers the marker in the step in which it takes the show: edits before it were for the previous show, edits after it for this one', async () => {
+    const log: string[] = []
+    const api = {
+      platform: 'linux',
+      send: (channel: string, payload: unknown) => void log.push(`${channel} ${JSON.stringify(payload)}`),
+      on: () => () => undefined,
+      invoke: (channel: string, payload?: unknown) => {
+        if (channel === 'show.replace') log.push(`show.replace ${E.findCue(payload as Show, 'cue-house-music')?.name}`)
+        return Promise.resolve(channel === 'show.replace' ? { ok: true } : undefined)
+      },
+    } as unknown as CueApi
+    const c = new Controller(api, stateOf(demo()))
+    c.session.edit(rename('For the previous show'))
+    await c.session.flush()
+    c.session.edit(rename('Dragged in the previous show, not sent yet'), 'drag') // debounced: still waiting to be sent
+
+    const opened = { ...demo(), name: 'Opened from the OS' }
+    c.showChanged({ ...stateOf(opened, '/shows/other.cueshow'), cause: 'open', replaced: 7 })
+    expect(c.session.show.name).toBe('Opened from the OS')
+    c.session.edit(rename('For the opened show'))
+    await c.session.flush()
+
+    expect(log).toEqual(['show.replace For the previous show', 'show.flushed {"requestId":7,"unapplied":false}', 'show.replace For the opened show'])
+  })
+
+  it('a change without a marker is not answered', () => {
+    const send = vi.fn()
+    const api = { platform: 'linux', send, on: () => () => undefined, invoke: () => Promise.resolve(undefined) } as unknown as CueApi
+    const c = new Controller(api, stateOf(demo()))
+    c.showChanged({ ...stateOf({ ...demo(), name: 'Opened in this window' }), cause: 'open' })
+    expect(c.session.show.name).toBe('Opened in this window')
+    expect(send).not.toHaveBeenCalled()
+  })
+})
