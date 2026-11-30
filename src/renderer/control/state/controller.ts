@@ -419,6 +419,7 @@ export class Controller {
   // ---------- mode, layout ----------
 
   setMode(mode: Mode): void {
+    this.commitTyping()
     this.ui.set((u) => ({ ...u, mode, dialog: mode === 'show' && u.dialog === 'setup' ? null : u.dialog, renamingSceneId: null }))
   }
 

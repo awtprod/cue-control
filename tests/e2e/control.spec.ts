@@ -1345,3 +1345,14 @@ test('a file chosen before Save As keeps its path when the probe finishes afterw
   const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
   expect(saved.scenes[0]?.cues.find((cue) => cue.name === 'tone')?.media?.path).toBe(picked)
 })
+
+test('the Show mode shortcut commits the active inspector draft', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'House music').click()
+  await page.getByTestId('cue-name-input').fill('House music draft')
+  await page.keyboard.press('ControlOrMeta+Shift+l')
+  await expect(page.getByTestId('mode-show')).toHaveAttribute('aria-checked', 'true')
+  await expect(row(page, 'House music draft')).toBeVisible()
+  await page.keyboard.press('ControlOrMeta+Shift+l')
+  await expect(page.getByTestId('cue-name-input')).toHaveValue('House music draft')
+})
