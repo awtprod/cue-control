@@ -303,17 +303,7 @@ export class BleBridge {
       this.notify()
       return null
     }
-    if (light.device !== null && light.device.id !== device.id) {
-      const previous = light
-      this.lights.delete(fixtureId)
-      this.retire(previous)
-      light = this.light(fixtureId)
-      light.savedName = previous.savedName
-      light.savedId = previous.savedId
-      light.variant = previous.variant
-      light.latest = previous.latest
-      light.blackout = previous.blackout
-    }
+    if (light.device !== null && light.device.id !== device.id) light = this.releaseBinding(light)
     if (address !== null) this.addresses.set(device.id, address)
     this.bind(light, device, address)
     return { deviceName: device.name ?? null, deviceId: address }
@@ -338,18 +328,14 @@ export class BleBridge {
   }
 
   /**
-   * Drop the device bound to a fixture (or the saved one waiting to be re-selected) and disconnect.
+   * Power off and drop the bound device (or forget the one waiting to be re-selected).
    * The show still holds the saved device until the caller clears it there (the panel's
    * onDeviceForgotten); until that edit comes back, commands with the old saved device are ignored.
    */
   forget(fixtureId: string): void {
     const light = this.lights.get(fixtureId)
     if (!light) return
-    this.unbind(light)
-    light.deviceName = null
-    light.lookedUp = null
-    light.needsReselect = false
-    this.setState(light, 'disconnected', NO_DEVICE)
+    this.releaseBinding(light)
     this.notify()
   }
 
@@ -566,6 +552,13 @@ export class BleBridge {
       retired = true
     }
     if (retired) this.notify()
+  }
+
+  private releaseBinding(previous: Light): Light {
+    const { fixtureId, savedName, savedId, variant, latest, blackout } = previous
+    this.lights.delete(fixtureId)
+    this.retire(previous)
+    return Object.assign(this.light(fixtureId), { savedName, savedId, variant, latest, blackout })
   }
 
   private retire(light: Light): void {

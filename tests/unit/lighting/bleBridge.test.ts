@@ -792,10 +792,11 @@ describe('BleBridge', () => {
       expect(bridge.getSnapshot().lights['key']).toMatchObject({ connection: 'connected' })
 
       bridge.forget('key')
-      expect(light.disconnects).toBe(1)
       expect(bridge.getSnapshot().lights['key']).toMatchObject({ hasDevice: false, deviceName: null, needsReselect: false, connection: 'disconnected', message: 'No Bluetooth device chosen.' })
       emit('ble.command', { ...command(0.6), deviceName: 'NW-RGB660' }) // the show edit has not arrived yet
       await clock.advance(200)
+      expect(light.written.at(-1)).toBe('78 81 01 02 FC')
+      expect(light.disconnects).toBe(1)
       expect(light.connects).toHaveLength(1)
       emit('ble.command', { ...command(0.6), deviceName: null }) // the show no longer saves a device
       await clock.advance(10_000)
