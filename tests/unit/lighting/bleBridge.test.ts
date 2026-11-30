@@ -180,6 +180,29 @@ describe('BleBridge', () => {
     bridge.stop()
   })
 
+  it('powers off a forgotten light and does not reconnect it on a repeated saved command', async () => {
+    const clock = new FakeTimers()
+    const device = new FakeDevice(clock)
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, {
+      requestDevice: () => Promise.resolve(device),
+      getDevices: () => Promise.resolve([device]),
+    }, clock)
+    bridge.start()
+    const cue = { ...command(0.8), deviceName: device.name }
+    emit('ble.command', cue)
+    await clock.advance(200)
+    expect(device.gatt.connected).toBe(true)
+    bridge.forget('key')
+    emit('ble.command', cue)
+    await clock.advance(200)
+    expect(device.written.at(-1)).toBe('78 81 01 02 FC')
+    expect(device.gatt.connected).toBe(false)
+    expect(device.connects).toHaveLength(1)
+    expect(bridge.getSnapshot().lights.key?.hasDevice).toBe(false)
+    bridge.stop()
+  })
+
   it.each(['success', 'failure'])('keeps a replacement light connected after late %s from the old binding', async (outcome) => {
     const clock = new FakeTimers()
     const old = new FakeDevice(clock, 'NW-A', 'a')

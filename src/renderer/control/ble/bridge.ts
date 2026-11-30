@@ -258,14 +258,7 @@ export class BleBridge {
     const retiring = this.retiring.get(device.id)
     if (retiring) await retiring.done
     if (this.stopped || this.lights.get(fixtureId) !== light) return null
-    if (light.device !== null && light.device.id !== device.id) {
-      const previous = light
-      this.removeLight(previous)
-      light = this.light(fixtureId)
-      light.savedName = previous.savedName
-      light.variant = previous.variant
-      light.latest = previous.latest
-    }
+    if (light.device !== null && light.device.id !== device.id) light = this.releaseBinding(light)
     this.bind(light, device)
     return device.name ?? null
   }
@@ -287,15 +280,14 @@ export class BleBridge {
     void this.connect(light)
   }
 
-  /** Drop the device bound to a fixture and disconnect. */
+  /** Power off and drop the device bound to a fixture. */
   forget(fixtureId: string): void {
-    const light = this.lights.get(fixtureId)
-    if (!light) return
-    this.teardown(light, true)
-    light.device = null
+    const previous = this.lights.get(fixtureId)
+    if (!previous) return
+    const light = this.releaseBinding(previous)
+    light.deviceName = previous.savedName ?? previous.deviceName
     light.lookedUp = light.deviceName
-    light.needsReselect = false
-    this.setState(light, 'disconnected', NO_DEVICE)
+    this.notify()
   }
 
   /** Full white for a moment, then back to the cue state. */
@@ -433,6 +425,12 @@ export class BleBridge {
     }
     this.retire(light)
     this.notify()
+  }
+
+  private releaseBinding(previous: Light): Light {
+    const { fixtureId, savedName, variant, latest } = previous
+    this.removeLight(previous)
+    return Object.assign(this.light(fixtureId), { savedName, variant, latest })
   }
 
   private retire(light: Light): void {
