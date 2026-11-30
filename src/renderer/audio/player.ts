@@ -27,6 +27,7 @@ import { probeMedia } from './probe'
 import { StreamRegion } from './region'
 
 const LOAD_TIMEOUT_MS = 15_000
+const DECODE_SAMPLE_RATE = 48_000
 const DECLICK_S = 0.005
 const MAX_PRELOADS = 32
 /** How long a cue that left the standby list stays warm (GO's play adopts it in the meantime). */
@@ -115,10 +116,11 @@ export class AudioPlayer {
       clearTimeout: (h) => window.clearTimeout(h as number),
       onLost: (ctx, reason) => this.onContextLost(ctx, reason),
     })
+    const decoder = new OfflineAudioContext(1, 1, DECODE_SAMPLE_RATE)
     this.buffers = new AudioBufferCache<AudioBuffer>({
       probe: (url) => probeMedia(url, 'audio'),
       fetch: (url, signal) => fetch(url, { signal }),
-      decode: async (data) => (await this.devices.get(null)).ctx.decodeAudioData(data),
+      decode: (data) => decoder.decodeAudioData(data),
       log: opts.log,
       setTimeout: (fn, ms) => window.setTimeout(fn, ms),
       clearTimeout: (h) => window.clearTimeout(h as number),
@@ -201,7 +203,7 @@ export class AudioPlayer {
     voice.nodes = [env, vol, pan, ...(voice.analyser ? [voice.analyser] : [])]
     voice.env = new GainEnvelope(env.gain, () => ctx.currentTime)
 
-    const tryBuffer = this.buffers.has(url) || (!this.buffers.mustStream(url) && fitsPerFile(cue.media?.durationMs ?? null, ctx.sampleRate))
+    const tryBuffer = this.buffers.has(url) || !this.buffers.mustStream(url)
     if (tryBuffer) {
       try {
         await this.startBuffered(voice, ctx, env, url)
@@ -219,7 +221,7 @@ export class AudioPlayer {
   private async startBuffered(voice: Voice, ctx: SinkContext, env: GainNode, url: string): Promise<void> {
     voice.mode = 'buffer'
     voice.bufferUrl = url
-    const buffer = await withTimeout(this.buffers.get(url, voice.id, ctx.sampleRate), LOAD_TIMEOUT_MS, 'Loading the audio file')
+    const buffer = await withTimeout(this.buffers.get(url, voice.id, DECODE_SAMPLE_RATE), LOAD_TIMEOUT_MS, 'Loading the audio file')
     if (this.abandoned(voice)) return
     // Never report `started` into a context that died while the file loaded.
     if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
@@ -277,7 +279,7 @@ export class AudioPlayer {
       await withTimeout(Promise.race([once(el, 'loadedmetadata', voice), failed]), LOAD_TIMEOUT_MS, 'Loading the audio file')
     }
     if (this.abandoned(voice)) return
-    const mediaMs = Number.isFinite(el.duration) ? el.duration * 1000 : (cue.media?.durationMs ?? null)
+    const mediaMs = Number.isFinite(el.duration) ? el.duration * 1000 : null
     const end = regionEndMs(cue.inMs, cue.outMs, mediaMs)
     const seek = (lateMs: number): boolean => {
       const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs, mediaMs })
@@ -296,6 +298,8 @@ export class AudioPlayer {
     const beforePlay = voice.lateMs
     if (!seek(beforePlay)) return
     await withTimeout(Promise.race([el.play(), failed]), LOAD_TIMEOUT_MS, 'Starting the audio file')
+    if (this.abandoned(voice)) return
+    if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
     if (this.abandoned(voice)) return
     // play() also waits for audio data. The envelope is still silent while catching up.
     const lateMs = voice.lateMs
@@ -438,15 +442,15 @@ export class AudioPlayer {
       const holder = `preload:${item.cueId}`
       holders.add(`${item.url}\n${holder}`)
       this.devices.get(cue.outputDeviceId).then(
-        (r) => {
+        () => {
           if (this.disposed || !this.wantedHolders.has(`${item.url}\n${holder}`)) return
-          if (!fitsPerFile(cue.media?.durationMs ?? null, r.ctx.sampleRate) || this.buffers.mustStream(item.url)) return
-          this.buffers.get(item.url, holder, r.ctx.sampleRate).catch((err: unknown) => this.opts.log('info', `preloading ${cue.name}: ${message(err)}`))
+          if (this.buffers.mustStream(item.url)) return
+          this.buffers.get(item.url, holder, DECODE_SAMPLE_RATE).catch((err: unknown) => this.opts.log('info', `preloading ${cue.name}: ${message(err)}`))
         },
         (err: unknown) => this.opts.log('warn', 'warming an audio device failed', err),
       )
       // A warm element too, unless the file will be decoded instead.
-      if (fitsPerFile(cue.media?.durationMs ?? null, 48_000) && !this.buffers.mustStream(item.url)) continue
+      if (fitsPerFile(cue.media?.durationMs ?? null, DECODE_SAMPLE_RATE) && !this.buffers.mustStream(item.url)) continue
       streams.add(item.cueId)
       const warm = this.streams.get(item.cueId)
       if (warm?.url === item.url) continue

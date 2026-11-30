@@ -50,6 +50,22 @@ function harness(initial: Record<string, Behaviour> = {}) {
 const frame = (v: number) => new Uint8Array(512).fill(v)
 
 describe('OutputManager', () => {
+  it('does not send an output test cancelled while its driver was opening', async () => {
+    const h = harness({ out: 'hang' })
+    h.manager.reconcile([artnet('out')])
+    await flush()
+    const cancel = new AbortController()
+    const test = h.manager.test('out', frame(255), cancel.signal)
+    cancel.abort()
+    const attempt = h.hanging[0]!
+    const driver = new FakeDriver(attempt.output, attempt.ctx)
+    attempt.resolve(driver)
+    expect(await test).toEqual({ ok: false, error: 'Panic cancelled the output test.' })
+    expect(driver.frames).toEqual([])
+    expect(await h.manager.test('out', frame(0))).toMatchObject({ ok: true })
+    expect(driver.frames).toEqual([frame(0)])
+  })
+
   it('a failing output backs off exponentially (bounded) and recovers', async () => {
     const h = harness({ bad: 'fail' })
     h.manager.reconcile([artnet('bad')])

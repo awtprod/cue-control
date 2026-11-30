@@ -152,7 +152,7 @@ export class OutputManager {
    * lighting.testOutput: retry a failed output now (no waiting for the backoff), then send `universe`
    * and report the result.
    */
-  async test(outputId: string, universe: Uint8Array): Promise<TestOutputResult> {
+  async test(outputId: string, universe: Uint8Array, signal?: AbortSignal): Promise<TestOutputResult> {
     const entry = this.entries.get(outputId)
     if (entry === undefined || this.disposed) return { ok: false, error: 'There is no such DMX output in the show.' }
     if (entry.state === 'off') return { ok: false, error: 'This output is switched off. Switch it on to test it.' }
@@ -162,6 +162,7 @@ export class OutputManager {
       this.open(entry)
     }
     if (entry.opening) await entry.opening
+    if (signal?.aborted) return { ok: false, error: 'Panic cancelled the output test.' }
     if (!isOpen(entry.state) || entry.driver === null) return { ok: false, error: entry.error ?? 'The output is not ready.' }
     const driver = entry.driver
     if (driver.probe) {

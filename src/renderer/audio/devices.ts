@@ -79,7 +79,6 @@ export class DeviceContexts<C extends ContextLike> {
     } catch (err) {
       if (key === '') throw err
       this.deps.log('warn', `audio output device ${key} could not be opened; playing on the system default`, err)
-      this.unavailable.add(key)
       return { ctx: await this.ctxFor(''), deviceKey: '', fallback: true }
     }
   }
@@ -147,7 +146,9 @@ export class DeviceContexts<C extends ContextLike> {
     o.promise = this.openContext(o)
     this.open.set(key, o)
     o.promise.catch(() => {
-      if (this.open.get(key) === o) this.open.delete(key)
+      if (this.open.get(key) !== o) return
+      this.open.delete(key)
+      if (key !== '') this.unavailable.add(key)
     })
     return o.promise
   }

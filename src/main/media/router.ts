@@ -104,6 +104,15 @@ interface Entry {
 
 const isTerminal = (e: MediaEvent) => e.kind === 'ended' || e.kind === 'stopped' || e.kind === 'error'
 
+function cancelQueuedPlay(queue: Array<{ cmd: MediaCommand }>, instanceId: string): boolean {
+  if (!queue.some(({ cmd }) => cmd.kind === 'play' && cmd.instanceId === instanceId)) return false
+  for (let i = queue.length - 1; i >= 0; i--) {
+    const cmd = queue[i]?.cmd
+    if (cmd && 'instanceId' in cmd && cmd.instanceId === instanceId) queue.splice(i, 1)
+  }
+  return true
+}
+
 export class MediaRouter {
   private readonly entries = new Map<string, Entry>()
   /** instanceId -> window key, for every instance a player is (or is about to be) playing. */
@@ -181,6 +190,7 @@ export class MediaRouter {
       if (cmd.kind === 'stop-all') this.early = []
       if (this.early.length < MAX_QUEUE) this.early.push({ cmd, at: this.deps.clock.now() })
       else if (cmd.kind === 'play') this.failLater(cmd.instanceId, 'The media windows are not open yet')
+      else if (cmd.kind === 'stop' && cancelQueuedPlay(this.early, cmd.instanceId)) this.emitLater({ kind: 'stopped', instanceId: cmd.instanceId })
       return
     }
     switch (cmd.kind) {
@@ -333,6 +343,12 @@ export class MediaRouter {
       return
     }
     if (e.queue.length >= MAX_QUEUE) {
+      if (cmd.kind === 'stop' && cancelQueuedPlay(e.queue, cmd.instanceId)) {
+        e.live.delete(cmd.instanceId)
+        this.live.delete(cmd.instanceId)
+        this.emitLater({ kind: 'stopped', instanceId: cmd.instanceId })
+        return
+      }
       this.deps.log.error(`${e.label} is not ready and its queue is full; refusing ${cmd.kind}`)
       if (cmd.kind === 'play') this.failInstance(e, cmd.instanceId, `The ${e.label} is not ready`)
       return
@@ -537,9 +553,13 @@ export class MediaRouter {
 
   private failLater(instanceId: string, message: string): void {
     this.deps.log.warn(`media error for ${instanceId}: ${message}`)
+    this.emitLater({ kind: 'error', instanceId, message })
+  }
+
+  private emitLater(event: MediaEvent): void {
     const t = this.deps.clock.setTimeout(() => {
       this.deferred.delete(t)
-      this.deps.emit({ kind: 'error', instanceId, message })
+      this.deps.emit(event)
     }, 0)
     this.deferred.add(t)
   }
