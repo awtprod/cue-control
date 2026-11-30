@@ -333,10 +333,6 @@ export class ShowSession {
     this.store.set(this.derive(createHistory(state.show), { filePath: state.filePath, mainDirty: state.dirty, syncError: null }))
   }
 
-  dismissSyncError(): void {
-    this.patch({ syncError: null })
-  }
-
   private setHistory(history: History<Show>, immediate = false): void {
     const s = this.store.get()
     this.store.set(this.derive(history, { filePath: s.filePath, mainDirty: s.mainDirty, syncError: s.syncError }))

@@ -291,7 +291,13 @@ export class Controller {
    * working copy, refuse: acting would run (or save) a show the operator is not looking at.
    */
   async ready(action: string): Promise<boolean> {
-    if (await this.session.flush()) return true
+    const document = this.session.generation
+    const applied = await this.session.flush()
+    if (this.session.generation !== document) {
+      this.error(`${action} was not sent because the show changed.`)
+      return false
+    }
+    if (applied) return true
     this.error(`${action} was not sent: the show on screen has not been applied to the running show. Fix or undo the rejected change shown in the red bar first.`)
     return false
   }
@@ -358,44 +364,41 @@ export class Controller {
   // ---------- file ----------
 
   /** New and Open replace the running show: never in Show mode, and confirm dropping rejected edits. */
-  private guardSwap(what: string, then: () => Promise<void>): void {
+  private async guardSwap(what: string, then: () => Promise<void>): Promise<void> {
     if (!this.editable) {
       this.toast(`Show mode is on: switch to Edit to ${what}.`)
       return
     }
-    if (this.session.store.get().blocked) {
+    const document = this.session.generation
+    const stillCurrent = () => this.editable && this.session.generation === document
+    const applied = await this.session.flush()
+    if (!stillCurrent()) return
+    if (!applied) {
       this.ask({
         title: 'Drop the changes that were not applied?',
         body: 'The running show never accepted your latest changes (see the red bar). They will be lost.',
         confirmLabel: what === 'start a new show' ? 'Start a new show' : 'Open another show',
         danger: true,
-        onConfirm: () => void then(),
+        onConfirm: () => {
+          if (stillCurrent()) void then()
+        },
       })
       return
     }
-    void then()
+    await then()
   }
 
   newShow(): Promise<void> {
-    this.guardSwap('start a new show', () => this.doNewShow())
-    return Promise.resolve()
+    return this.guardSwap('start a new show', () => this.run(this.api.invoke('show.new'), 'Could not start a new show'))
   }
 
   openShow(): Promise<void> {
-    this.guardSwap('open a show', () => this.doOpenShow())
-    return Promise.resolve()
-  }
-
-  private async doNewShow(): Promise<void> {
-    await this.session.fileAction('new', () => this.api.invoke('show.new')).then(
-      () => undefined,
-      (err: unknown) => this.error(`Could not start a new show: ${message(err)}`),
-    )
+    return this.guardSwap('open a show', () => this.doOpenShow())
   }
 
   private async doOpenShow(): Promise<void> {
     try {
-      const r = await this.session.fileAction('open', () => this.api.invoke('show.open'))
+      const r = await this.api.invoke('show.open')
       if (!r.ok && !r.canceled) this.error(`Could not open the show: ${r.error}`)
     } catch (err) {
       this.error(`Could not open the show: ${message(err)}`)

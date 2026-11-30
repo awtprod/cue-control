@@ -96,7 +96,7 @@ describe('a rejected show.replace (blocker 1)', () => {
 })
 
 describe('the controller refuses to act on a show main has not accepted (blocker 1b)', () => {
-  function fakeApi(replace: (show: Show) => ReplaceResult, playhead: EngineStatus['playhead'] = { sceneId: 'scene-preshow', cueId: 'cue-house-music' }) {
+  function fakeApi(replace: (show: Show) => ReplaceResult | Promise<ReplaceResult>, playhead: EngineStatus['playhead'] = { sceneId: 'scene-preshow', cueId: 'cue-house-music' }) {
     const calls: string[] = []
     const status: EngineStatus = { playhead, instances: [], lightMaster: 1, blackout: false, errors: [] }
     const api = {
@@ -165,6 +165,37 @@ describe('the controller refuses to act on a show main has not accepted (blocker
     expect(c.ui.get().focus).toBeNull()
     expect(calls.filter((ch) => ch === 'transport.setPlayhead')).toEqual([])
     expect(c.ui.get().toasts.filter((t) => t.kind === 'error' && /Set standby/.test(t.text))).toEqual([])
+  })
+
+  it('does not dispatch GO, Fire, or Standby after the show changes during a flush', async () => {
+    let finish: (result: ReplaceResult) => void = () => undefined
+    const { api, calls } = fakeApi(() => new Promise((resolve) => { finish = resolve }))
+    const c = new Controller(api, stateOf(demo()))
+    c.connect()
+    await Promise.resolve()
+    c.change(rename('Pending'))
+    const transport = [c.go(), c.fire('cue-house-music'), c.setStandby('cue-bows')]
+    c.session.onShowChanged({ ...stateOf(demo(), '/shows/other.cueshow'), cause: 'open' })
+    finish({ ok: true })
+    await Promise.all(transport)
+    expect(calls.filter((ch) => ['transport.go', 'transport.fire', 'transport.setPlayhead'].includes(ch))).toEqual([])
+    await c.fire('cue-house-music')
+    expect(calls).toContain('transport.fire')
+  })
+
+  it.each(['new', 'open'] as const)('asks before discarding when the final %s flush rejects', async (kind) => {
+    let finish: (result: ReplaceResult) => void = () => undefined
+    const { api, calls } = fakeApi(() => new Promise((resolve) => { finish = resolve }))
+    const c = new Controller(api, stateOf(demo()))
+    c.change(badEnttec)
+    const swapping = kind === 'new' ? c.newShow() : c.openShow()
+    finish({ ok: false, error: 'Invalid output' })
+    await swapping
+    expect(calls).not.toContain(`show.${kind}`)
+    const confirm = c.ui.get().confirm
+    expect(confirm?.title).toBe('Drop the changes that were not applied?')
+    confirm?.onConfirm()
+    expect(calls).toContain(`show.${kind}`)
   })
 
   it('New and Open are refused in Show mode (item 3)', async () => {
