@@ -734,11 +734,11 @@ export class Controller {
     try {
       let ref = await this.api.invoke('media.pick', { kind })
       if (ref !== null) {
-        if (!(await this.session.settled())) return { ok: false }
+        if (!(await this.session.settled())) return { ok: true, ref: null }
         const { filePath } = this.session.store.get()
         if (filePath !== null) {
           const paths = await this.api.invoke('show.mapMediaPaths', { paths: [ref.path], from: null, to: filePath })
-          if (!(await this.session.settled())) return { ok: false }
+          if (!(await this.session.settled())) return { ok: true, ref: null }
           // Keep the picked absolute path if another Save As moved the show during the mapping.
           if (this.session.store.get().filePath === filePath && Object.hasOwn(paths, ref.path)) ref = { ...ref, path: paths[ref.path] as string }
         }

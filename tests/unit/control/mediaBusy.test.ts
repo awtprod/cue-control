@@ -115,6 +115,19 @@ describe('a media action in flight', () => {
     expect(t.media()?.path).toBe('/shows/media/other.ogg')
   })
 
+  it.each([false, true])('adds no cue when Save As blocks the picker (after mapping: %s)', async (afterMapping) => {
+    const t = setup(demo())
+    const settled = vi.spyOn(t.c.session, 'settled').mockResolvedValue(false)
+    if (afterMapping) settled.mockResolvedValueOnce(true)
+    const before = t.c.session.show
+    t.c.addCue('audio')
+    await vi.waitFor(() => expect(t.waiting('media.pick')).toBe(1))
+    t.answer('media.pick', { ...UNKNOWN, path: '/shows/media/other.ogg', durationMs: 4_000 })
+    await vi.waitFor(() => expect(t.c.mediaBusy('add')).toBe(false))
+    expect(t.count('show.mapMediaPaths')).toBe(afterMapping ? 1 : 0)
+    expect(t.c.session.show).toBe(before)
+  })
+
   it('adding a cue with a file: one picker at a time from the add buttons; a light cue still adds', async () => {
     const t = setup(demo())
     t.c.selectScene('scene-preshow')
