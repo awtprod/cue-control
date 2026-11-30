@@ -1,8 +1,7 @@
 // The application menu (DESIGN.md 6). Electron's default menu would offer Reload and DevTools, and a
-// reload drops the operator window's pending edits while cues keep running. File and Edit actions
-// are sent to the control window, which runs them through the same handlers as its buttons (with
-// the same Show-mode and rejected-change rules). Their keyboard shortcuts are handled by the page
-// itself, so the menu shows them without registering them (no double handling).
+// reload drops the operator window's pending edits while cues keep running. File actions and cue
+// edits use the control window's handlers. When a text field has focus, the native text actions
+// stay in that field. Linux and Windows display the page's shortcuts without registering them.
 
 import type { MenuItemConstructorOptions } from 'electron'
 import type { MenuCommand } from '../shared/ipc'
@@ -40,10 +39,10 @@ export function appMenuTemplate(opts: AppMenuOptions): MenuItemConstructorOption
       item('Undo', 'undo', 'CmdOrCtrl+Z'),
       item('Redo', 'redo', mac ? 'CmdOrCtrl+Shift+Z' : 'CmdOrCtrl+Y'),
       { type: 'separator' },
-      { role: 'cut', registerAccelerator: false },
-      { role: 'copy', registerAccelerator: false },
-      { role: 'paste', registerAccelerator: false },
-      { role: 'selectAll', registerAccelerator: false },
+      item('Cut', 'cut', 'CmdOrCtrl+X'),
+      item('Copy', 'copy', 'CmdOrCtrl+C'),
+      item('Paste', 'paste', 'CmdOrCtrl+V'),
+      item('Select All', 'selectAll', 'CmdOrCtrl+A'),
     ],
   })
   if (opts.development) {

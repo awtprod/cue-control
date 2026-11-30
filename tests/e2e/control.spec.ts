@@ -1251,6 +1251,48 @@ test('the application menu: no reload in production, File and Edit run the appâ€
   await expect(page.getByTestId('show-name')).toHaveText('The Lighthouse Keeper (demo)')
 })
 
+test('the Edit menu uses the cue clipboard or system clipboard according to focus', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  const clickEdit = (label: string) => a.evaluate(({ Menu }, name) => {
+    const item = Menu.getApplicationMenu()?.items.find((i) => i.label === 'Edit')?.submenu?.items.find((i) => i.label === name)
+    if (!item) throw new Error(`Edit menu lacks ${name}`)
+    const click = item.click as () => void
+    click.call(item)
+  }, label)
+
+  await row(page, 'Logo').click()
+  await clickEdit('Copy')
+  await clickEdit('Paste')
+  await expect(row(page, 'Logo')).toHaveCount(2)
+  await clickEdit('Cut')
+  await expect(row(page, 'Logo')).toHaveCount(1)
+  await clickEdit('Paste')
+  await expect(row(page, 'Logo')).toHaveCount(2)
+  await clickEdit('Select All')
+  await expect(rows(page).and(page.locator('[aria-selected="true"]'))).toHaveCount(await rows(page).count())
+
+  await row(page, 'Logo').first().click()
+  const name = page.getByTestId('cue-name-input')
+  const text = 'Native clipboard test'
+  await name.fill(text)
+  await name.press('End')
+  await clickEdit('Select All')
+  await expect.poll(() => name.evaluate((el: HTMLInputElement) => [el.selectionStart, el.selectionEnd])).toEqual([0, text.length])
+  await clickEdit('Copy')
+  await expect.poll(() => a.evaluate(async ({ clipboard }, expected) => await clipboard.readText() === expected, text)).toBe(true)
+  await clickEdit('Cut')
+  await expect(name).toHaveValue('')
+  await clickEdit('Paste')
+  await expect(name).toHaveValue(text)
+  await name.press('ControlOrMeta+a')
+  await name.press('ControlOrMeta+x')
+  await expect(name).toHaveValue('')
+  await name.press('ControlOrMeta+v')
+  await expect(name).toHaveValue(text)
+  await expect(rows(page).and(page.locator('[aria-selected="true"]'))).toHaveCount(1)
+})
+
 test('a missing media file is flagged before any GO: row, inspector, scene and standby (item 12)', async () => {
   const showPath = tempDemo()
   rmSync(join(dir as string, 'media', 'tone.ogg'))

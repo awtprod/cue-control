@@ -21,7 +21,7 @@ export interface ShowState {
 }
 
 /** Application menu items that run in the control window, through the same handlers as its buttons. */
-export type MenuCommand = 'new' | 'open' | 'save' | 'saveAs' | 'undo' | 'redo' | 'shortcuts'
+export type MenuCommand = 'new' | 'open' | 'save' | 'saveAs' | 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'selectAll' | 'shortcuts'
 
 /**
  * Why `show.changed` fired: the echo of an accepted `show.replace`, New, Open, a Save that changed
@@ -201,8 +201,8 @@ export const sendPayloadSchemas = {
    * copy holds edits main rejected (they cannot be saved).
    */
   'show.flushed': z.object({ requestId: z.number().int().nonnegative(), unapplied: z.boolean() }),
-  /** Control window -> main: whether it holds edits main has not accepted (pending) or rejected (unapplied). */
-  'show.pending': z.object({ pending: z.boolean(), unapplied: z.boolean() }),
+  /** Control window -> main: outstanding edits and whether native Edit commands belong to a text field. */
+  'show.pending': z.object({ pending: z.boolean(), unapplied: z.boolean(), editingText: z.boolean().default(false) }),
   /** Audio / output windows -> main: answers to `media.command`. */
   'media.event': MediaEventSchema,
   /** Audio window -> main: the answer to one `media.probe`. Unknown values are null. */
