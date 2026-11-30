@@ -152,6 +152,23 @@ export function sameInstances(a: InstanceStatus[], b: InstanceStatus[]): boolean
   })
 }
 
+/**
+ * Equal when a card in the Running panel would look the same: its words, its level (to the three
+ * decimals the card carries) and its time left (to the 0.1 s it prints). Time elapsed is not shown.
+ */
+export function sameCard(a: InstanceStatus, b: InstanceStatus): boolean {
+  const left = (i: InstanceStatus) => (i.remainingMs === null ? null : Math.ceil(Math.max(0, i.remainingMs) / 100))
+  return (
+    a.instanceId === b.instanceId &&
+    a.cueId === b.cueId &&
+    a.type === b.type &&
+    a.name === b.name &&
+    a.state === b.state &&
+    a.level.toFixed(3) === b.level.toFixed(3) &&
+    left(a) === left(b)
+  )
+}
+
 export function createStatusStore() {
   return createStore<StatusState>(indexStatus(null))
 }

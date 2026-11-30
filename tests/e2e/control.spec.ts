@@ -489,6 +489,114 @@ async function installRejectSwitch(a: ElectronApplication): Promise<void> {
 }
 const setReject = (a: ElectronApplication, on: boolean) => a.evaluate((_e, v) => ((globalThis as { __rejectReplace?: boolean }).__rejectReplace = v), on)
 
+test('running cards are drawn again only when what they show changes, and Fade out, Cut and Panic still reach every one', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
+  const show = createShow('Running')
+  const sc = createScene('One')
+  // One dimmer on an output that is switched off: nothing leaves the machine.
+  show.lighting.outputs = [{ id: 'out', name: 'Off', kind: 'artnet', enabled: false, host: '127.0.0.1', universe: 0, interfaceAddress: null }]
+  show.lighting.fixtures = [{ id: 'f1', name: 'Dimmer', kind: 'dmx', outputId: 'out', address: 1, profileId: 'dimmer' }]
+  const look = { f1: { intensity: 0.5, color: null, cctK: null } }
+  const still = { preWaitMs: 0, fadeInMs: 0, fadeOutMs: 0 }
+  const hold = createLightCue({ id: 'hold', number: '1', name: 'Hold', release: { on: 'none' }, look })
+  hold.timing = { ...hold.timing, ...still, durationMs: null }
+  const timed = createLightCue({ id: 'timed', number: '2', name: 'Timed', start: { trigger: 'with-previous' }, release: { on: 'none' }, look })
+  timed.timing = { ...timed.timing, ...still, durationMs: 60_000 }
+  const more = Array.from({ length: 6 }, (_, i) => {
+    const q = createLightCue({ id: `more-${i}`, number: `${i + 3}`, name: `More ${i}`, start: { trigger: 'with-previous' }, release: { on: 'none' }, look })
+    q.timing = { ...q.timing, ...still, durationMs: null }
+    return q
+  })
+  sc.cues = [hold, timed, ...more]
+  show.scenes = [sc]
+  const file = join(dir, 'running.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+  const page = await launch(file)
+
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('running-count')).toHaveText('8 cues')
+  await expect(instance(page, 'hold')).toHaveAttribute('data-state', 'running')
+  await expect(instance(page, 'hold').locator('.inst-num')).toHaveText('1')
+  await expect(instance(page, 'more-5').locator('.inst-num')).toHaveText('8')
+
+  // Over a second of status updates (ten a second): a cue with nothing to count leaves its card
+  // untouched; the one counting down keeps its time left moving.
+  const changes = await page.evaluate(async () => {
+    const count = (id: string) => {
+      const el = document.querySelector(`[data-testid="instance"][data-cue-id="${id}"]`) as Element
+      const seen = { n: 0 }
+      new MutationObserver((list) => (seen.n += list.length)).observe(el, { attributes: true, characterData: true, childList: true, subtree: true })
+      return seen
+    }
+    const hold = count('hold')
+    const timed = count('timed')
+    await new Promise((r) => setTimeout(r, 1_200))
+    return { hold: hold.n, timed: timed.n }
+  })
+  expect(changes.hold).toBe(0)
+  expect(changes.timed).toBeGreaterThan(3)
+
+  // Every card still acts on its own cue, by mouse and by keyboard.
+  await instance(page, 'more-3').getByTestId('instance-stop').click()
+  await expect(instance(page, 'more-3')).toHaveCount(0)
+  await expect(page.getByTestId('running-count')).toHaveText('7 cues')
+  await instance(page, 'hold').getByTestId('instance-release').focus()
+  await page.keyboard.press('Enter')
+  await expect(instance(page, 'hold')).toHaveCount(0)
+  await expect(instance(page, 'timed')).toHaveAttribute('data-state', 'running')
+  await expect(page.getByTestId('running-count')).toHaveText('6 cues')
+  await page.keyboard.press('Shift+Escape')
+  await expect(page.getByTestId('instance')).toHaveCount(0)
+  await expect(page.getByTestId('running-count')).toHaveText('Nothing running')
+})
+
+test('a GO that starts 450 cues at once fills the Running panel a batch at a time, ends with every card, and Panic clears it', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
+  const show = createShow('Many')
+  show.lighting.outputs = [{ id: 'out', name: 'Off', kind: 'artnet', enabled: false, host: '127.0.0.1', universe: 0, interfaceAddress: null }]
+  show.lighting.fixtures = [{ id: 'f1', name: 'Dimmer', kind: 'dmx', outputId: 'out', address: 1, profileId: 'dimmer' }]
+  const sc = createScene('One')
+  sc.cues = Array.from({ length: 450 }, (_, i) => {
+    const q = createLightCue({ id: `q${i}`, number: `${i + 1}`, name: `Look ${i + 1}`, start: { trigger: i === 0 ? 'go' : 'with-previous' }, release: { on: 'none' }, look: { f1: { intensity: 0.5, color: null, cctK: null } } })
+    q.timing = { ...q.timing, preWaitMs: 0, fadeInMs: 0, fadeOutMs: 0, durationMs: null }
+    return q
+  })
+  show.scenes = [sc]
+  const file = join(dir, 'many.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+  const page = await launch(file)
+
+  // Every size the list of cards takes while it fills.
+  await page.evaluate(() => {
+    const list = document.querySelector('[data-testid="instances"]') as Element
+    const sizes: number[] = []
+    ;(window as unknown as { cardCounts: number[] }).cardCounts = sizes
+    new MutationObserver(() => {
+      if (sizes[sizes.length - 1] !== list.childElementCount) sizes.push(list.childElementCount)
+    }).observe(list, { childList: true })
+  })
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Space')
+  // The count is the truth at once; the cards follow.
+  await expect(page.getByTestId('running-count')).toHaveText('450 cues')
+  await expect(page.getByTestId('instance')).toHaveCount(450)
+  const sizes = await page.evaluate(() => (window as unknown as { cardCounts: number[] }).cardCounts)
+  expect(sizes).toEqual([200, 400, 450])
+  // In cue order, each with its own number, the last one reachable by keyboard.
+  expect(await page.getByTestId('instance').evaluateAll((els) => els.map((e) => e.getAttribute('data-cue-id')).join())).toBe(Array.from({ length: 450 }, (_, i) => `q${i}`).join())
+  await expect(instance(page, 'q449').locator('.inst-num')).toHaveText('450')
+  await instance(page, 'q449').getByTestId('instance-stop').focus()
+  await page.keyboard.press('Enter')
+  await expect(instance(page, 'q449')).toHaveCount(0)
+  await expect(page.getByTestId('running-count')).toHaveText('449 cues')
+  await expect(page.getByTestId('instance')).toHaveCount(449)
+
+  await page.keyboard.press('Shift+Escape')
+  await expect(page.getByTestId('running-count')).toHaveText('Nothing running')
+  await expect(page.getByTestId('instance')).toHaveCount(0)
+})
+
 test('a change main rejects pauses GO, fire, standby and Save until it is undone; Fade all still works', async () => {
   const showPath = tempDemo()
   const page = await launch(showPath)
