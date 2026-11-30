@@ -6,7 +6,7 @@ import { copyCues, pasteCues, readClipboard } from '../../../src/renderer/contro
 import { describeEnding, describeNaturalEnd, describeRelease, describeStart, endingShort, isOpenEnded, releaseOptions } from '../../../src/renderer/control/model/describe'
 import * as E from '../../../src/renderer/control/model/edits'
 import { computeEnvelope, dragHandle, endsWithFile, envelopePoints, layoutEnvelope, naturalLiveMs, nudgeHandle } from '../../../src/renderer/control/model/envelope'
-import { formatDb, formatMs, formatRemaining, parseTime } from '../../../src/renderer/control/model/format'
+import { formatDb, formatMs, formatRemaining, formatSecondsField, parseTime } from '../../../src/renderer/control/model/format'
 import { canRedo, canUndo, commit, createHistory, HISTORY_LIMIT, redo, undo } from '../../../src/renderer/control/model/history'
 import { firstFreeAddress, newDmxFixture } from '../../../src/renderer/control/model/setup'
 import { groupSteps, standbyStep, stepInfo } from '../../../src/renderer/control/model/steps'
@@ -31,6 +31,16 @@ describe('format', () => {
     expect(formatDb(-60)).toBe('−∞ dB')
     expect(formatDb(-6)).toBe('−6 dB')
     expect(formatDb(3.5)).toBe('+3.5 dB')
+  })
+
+  it.each([
+    { ms: 119_960, formatted: '1:59.96', rounded: 119_960 },
+    { ms: 119_995, formatted: '2:00', rounded: 120_000 },
+    { ms: 3_599_960, formatted: '59:59.96', rounded: 3_599_960 },
+    { ms: 3_599_995, formatted: '1:00:00', rounded: 3_600_000 },
+  ])('round-trips formatted clock time $formatted', ({ ms, formatted, rounded }) => {
+    expect(formatMs(ms)).toBe(formatted)
+    expect(parseTime(formatSecondsField(ms))).toBe(rounded)
   })
 
   it('parses what operators type', () => {
