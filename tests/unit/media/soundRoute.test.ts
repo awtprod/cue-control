@@ -163,13 +163,28 @@ describe('video sound route', () => {
     expect(tookMs).toBeLessThan(SOUND_OPEN_MS)
   })
 
+  it('uses the default when its resume takes most of the remaining route budget', async () => {
+    nextMode = ['refuses']
+    const { ctx } = await devices.get(null)
+    ctx.resume = () => new Promise<void>((resolve) => {
+      clock.setTimeout(() => {
+        ctx.state = 'running'
+        resolve()
+      }, 600)
+    })
+    nextMode = ['hangs']
+    const { value, tookMs } = await settle(route('usb-1'))
+    expect(value).toEqual({ ctx, problem: null })
+    expect(tookMs).toBe(SOUND_OPEN_MS + 600)
+  })
+
   it('the default stands in only when it runs: with the device opening and the default stuck, the video waits for the route budget', async () => {
     nextMode = ['refuses'] // the default: open, never running
     await devices.get(null)
     nextMode = ['hangs']
     const { value, tookMs } = await settle(route('usb-1'))
     expect(value).toEqual({ ctx: null, problem: NO_SOUND_OUTPUT })
-    expect(tookMs).toBeLessThanOrEqual(SOUND_ROUTE_MS)
+    expect(tookMs).toBe(SOUND_ROUTE_MS)
   })
 
   it('no Web Audio at all: muted, and said', async () => {

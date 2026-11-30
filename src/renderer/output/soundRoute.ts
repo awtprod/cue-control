@@ -57,7 +57,7 @@ export async function soundRoute<C extends ContextLike>(deps: SoundRouteDeps<C>)
     const r = await deps.devices.getRunning(await deviceId, SOUND_RESUME_MS)
     if (r.running) return { ctx: r.ctx, problem: null }
     // Routed anyway: the context is still being resumed, and the sound is back the moment it runs.
-    deps.log('warn', 'no audio output is running for video sound')
+    if (!settled) deps.log('warn', 'no audio output is running for video sound')
     return { ctx: r.ctx, problem: NO_SOUND_OUTPUT }
   }
   /** The show's device is taking too long (still opening): the system default, when it runs. Never an answer otherwise. */
@@ -65,8 +65,8 @@ export async function soundRoute<C extends ContextLike>(deps: SoundRouteDeps<C>)
     if (deviceKey(await deviceId) === '') return never
     await after(SOUND_OPEN_MS)
     try {
-      const d = await deps.devices.getRunning(null, SOUND_RESUME_MS)
-      if (!d.running) return never
+      const d = await deps.devices.getRunning(null, SOUND_ROUTE_MS - SOUND_OPEN_MS)
+      if (settled || !d.running) return never
       deps.log('warn', `the show's audio output was not ready within ${SOUND_OPEN_MS} ms; this video's sound plays on the system default`)
       return { ctx: d.ctx, problem: null }
     } catch {
