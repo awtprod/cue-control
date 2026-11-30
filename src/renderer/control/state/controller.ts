@@ -792,15 +792,18 @@ export class Controller {
     return null
   }
 
-  deleteSelection(): void {
-    const ids = this.selectedIds()
+  deleteSelection(ids = this.selectedIds()): void {
     if (ids.length === 0 || !this.editable) return
+    const deleted = new Set(ids)
+    const replaceSelection = this.selectedIds().some((id) => deleted.has(id))
     const scene = this.scene
     const firstIdx = scene ? scene.cues.findIndex((c) => c.id === ids[0]) : -1
     if (this.edit((s) => E.removeCues(s, ids))) {
-      const after = this.scene?.cues ?? []
-      const next = after[Math.min(Math.max(0, firstIdx), after.length - 1)]?.id ?? null
-      this.ui.set((u) => ({ ...u, selection: next ? [next] : [], focus: next, anchor: next }))
+      if (replaceSelection) {
+        const after = this.scene?.cues ?? []
+        const next = after[Math.min(Math.max(0, firstIdx), after.length - 1)]?.id ?? null
+        this.ui.set((u) => ({ ...u, selection: next ? [next] : [], focus: next, anchor: next }))
+      }
       this.toast(`Deleted ${ids.length === 1 ? 'a cue' : `${ids.length} cues`}. Undo brings ${ids.length === 1 ? 'it' : 'them'} back.`)
     }
   }
@@ -821,14 +824,18 @@ export class Controller {
   }
 
   async copySelection(cut = false): Promise<void> {
+    const selection = this.selectedIds()
+    const generation = this.session.generation
     await this.session.settled()
-    const text = copyCues(this.session.show, this.selectedIds())
+    if (this.session.generation !== generation || (cut && !this.editable)) return
+    const ids = E.inShowOrder(this.session.show, selection)
+    const text = copyCues(this.session.show, ids)
     if (text === null) return
     // In-app clipboard only: the operator window has no system clipboard access (text fields keep
     // their native copy and paste).
     this.clipboard = { text, filePath: this.session.store.get().filePath }
-    if (cut) this.deleteSelection()
-    else this.toast(`Copied ${this.selectedIds().length === 1 ? 'a cue' : `${this.selectedIds().length} cues`}`)
+    if (cut) this.deleteSelection(ids)
+    else this.toast(`Copied ${ids.length === 1 ? 'a cue' : `${ids.length} cues`}`)
   }
 
   async paste(): Promise<void> {

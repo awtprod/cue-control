@@ -179,3 +179,28 @@ describe('Read length again (media.reprobe)', () => {
     expect(t.media()?.durationMs).toBe(5000)
   })
 })
+
+describe('cutting while media paths settle', () => {
+  it.each(['same show', 'reopened show'])('cuts only the original selection in the %s', async (scenario) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    const rebase = deferred<void>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    c.selectScene('scene-preshow')
+    c.select('cue-house-music')
+    const cutting = c.copySelection(true)
+    if (scenario === 'reopened show') c.session.onShowChanged({ ...stateOf(demo()), cause: 'open' })
+    c.select('cue-preshow-wash')
+    rebase.resolve()
+    await cutting
+    expect(E.findCue(c.session.show, 'cue-preshow-wash')).not.toBeNull()
+    expect(c.selectedIds()).toEqual(['cue-preshow-wash'])
+    if (scenario === 'same show') {
+      expect(E.findCue(c.session.show, 'cue-house-music')).toBeNull()
+      await c.paste()
+      expect(c.session.show.scenes[0]?.cues.some((cue) => cue.name === 'House music')).toBe(true)
+    } else {
+      expect(E.findCue(c.session.show, 'cue-house-music')).not.toBeNull()
+    }
+  })
+})
