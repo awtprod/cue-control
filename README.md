@@ -102,6 +102,8 @@ private file modes; the smoke test checks for this. `npm run icons` regenerates 
 `examples/demo.cueshow` is a small three-scene demo with generated test media and a three-page PDF
 script with every cue marked (press **Script** in the top bar).
 
+![The demo in Show mode: the script follows standby (amber), the running cue is green](docs/images/script-pane-show.png)
+
 ### Before you switch a lighting output on
 
 Every DMX output has a **Sending** switch in Setup, and a new output starts with it off: nothing
