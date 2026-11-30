@@ -212,7 +212,6 @@ export const register: SliceRegister = (ctx: MainContext) => {
         return picked.canceled ? null : (picked.filePaths[0] ?? null)
       },
       probe: probeFile,
-      toStored: (abs) => ctx.mediaPaths.toStored(abs),
       log,
     })
   })

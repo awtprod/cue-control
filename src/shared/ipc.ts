@@ -138,6 +138,7 @@ export interface InvokeResults {
   'show.save': SaveResult
   'show.saveAs': SaveResult
   /** null when the dialog was cancelled. */
+  /** A picked file keeps its absolute path until the control window inserts it. */
   'media.pick': MediaRef | null
   'media.reprobe': ReprobeResult
   'transport.go': void

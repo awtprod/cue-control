@@ -3,7 +3,7 @@
 // else. "Read length again" adopts a re-read ref as one undo step, or says why it still failed.
 
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, posix } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { ShowStore } from '../../../src/main/show'
 import * as E from '../../../src/renderer/control/model/edits'
@@ -39,6 +39,14 @@ function setup(show: Show) {
       calls.push({ channel, payload })
       if (channel === 'show.replace') return Promise.resolve(store.replace(payload as Show))
       if (channel === 'transport.status') return Promise.resolve(status)
+      if (channel === 'show.mapMediaPaths') {
+        const { paths, from, to } = payload as { paths: string[]; from: string | null; to: string }
+        return Promise.resolve(Object.fromEntries(paths.map((path) => {
+          const abs = posix.isAbsolute(path) ? path : posix.resolve(posix.dirname(from ?? '/shows/demo.cueshow'), path)
+          const relative = posix.relative(posix.dirname(to), abs)
+          return [path, relative.startsWith('..') ? abs : relative]
+        })))
+      }
       if (channel === 'media.check') return Promise.resolve({ missing: [] })
       if (channel === 'media.pick' || channel === 'media.reprobe') {
         const d = deferred<unknown>()
@@ -82,13 +90,29 @@ describe('a media action in flight', () => {
     expect(t.count('transport.go')).toBe(1)
     expect(t.c.mediaBusy('add')).toBe(false)
 
-    t.answer('media.pick', { path: 'media/other.ogg', kind: 'audio', durationMs: 4000, width: null, height: null })
+    t.answer('media.pick', { path: '/shows/media/other.ogg', kind: 'audio', durationMs: 4000, width: null, height: null })
     await first
     expect(t.c.mediaBusy('cue:cue-house-music')).toBe(false)
     expect(t.media()?.path).toBe('media/other.ogg')
     // Settled: the control works again.
     void t.c.replaceMedia('cue-house-music', 'audio')
     await vi.waitFor(() => expect(t.count('media.pick')).toBe(2))
+  })
+
+  it('keeps the chosen file when Save As moves the show during the pick', async () => {
+    const t = setup(demo())
+    const replace = t.c.replaceMedia('cue-house-music', 'audio')
+    await vi.waitFor(() => expect(t.waiting('media.pick')).toBe(1))
+    t.c.session.onShowChanged({
+      ...stateOf(t.c.session.show),
+      filePath: '/elsewhere/demo.cueshow',
+      cause: 'saveAs',
+      moved: { from: '/shows/demo.cueshow', to: '/elsewhere/demo.cueshow' },
+    })
+    t.answer('media.pick', { ...UNKNOWN, path: '/shows/media/other.ogg', durationMs: 4_000 })
+    await replace
+    expect(t.count('show.mapMediaPaths')).toBe(2)
+    expect(t.media()?.path).toBe('/shows/media/other.ogg')
   })
 
   it('adding a cue with a file: one picker at a time from the add buttons; a light cue still adds', async () => {

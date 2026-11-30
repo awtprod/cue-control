@@ -697,10 +697,18 @@ export class Controller {
 
   /** The native picker through main (media.pick), with its probe. Never throws. */
   private async pick(kind: MediaKind): Promise<{ ok: true; ref: MediaRef | null } | { ok: false }> {
-    // A picked path is stored relative to the show file as it is now: wait for a Save As re-pointing.
-    await this.session.settled()
     try {
-      const ref = await this.api.invoke('media.pick', { kind })
+      let ref = await this.api.invoke('media.pick', { kind })
+      if (ref !== null) {
+        await this.session.settled()
+        const { filePath } = this.session.store.get()
+        if (filePath !== null) {
+          const paths = await this.api.invoke('show.mapMediaPaths', { paths: [ref.path], from: null, to: filePath })
+          await this.session.settled()
+          // Keep the picked absolute path if another Save As moved the show during the mapping.
+          if (this.session.store.get().filePath === filePath && Object.hasOwn(paths, ref.path)) ref = { ...ref, path: paths[ref.path] as string }
+        }
+      }
       if (ref !== null && ref.kind !== 'image' && ref.durationMs === null) {
         this.toast(`Added ${ref.path.split(/[\\/]/).pop() ?? 'the file'}, but its length could not be read: the cue plays to the end of the file and then cuts.`)
       }

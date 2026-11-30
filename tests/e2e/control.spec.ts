@@ -1273,3 +1273,42 @@ test('GO can release the last playing cue after its release rule is edited', asy
   await expect(instance(page, audio.id)).toHaveCount(0)
   await expect(go).toBeDisabled()
 })
+
+test('a file chosen before Save As keeps its path when the probe finishes afterwards', async () => {
+  const page = await launch(tempDemo())
+  const picked = join(dir as string, 'media', 'tone.ogg')
+  const folder = join(dir as string, 'elsewhere')
+  mkdirSync(folder)
+  const target = join(folder, 'during-probe.cueshow')
+  await stubPicker(picked)
+  const a = app as ElectronApplication
+  await a.evaluate(({ BrowserWindow, dialog }, filePath) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
+    const audio = BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().includes('/renderer/audio/'))
+    if (!audio) throw new Error('audio window missing')
+    const wc = audio.webContents
+    const send = wc.send.bind(wc)
+    const probe = globalThis as { releaseProbe?: () => void }
+    wc.send = (channel, ...args) => {
+      if (channel !== 'media.probe') {
+        send(channel, ...args)
+        return
+      }
+      probe.releaseProbe = () => {
+        wc.send = send
+        send(channel, ...args)
+      }
+    }
+  }, target)
+  await page.getByTestId('add-audio').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { releaseProbe?: () => void }).releaseProbe)).toBe('function')
+  await page.keyboard.press('ControlOrMeta+Shift+s')
+  await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  await a.evaluate(() => (globalThis as { releaseProbe?: () => void }).releaseProbe?.())
+  await expect(page.getByTestId('media-busy')).toHaveCount(0)
+  await expect(page.getByTestId('unsaved')).toBeVisible()
+  await page.getByTestId('save').click()
+  await expect(page.getByTestId('unsaved')).toHaveCount(0)
+  const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
+  expect(saved.scenes[0]?.cues.find((cue) => cue.name === 'tone')?.media?.path).toBe(picked)
+})
