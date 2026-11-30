@@ -9,7 +9,7 @@
 // - On `devicechange` the output list is read again: a context whose device disappeared is closed
 //   and reported lost (the player fails what was playing on it, so nothing claims to play into a
 //   dead device); a device that came back is opened again on its next cue.
-// - A context that closes or errors on its own is treated the same way.
+// - A context that closes or errors on its own is reported lost. The next cue can reopen its device.
 
 export interface ContextLike {
   readonly state: string
@@ -117,7 +117,7 @@ export class DeviceContexts<C extends ContextLike> {
     }
     for (const o of [...this.open.values()]) {
       if (o.key === '' || list.has(o.key) || o.ctx === null) continue
-      this.lose(o, 'the audio output device was disconnected')
+      this.lose(o, 'the audio output device was disconnected', true)
     }
   }
 
@@ -211,12 +211,12 @@ export class DeviceContexts<C extends ContextLike> {
     }, delay)
   }
 
-  private lose(o: Open<C>, reason: string): void {
+  private lose(o: Open<C>, reason: string, disconnected = false): void {
     if (o.closing) return
     const ctx = o.ctx
     if (this.open.get(o.key) === o) this.open.delete(o.key)
-    if (o.key !== '') this.unavailable.add(o.key)
-    this.deps.log('warn', `${reason} (${o.key || 'system default'}); ${o.key ? 'its cues play on the system default until it is back' : 'reopening it'}`)
+    if (disconnected) this.unavailable.add(o.key)
+    this.deps.log('warn', `${reason} (${o.key || 'system default'}); ${disconnected ? 'its cues play on the system default until it is back' : 'will reopen it for the next cue'}`)
     this.close(o)
     if (ctx !== null) this.deps.onLost(ctx, reason)
   }

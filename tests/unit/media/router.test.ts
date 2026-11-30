@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAudioCue, createShow, createVideoCue } from '../../../src/shared/defaults'
 import type { MediaCommand, MediaEvent } from '../../../src/shared/engine'
 import type { AudioCue, MediaRef, Show, VideoCue } from '../../../src/shared/schema'
@@ -264,6 +264,47 @@ describe('media router: player events (item 7)', () => {
 })
 
 describe('media router: loading, crashes and recovery', () => {
+  it.each(['placement', 'load timeout'])('gives a replacement its own hang watchdog after %s', (cause) => {
+    router.start()
+    const key = outputKey('o1')
+    const first = win(key)
+    if (cause === 'load timeout') clock.advance(LOAD_TIMEOUT_MS - 50)
+    first.events.unresponsive()
+    if (cause === 'placement') {
+      show = { ...show, videoOutputs: [{ ...show.videoOutputs[0]!, displayId: 2, fullscreen: true }, show.videoOutputs[1]!] }
+      router.reconcile()
+    } else {
+      clock.advance(50 + RECREATE_BASE_MS)
+    }
+    const replaced = win(key)
+    expect(first.closed).toBe(true)
+    expect(replaced).not.toBe(first)
+    replaced.events.ready()
+    replaced.events.unresponsive()
+    clock.advance(UNRESPONSIVE_LIMIT_MS)
+    expect(replaced.closed).toBe(true)
+  })
+
+  it.each([
+    { kind: 'stop', instanceId: 'loop' },
+    { kind: 'fade-out', instanceId: 'loop', fadeOutMs: 1000, curve: 'linear' },
+    { kind: 'stop-all' },
+  ] satisfies MediaCommand[])('closes an unreachable player when $kind fails', (command) => {
+    router.start()
+    readyAll()
+    router.handle(play(createAudioCue({ ...audioCue, loop: true }), 'loop'))
+    const player = win(AUDIO_KEY)
+    vi.spyOn(player, 'send').mockImplementation(() => { throw new Error('IPC failed') })
+    router.handle(command)
+    clock.advance(0)
+    expect(player.closed).toBe(true)
+    expect(router.liveIn(AUDIO_KEY)).toEqual([])
+    if (command.kind !== 'stop-all') expect(events).toMatchObject([{ kind: 'error', instanceId: 'loop' }])
+    clock.advance(RECREATE_BASE_MS)
+    expect(win(AUDIO_KEY)).not.toBe(player)
+    expect(win(outputKey('o1')).closed).toBe(false)
+  })
+
   it('item 8: a window unresponsive past the limit fails its cues and is recreated like a crash', () => {
     router.start()
     readyAll()

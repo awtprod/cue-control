@@ -231,6 +231,16 @@ describe('device contexts', () => {
     expect((await devices.get(null)).ctx).not.toBe(second)
   })
 
+  it.each(['closed', 'error'])('reopens a named output after its context is %s', async (failure) => {
+    const first = (await devices.get('usb-1')).ctx
+    if (failure === 'closed') first.set('closed')
+    else first.fire('error')
+    const next = await devices.get('usb-1')
+    expect(next).toMatchObject({ deviceKey: 'usb-1', fallback: false })
+    expect(next.ctx).not.toBe(first)
+    expect(lost.map(([ctx]) => ctx)).toEqual([first])
+  })
+
   it('ensureRunning is bounded and false for a dead context', async () => {
     const { ctx } = await devices.get(null)
     ctx.resumeWorks = false

@@ -42,6 +42,16 @@ describe('probe queue', () => {
     expect(sent).toHaveLength(1)
   })
 
+  it('gives the renderer a full response window after it becomes ready late', async () => {
+    const pending = q.probe('u', 'audio')
+    clock.advance(PROBE_ATTEMPT_MS * PROBE_ATTEMPTS - 500)
+    q.ready(send)
+    clock.advance(7_000)
+    expect(sent).toHaveLength(1)
+    answer(sent[0])
+    await expect(pending).resolves.toMatchObject({ durationMs: 3007 })
+  })
+
   it('resends what a lost window never answered, once the next one is ready (and not before)', async () => {
     q.ready(send)
     const p = q.probe('u', 'audio')

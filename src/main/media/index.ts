@@ -174,7 +174,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
     }
     return {
       send(cmd: RendererMediaCommand) {
-        if (!contents.isDestroyed()) ctx.ipc.send(contents, 'media.command', cmd)
+        if (contents.isDestroyed()) throw new Error('The player window no longer has a renderer')
+        ctx.ipc.send(contents, 'media.command', cmd)
       },
       probe(req) {
         if (!contents.isDestroyed()) ctx.ipc.send(contents, 'media.probe', req)
