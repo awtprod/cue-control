@@ -97,6 +97,29 @@ const command = (intensity: number): BleCommand => ({
 })
 
 describe('BleBridge', () => {
+  it('rejects a light already owned by another fixture and accepts a distinct light', async () => {
+    const clock = new FakeTimers()
+    const first = new FakeDevice(clock, 'NW-RGB660', 'a')
+    const second = new FakeDevice(clock, 'NW-RGB660', 'b')
+    let picked = first
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(picked) }, clock)
+    bridge.start()
+    emit('ble.command', command(0.5))
+    emit('ble.command', { ...command(0.8), fixtureId: 'fill' })
+    await bridge.choose('key')
+    await clock.advance(200)
+    await expect(bridge.choose('fill')).rejects.toThrow(/already assigned to fixture.*key/)
+    expect(bridge.getSnapshot().lights.fill?.hasDevice).toBe(false)
+    expect(first.gatt.connected).toBe(true)
+    picked = second
+    expect(await bridge.choose('fill')).toBe(second.name)
+    await clock.advance(200)
+    expect(first.connects).toHaveLength(1)
+    expect(second.connects).toHaveLength(1)
+    bridge.stop()
+  })
+
   it('sends power-off before releasing a removed light and drops waiting colour frames', async () => {
     const clock = new FakeTimers()
     const device = new FakeDevice(clock)
@@ -119,16 +142,19 @@ describe('BleBridge', () => {
     const clock = new FakeTimers()
     const old = new FakeDevice(clock, 'NW-RGB660', 'a')
     const replacement = new FakeDevice(clock, 'NW-RGB480', 'b')
+    let picked = old
     const { api, emit } = fakeApi()
     const bridge = new BleBridge(api, {
-      requestDevice: () => Promise.resolve(old),
-      getDevices: () => Promise.resolve([old, replacement]),
+      requestDevice: () => Promise.resolve(picked),
     }, clock)
     bridge.start()
     emit('ble.command', { ...command(0.5), deviceName: old.name })
+    await bridge.reselect('key')
     await clock.advance(200)
     const prior = old.written.length
     emit('ble.command', { ...command(0.8), deviceName: replacement.name })
+    picked = replacement
+    await bridge.reselect('key')
     await clock.advance(200)
     expect(old.written.slice(prior)).toEqual(['78 81 01 02 FC'])
     expect(old.gatt.connected).toBe(false)
@@ -167,14 +193,16 @@ describe('BleBridge', () => {
     const { api, emit } = fakeApi()
     const bridge = new BleBridge(api, {
       requestDevice: () => Promise.resolve(device),
-      getDevices: () => Promise.resolve([device]),
     }, clock)
     bridge.start()
     emit('ble.command', { ...command(0.5), deviceName: device.name })
+    await bridge.reselect('key')
     await clock.advance(0)
     emit('ble.command', { ...command(0), retired: true })
     emit('ble.command', { ...command(0.6), fixtureId: 'next', deviceName: device.name })
+    const reselected = bridge.reselect('next')
     await clock.advance(200)
+    expect(await reselected).toBe(device.name)
     expect(device.written).toEqual(['78 81 01 01 FB', '78 81 01 02 FC', '78 81 01 01 FB', '78 87 05 3C 20 32 00 00 92'])
     expect(device.gatt.connected).toBe(true)
     bridge.stop()
@@ -186,11 +214,11 @@ describe('BleBridge', () => {
     const { api, emit } = fakeApi()
     const bridge = new BleBridge(api, {
       requestDevice: () => Promise.resolve(device),
-      getDevices: () => Promise.resolve([device]),
     }, clock)
     bridge.start()
     const cue = { ...command(0.8), deviceName: device.name }
     emit('ble.command', cue)
+    await bridge.reselect('key')
     await clock.advance(200)
     expect(device.gatt.connected).toBe(true)
     bridge.forget('key')
@@ -356,16 +384,17 @@ describe('BleBridge', () => {
     bridge.stop()
   })
 
-  it('a fixture with a saved device that cannot be restored says it needs re-selecting, and re-select picks it by name in one click', async () => {
+  it('a saved name filters the scan and waits for the operator to confirm the device', async () => {
     const clock = new FakeTimers()
     const device = new FakeDevice(clock)
     let requested: unknown = null
+    let confirm: (() => void) | undefined
     const bluetooth: BluetoothLike = {
       requestDevice: (opts) => {
         requested = opts
-        return new Promise((resolve) => setTimeout(() => resolve(device), 0))
+        return new Promise((resolve) => { confirm = () => resolve(device) })
       },
-    } // no getDevices(): Electron 45 cannot restore a grant after a reload
+    }
     const { api, sent, emit, states } = fakeApi()
     const bridge = new BleBridge(api, bluetooth, clock)
     bridge.start()
@@ -379,17 +408,19 @@ describe('BleBridge', () => {
 
     const chosen = bridge.reselect('key')
     expect(requested).toEqual({ filters: [{ name: 'NW-RGB660' }], optionalServices: [NEEWER_SERVICE_UUID] })
-    emit('ble.devices', { requestId: 3, devices: [{ deviceId: 'other', deviceName: 'NW-RGB480' }, { deviceId: 'mine', deviceName: 'NW-RGB660' }], done: false })
-    expect(sent.at(-1)).toEqual({ channel: 'ble.chooseDevice', payload: { requestId: 3, deviceId: 'mine' } }) // preselected, no second click
-    emit('ble.devices', { requestId: 3, devices: [{ deviceId: 'mine', deviceName: 'NW-RGB660' }], done: false })
-    expect(sent.filter((s) => s.channel === 'ble.chooseDevice')).toHaveLength(1) // picked once
+    emit('ble.devices', { requestId: 3, devices: [{ deviceId: 'other', deviceName: 'NW-RGB660' }, { deviceId: 'mine', deviceName: 'NW-RGB660' }], done: false })
+    expect(bridge.getSnapshot().chooser?.devices).toHaveLength(2)
+    expect(sent.filter((s) => s.channel === 'ble.chooseDevice')).toHaveLength(0)
+    bridge.pick('mine')
+    expect(sent.at(-1)).toEqual({ channel: 'ble.chooseDevice', payload: { requestId: 3, deviceId: 'mine' } })
+    confirm?.()
     expect(await chosen).toBe('NW-RGB660')
     await clock.advance(200)
     expect(bridge.getSnapshot().lights['key']).toMatchObject({ needsReselect: false, connection: 'connected' })
     bridge.stop()
   })
 
-  it('with getDevices() the saved light reconnects without a click', async () => {
+  it('an existing browser grant does not identify a light saved by name alone', async () => {
     const clock = new FakeTimers()
     const device = new FakeDevice(clock)
     const bluetooth: BluetoothLike = { requestDevice: () => Promise.reject(new Error('no gesture')), getDevices: () => Promise.resolve([device]) }
@@ -398,8 +429,8 @@ describe('BleBridge', () => {
     bridge.start()
     emit('ble.command', { ...command(0.5), deviceName: 'NW-RGB660' })
     await clock.advance(200)
-    expect(bridge.getSnapshot().lights['key']).toMatchObject({ needsReselect: false, connection: 'connected' })
-    expect(device.written[0]).toBe('78 81 01 01 FB')
+    expect(bridge.getSnapshot().lights['key']).toMatchObject({ needsReselect: true, connection: 'disconnected' })
+    expect(device.written).toHaveLength(0)
     bridge.stop()
   })
 

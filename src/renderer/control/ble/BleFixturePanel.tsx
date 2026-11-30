@@ -105,11 +105,7 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
           {chooser !== null ? (
             <div className="ble-panel__chooser" role="dialog" aria-label="Choose a Bluetooth device">
               <p className="ble-panel__chooser-title">
-                {chooser.preselect !== null
-                  ? `Looking for ${chooser.preselect}…`
-                  : chooser.devices.length === 0
-                    ? 'Scanning for lights…'
-                    : 'Choose the light'}
+                {chooser.devices.length > 0 ? 'Choose the light' : chooser.preselect !== null ? `Looking for ${chooser.preselect}…` : 'Scanning for lights…'}
               </p>
               <ul className="ble-panel__devices">
                 {chooser.devices.map((d) => (
@@ -126,6 +122,7 @@ export function BleFixturePanel({ fixtureId, onDeviceChosen }: BleFixturePanelPr
                       onClick={() => bridge?.pick(d.deviceId)}
                     >
                       {d.deviceName}
+                      {chooser.devices.some((other) => other !== d && other.deviceName === d.deviceName) && ` (${d.deviceId.slice(-8)})`}
                     </button>
                   </li>
                 ))}

@@ -52,7 +52,7 @@ export interface ChooserView {
   fixtureId: string
   requestId: number | null
   devices: Array<{ deviceId: string; deviceName: string; neewer: boolean }>
-  /** Re-select: the saved device name, picked automatically as soon as the scan finds it. */
+  /** Re-select: the saved device name used to filter the scan. */
   preselect: string | null
 }
 
@@ -118,7 +118,6 @@ export class BleBridge {
   private readonly retiring = new Map<string, { light: Light; bytes: Uint8Array; done: Promise<void>; finish: () => void }>()
   private chooser: ChooserView | null = null
   /** The request id already answered by a re-select auto-pick (so it is answered once). */
-  private autoPicked: number | null = null
   private snapshot: BridgeSnapshot
   private readonly listeners = new Set<() => void>()
   private unsubscribe: Array<() => void> = []
@@ -207,9 +206,8 @@ export class BleBridge {
   }
 
   /**
-   * One-click re-select of the fixture's saved device after a reload or restart: the scan only
-   * looks for that name and the first match is picked without a second click. Call from a click
-   * handler (user gesture). Falls back to the full chooser when there is no saved name.
+   * Re-select after a reload or restart: filter by the saved name and let the operator pick the unit.
+   * Call from a click handler (user gesture). With no saved name, scan for all devices.
    */
   reselect(fixtureId: string): Promise<string | null> {
     const name = this.lights.get(fixtureId)?.deviceName ?? null
@@ -258,6 +256,11 @@ export class BleBridge {
     const retiring = this.retiring.get(device.id)
     if (retiring) await retiring.done
     if (this.stopped || this.lights.get(fixtureId) !== light) return null
+    const owner = [...this.lights.values()].find((other) => other !== light && other.device?.id === device.id)
+    if (owner) {
+      this.notify()
+      throw new Error(`This Bluetooth light is already assigned to fixture ${owner.fixtureId}.`)
+    }
     if (light.device !== null && light.device.id !== device.id) light = this.releaseBinding(light)
     this.bind(light, device)
     return device.name ?? null
@@ -378,42 +381,20 @@ export class BleBridge {
     }
     light.latest = cmd.state
     if (light.device === null) {
-      void this.lookUpGranted(light)
+      this.promptForSavedDevice(light)
       this.notify()
       return
     }
     if (light.char !== null) this.apply(light)
   }
 
-  /**
-   * The fixture has a saved device but no live one (a reload or restart). Best effort: reacquire a
-   * device granted earlier with the same name without a gesture, where the browser supports
-   * getDevices(). Otherwise, or when nothing matches, say it needs re-selecting.
-   */
-  private async lookUpGranted(light: Light): Promise<void> {
+  /** A saved name can match multiple physical lights. Ask the operator to confirm the unit. */
+  private promptForSavedDevice(light: Light): void {
     const name = light.deviceName
     if (name === null || light.lookedUp === name) return
     light.lookedUp = name
-    const current = () => this.lights.get(light.fixtureId) === light && light.device === null && !this.stopped && light.deviceName === name
-    const needsReselect = (why: string | null) => {
-      if (!current()) return
-      light.needsReselect = true
-      this.setState(light, 'disconnected', why === null ? needsReselectMessage(name) : `${needsReselectMessage(name)} (${why})`)
-    }
-    if (!this.bluetooth?.getDevices) {
-      needsReselect(null)
-      return
-    }
-    try {
-      const devices = await withTimeout(this.bluetooth.getDevices(), 5_000, this.clock, 'Looking up Bluetooth devices')
-      const match = devices.find((d) => d.name === name)
-      const retiring = match ? this.retiring.get(match.id) : undefined
-      if (retiring) await retiring.done
-      if (match && current()) this.bind(light, match)
-      else needsReselect(null)
-    } catch (err) {
-      needsReselect(message(err))
-    }
+    light.needsReselect = true
+    this.setState(light, 'disconnected', needsReselectMessage(name))
   }
 
   private removeLight(light: Light): void {
@@ -488,11 +469,6 @@ export class BleBridge {
       )
     this.chooser = { fixtureId, requestId: list.requestId, devices, preselect }
     this.notify()
-    const match = preselect === null ? undefined : devices.find((d) => d.deviceName === preselect)
-    if (match && this.autoPicked !== list.requestId) {
-      this.autoPicked = list.requestId
-      this.api.send('ble.chooseDevice', { requestId: list.requestId, deviceId: match.deviceId })
-    }
   }
 
   private bind(light: Light, device: BleDevice): void {

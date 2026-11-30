@@ -203,6 +203,7 @@ export class OutputManager {
     const { log } = this.opts
     let timer: unknown
     let expired = false
+    let openingFault: Error | null = null
     const timeout = new Promise<never>((_, reject) => {
       timer = this.opts.timers.setTimeout(
         () => {
@@ -215,7 +216,10 @@ export class OutputManager {
     let attempt: Promise<DmxDriver>
     try {
       attempt = this.opts.factory(entry.output, {
-        onFault: (err) => this.fault(entry, generation, err),
+        onFault: (err) => {
+          if (entry.generation === generation && entry.state === 'opening') openingFault ??= err
+          else this.fault(entry, generation, err)
+        },
         onSendError: (err) => this.sendHealth(entry, generation, err),
         log: log.child(entry.output.id),
       })
@@ -226,6 +230,10 @@ export class OutputManager {
       if (expired || entry.removed || entry.generation !== generation) {
         this.closeDriver(entry.output.id, driver)
         return
+      }
+      if (openingFault !== null) {
+        this.closeDriver(entry.output.id, driver)
+        throw openingFault
       }
       this.opts.timers.clearTimeout(timer)
       entry.driver = driver

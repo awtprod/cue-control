@@ -586,13 +586,9 @@ first use; Electron's default Info.plist already declares `NSBluetoothAlwaysUsag
 choose, follows `availabilitychanged`, and bounds `requestDevice()` to 70 s; without an adapter
 the panel says "No Bluetooth adapter available on this computer." and does not open a chooser.
 
-Bluetooth after a reload or restart: Electron 45 cannot restore a Web Bluetooth grant without a
-user gesture. Its delegate's `GetPermittedDevices()` is not implemented, and no device-permission
-handler covers Bluetooth. With `WebBluetoothGetDevices`, `getDevices()` can return devices chosen
-earlier in the same run (e.g. after a window reload), which the bridge uses to reconnect without a
-click; nothing survives an app restart. Otherwise a fixture with a saved `deviceName` reports
-"Needs re-selecting" (`LightView.needsReselect`), and the panel offers a one-click Re-select that
-scans for that name only and picks the first match.
+Bluetooth after a reload or restart: a fixture with a saved `deviceName` reports "Needs
+re-selecting" (`LightView.needsReselect`). Re-select scans for that name and asks the operator to
+choose the unit. Lights with identical names show an identifier suffix in the chooser.
 
 Encoding (`src/main/lighting/patch.ts`): values are `round(v * 255)`. A profile without an
 `intensity` channel multiplies intensity into red/green/blue/white/amber. `white` takes
