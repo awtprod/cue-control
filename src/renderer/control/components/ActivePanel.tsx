@@ -1,10 +1,11 @@
 // Everything live right now, each with Fade out and Cut, plus engine errors (dismissible).
 
-import { memo } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import type { EngineError, InstanceStatus } from '../../../shared/engine'
-import { describeInstance, TYPE_LABEL } from '../model/describe'
+import { cueNumbers, describeInstance, TYPE_LABEL } from '../model/describe'
 import { useController, useStatus, useUi } from '../state/hooks'
 import { shallowArrayEqual } from '../state/store'
+import { sameCard } from '../state/ui'
 import { CloseIcon, TypeIcon } from './icons'
 
 const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceStatus; cueNumber: string }) {
@@ -20,7 +21,6 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
       data-instance-id={inst.instanceId}
       data-state={inst.state}
       data-level={inst.level.toFixed(3)}
-      data-elapsed={Math.round(inst.elapsedMs)}
     >
       <div className="inst-head">
         <TypeIcon type={inst.type} size={18} />
@@ -56,9 +56,30 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
       </div>
     </li>
   )
-})
+  // The engine reports every live cue ten times a second; a card is drawn again only when
+  // something it shows has changed.
+}, (a, b) => a.cueNumber === b.cueNumber && sameCard(a.inst, b.inst))
 
 const errorKey = (e: EngineError) => `${e.instanceId}@${e.atMs}`
+
+/** Cards added to the panel in one go. More than this many new cues arrive a batch at a time. */
+const CARD_BATCH = 200
+
+/** Keep mounted cards in order, admitting at most one batch of new instance IDs per render. */
+function useBatchedInstances(instances: InstanceStatus[]): InstanceStatus[] {
+  const [drawn, setDrawn] = useState<Set<string>>(() => new Set())
+  let added = 0
+  const visible = instances.filter((i) => {
+    if (drawn.has(i.instanceId)) return true
+    return ++added <= CARD_BATCH
+  })
+  useEffect(() => {
+    if (added === 0 && visible.length === drawn.size) return
+    const timer = setTimeout(() => setDrawn(new Set(visible.map((i) => i.instanceId))), 0)
+    return () => clearTimeout(timer)
+  }, [added, visible, drawn])
+  return visible
+}
 
 export function ActivePanel() {
   const c = useController()
@@ -67,10 +88,9 @@ export function ActivePanel() {
   const dismissed = useUi((u) => u.dismissedErrors, shallowArrayEqual)
   const visibleErrors = errors.filter((e) => !dismissed.includes(errorKey(e)))
   const show = c.session.show
-  const numberOf = (cueId: string) => {
-    for (const s of show.scenes) for (const q of s.cues) if (q.id === cueId) return q.number
-    return ''
-  }
+  // One lookup table per show, not a search of the whole show for every running cue on every update.
+  const numbers = useMemo(() => cueNumbers(show), [show])
+  const visible = useBatchedInstances(instances)
   return (
     <section className="active-panel" aria-label="Running cues">
       <div className="panel-head">
@@ -102,8 +122,8 @@ export function ActivePanel() {
           </ul>
         )}
         <ul className="instances" data-testid="instances">
-          {instances.map((i) => (
-            <Instance key={i.instanceId} inst={i} cueNumber={numberOf(i.cueId)} />
+          {visible.map((i) => (
+            <Instance key={i.instanceId} inst={i} cueNumber={numbers.get(i.cueId) ?? ''} />
           ))}
         </ul>
       </div>
