@@ -203,16 +203,19 @@ export class ShowSession {
       if (retryMediaPaths && rebase.running === null) this.runRebase(rebase)
       if (!(await this.settled())) return false
     }
-    if (this.timer !== null) {
-      this.deps.clearTimer(this.timer)
-      this.timer = null
-      this.send()
-    } else if (this.hasUnsent() && this.inFlight.size === 0) {
+    if (this.timer === null && this.hasUnsent() && this.inFlight.size === 0) {
       // Not accepted yet (a rejected edit): try once more.
       this.send()
     }
-    while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight])
-    return this.inSync()
+    while (true) {
+      if (this.timer !== null) {
+        this.deps.clearTimer(this.timer)
+        this.timer = null
+        this.send()
+      }
+      if (this.inFlight.size === 0) return this.inSync()
+      await Promise.allSettled([...this.inFlight])
+    }
   }
 
   /** Run a New / Open / Save action. `show.changed` events during it are treated accordingly. */

@@ -198,6 +198,18 @@ describe('the controller refuses to act on a show main has not accepted (blocker
     expect(calls).toContain(`show.${kind}`)
   })
 
+  it('does not delete a scene from a newly opened copy of the same show', () => {
+    const { api, calls } = fakeApi(() => ({ ok: true }))
+    const c = new Controller(api, stateOf(demo()))
+    c.deleteScene('scene-preshow')
+    const confirmation = c.ui.get().confirm
+    expect(confirmation).not.toBeNull()
+    c.session.onShowChanged({ ...stateOf(demo(), '/shows/copy.cueshow'), cause: 'open' })
+    confirmation?.onConfirm()
+    expect(c.session.show.scenes.some((scene) => scene.id === 'scene-preshow')).toBe(true)
+    expect(calls).not.toContain('show.replace')
+  })
+
   it('New and Open are refused in Show mode (item 3)', async () => {
     const { api, calls } = fakeApi(() => ({ ok: true }))
     const c = new Controller(api, stateOf(demo()))
@@ -215,6 +227,20 @@ describe('the controller refuses to act on a show main has not accepted (blocker
 describe('replies out of order (item 11)', () => {
   beforeEach(() => vi.useFakeTimers())
   afterEach(() => vi.useRealTimers())
+
+  it('flush sends an edit debounced while an earlier replace is in flight', async () => {
+    let finish: (result: ReplaceResult) => void = () => undefined
+    const replace = vi.fn((_show: Show) => Promise.resolve<ReplaceResult>({ ok: true }))
+    replace.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const session = new ShowSession(stateOf(demo()), { replace })
+    session.edit(rename('First'))
+    const flushing = session.flush()
+    session.edit(rename('While waiting'), 'draft')
+    finish({ ok: true })
+    expect(await flushing).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(2)
+    expect(E.findCue(replace.mock.calls[1]![0], 'cue-house-music')?.name).toBe('While waiting')
+  })
 
   it('only the newest answer moves the acknowledged state', async () => {
     const resolvers: Array<(r: ReplaceResult) => void> = []

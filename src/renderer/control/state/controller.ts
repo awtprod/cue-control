@@ -577,6 +577,7 @@ export class Controller {
     if (!this.editable) return
     const scene = this.session.show.scenes.find((s) => s.id === sceneId)
     if (!scene) return
+    const document = this.session.generation
     const n = scene.cues.length
     this.ask({
       title: `Delete scene “${scene.name || 'Untitled scene'}”?`,
@@ -584,6 +585,7 @@ export class Controller {
       confirmLabel: 'Delete scene',
       danger: true,
       onConfirm: () => {
+        if (this.session.generation !== document) return
         const idx = this.session.show.scenes.findIndex((s) => s.id === sceneId)
         if (this.edit((s) => E.deleteScene(s, sceneId))) {
           const scenes = this.session.show.scenes
