@@ -1508,3 +1508,38 @@ test('holding Enter on GO fires only one step after the debounce expires', async
   await page.keyboard.press('Enter')
   await expect(playhead).toContainText('Door chime')
 })
+
+test('following standby clears the prior scene selection before Delete', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'House music').click()
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('scene-title')).toHaveText('Act One')
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Delete')
+  await selectScene(page, 'Pre-show')
+  await expect(row(page, 'House music')).toBeVisible()
+})
+
+test('undoing a scene move clears the selection before Delete', async () => {
+  const page = await launch(tempDemo())
+  await selectScene(page, 'Act One')
+  await row(page, 'Door chime').dragTo(scene(page, 'Curtain call'))
+  await selectScene(page, 'Curtain call')
+  await row(page, 'Door chime').click()
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(row(page, 'Door chime')).toHaveCount(0)
+  await page.keyboard.press('Delete')
+  await selectScene(page, 'Act One')
+  await expect(row(page, 'Door chime')).toBeVisible()
+})
+
+test('the Add Scene shortcut commits the active inspector draft', async () => {
+  const page = await launch(tempDemo())
+  await row(page, 'House music').click()
+  await page.getByTestId('cue-name-input').fill('House music draft')
+  await page.keyboard.press('ControlOrMeta+Shift+n')
+  await expect(page.getByTestId('scene-title')).not.toHaveText('Pre-show')
+  await selectScene(page, 'Pre-show')
+  await expect(row(page, 'House music draft')).toBeVisible()
+})
