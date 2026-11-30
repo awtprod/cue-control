@@ -534,7 +534,9 @@ test('audio: a fade-out arriving mid fade-in falls from the level reached, never
   await control.evaluate((i) => window.cue.invoke('transport.release', { instanceId: i }), id)
   const samples = (await traced).filter((x) => x.now !== null) as Array<{ at: number; now: number }>
   const fadeOutAt = (await hooks(audio, (h) => h.commands())).find((c) => c.kind === 'fade-out' && c.instanceId === id)?.at as number
-  const before = samples.filter((x) => x.at < fadeOutAt && x.at > fadeOutAt - 15).map((x) => x.now)
+  // The hidden audio window can sample about every 25 ms on macOS CI.
+  const before = samples.filter((x) => x.at < fadeOutAt && x.at > fadeOutAt - 50).map((x) => x.now)
+  expect(before.length, 'samples just before the fade-out').toBeGreaterThan(0)
   const reached = Math.max(...before)
   const after = samples.filter((x) => x.at >= fadeOutAt)
   console.log(`mid fade-in release: reached ${reached.toFixed(4)}; after ${after.slice(0, 40).map((x) => `${(x.at - fadeOutAt).toFixed(0)}:${x.now.toFixed(4)}`).join(' ')}`)
