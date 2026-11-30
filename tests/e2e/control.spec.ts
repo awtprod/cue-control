@@ -1323,3 +1323,39 @@ test('the Show mode shortcut commits the active inspector draft', async () => {
   await page.keyboard.press('ControlOrMeta+Shift+l')
   await expect(page.getByTestId('cue-name-input')).toHaveValue('House music draft')
 })
+
+test('an audio pick adds the cue at the original selection after changing scenes', async () => {
+  const page = await launch(tempDemo())
+  const a = app as ElectronApplication
+  await a.evaluate(({ dialog }) => {
+    dialog.showOpenDialog = () => new Promise((resolve) => {
+      const picker = globalThis as { answerPick?: (path: string) => void }
+      picker.answerPick = (path) => resolve({ canceled: false, filePaths: [path] })
+    })
+  })
+  await row(page, 'House music').click()
+  await page.getByTestId('add-audio').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { answerPick?: unknown }).answerPick)).toBe('function')
+  await selectScene(page, 'Act One')
+  await a.evaluate((_electron, file) => (globalThis as { answerPick?: (path: string) => void }).answerPick?.(file), join(dir as string, 'media', 'tone.ogg'))
+  await expect(page.getByTestId('media-busy')).toHaveCount(0)
+  await expect(row(page, 'tone')).toHaveCount(0)
+  await selectScene(page, 'Pre-show')
+  await expect(rows(page).nth(1).getByTestId('cue-name')).toHaveText('tone')
+})
+
+test('holding Enter on GO fires only one step after the debounce expires', async () => {
+  const page = await launch(tempDemo())
+  const playhead = page.getByTestId('playhead')
+  await page.getByTestId('go').focus()
+  await page.keyboard.down('Enter')
+  await expect(playhead).toContainText('Opening clip')
+  await page.waitForTimeout(350)
+  await page.keyboard.down('Enter')
+  await page.keyboard.up('Enter')
+  await page.waitForTimeout(350)
+  await expect(playhead).toContainText('Opening clip')
+  await page.getByTestId('go').focus()
+  await page.keyboard.press('Enter')
+  await expect(playhead).toContainText('Door chime')
+})

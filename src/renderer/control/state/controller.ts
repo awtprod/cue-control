@@ -638,20 +638,26 @@ export class Controller {
       this.toast('Show mode is on: switch to Edit to change the show.')
       return
     }
-    if (!this.scene) {
+    const scene = this.scene
+    if (!scene) {
       this.toast('Add a scene first.')
       return
     }
+    const lastSelected = this.selectedIds().at(-1)
+    const afterCueId = scene.cues.some((cue) => cue.id === lastSelected) ? lastSelected : undefined
+    const target = { sceneId: scene.id, afterCueId }
     if (type === 'light') {
-      this.insertCue('light', null)
+      this.insertCue('light', null, target)
       return
     }
+    const generation = this.session.generation
     void this.whileBusy('add', type === 'audio' ? 'add-audio' : 'add-video', async () => {
       const r = await this.pick(mediaKind ?? type)
+      if (this.session.generation !== generation) return
       if (r.ok && r.ref !== null) {
-        this.insertCue(type, r.ref)
+        this.insertCue(type, r.ref, target)
         void this.checkMedia()
-      } else if (!r.ok) this.insertCue(type, null) // the picker failed: still add the cue, the message says why
+      } else if (!r.ok) this.insertCue(type, null, target) // the picker failed: still add the cue, the message says why
     })
   }
 
@@ -678,12 +684,11 @@ export class Controller {
     }
   }
 
-  private insertCue(type: CueType, media: MediaRef | null): void {
-    const scene = this.scene
+  private insertCue(type: CueType, media: MediaRef | null, target: { sceneId: string; afterCueId?: string | undefined }): void {
+    const scene = this.session.show.scenes.find((scene) => scene.id === target.sceneId)
     if (!scene) return
-    const sel = this.selectedIds()
-    const lastSel = sel[sel.length - 1]
-    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) : -1
+    const at = scene.cues.findIndex((cue) => cue.id === target.afterCueId)
+    if (target.afterCueId !== undefined && at < 0) return
     let cue: Cue | null = null
     const ok = this.edit((s) => {
       const r = E.addCue(s, type, { sceneId: scene.id, index: at >= 0 ? at + 1 : scene.cues.length }, media)
@@ -691,7 +696,7 @@ export class Controller {
       return r.show
     })
     const added = cue as Cue | null
-    if (!ok || added === null) return
+    if (!ok || added === null || this.scene?.id !== scene.id) return
     const id = added.id
     this.ui.set((u) => ({ ...u, selection: [id], anchor: id, focus: id }))
   }
