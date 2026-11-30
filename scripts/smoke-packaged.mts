@@ -110,7 +110,7 @@ function run(cmd: string, args: string[], opts: { timeoutMs?: number; env?: Node
       live.delete(child)
       rejectRun(new Error(`${cmd}: ${err.message}`))
     })
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer)
       live.delete(child)
       if (code === 0) resolveRun(out)

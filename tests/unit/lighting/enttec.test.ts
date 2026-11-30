@@ -99,6 +99,18 @@ describe('Enttec DMX USB Pro driver', () => {
     await driver.close()
   })
 
+  it('reports a busy port instead of allowing a live frame to replace the test frame', async () => {
+    const driver = await openEnttec(output, ctx([]), { opener: recordingOpener([], ports) })
+    driver.send(frame(1))
+    const probe = driver.probe?.(frame(2))
+    driver.send(frame(3))
+    await expect(probe).rejects.toThrow('The output is busy sending DMX frames.')
+    await settle()
+    await expect(driver.probe?.(frame(4))).resolves.toMatchObject({ proof: 'port-accepting' })
+    expect([recording()[5], recording()[518 + 5], recording()[2 * 518 + 5]]).toEqual([1, 3, 4])
+    await driver.close()
+  })
+
   it('opens without flow control, rests at DTR=1 RTS=0, and on close drops RTS before DTR', async () => {
     const calls: Call[] = []
     const driver = await openEnttec(output, ctx([]), { opener: recordingOpener(calls, ports) })

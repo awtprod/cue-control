@@ -164,6 +164,7 @@ export async function openEnttec(
     send,
     probe(universe) {
       if (closed) return Promise.reject(new Error('The output is closed'))
+      if (writing) return Promise.reject(new Error('The output is busy sending DMX frames.'))
       return new Promise((resolve, reject) => {
         probes.push({
           after: token,
