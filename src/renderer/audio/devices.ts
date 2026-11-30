@@ -172,6 +172,7 @@ export class DeviceContexts<C extends ContextLike> {
         await this.bounded(ctx.setSinkId(o.key), SINK_TIMEOUT_MS, 'Selecting the audio device')
       }
       if (!(await this.ensureRunning(ctx))) this.deps.log('warn', `the AudioContext for ${o.key || 'the default device'} is not running yet`)
+      if (o.closing || this.disposed || this.open.get(o.key) !== o) throw new Error('The audio output changed while it was opening')
       return ctx
     } catch (err) {
       o.ctx = null

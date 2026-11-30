@@ -71,12 +71,14 @@ beforeEach(() => {
 })
 
 describe('device contexts', () => {
-  it('an obsolete sink failure does not mark a replacement context unavailable', async () => {
-    let rejectSink = (_err: Error) => {}
+  it.each([true, false])('a replaced sink falls back without disabling its replacement (old open succeeds: %s)', async (succeeds) => {
+    let settleSink = () => {}
     const contexts = new DeviceContexts<FakeCtx>({
       create: () => {
         const ctx = new FakeCtx()
-        if (FakeCtx.all.length === 1) ctx.setSinkId = () => new Promise((_resolve, reject) => { rejectSink = reject })
+        if (FakeCtx.all.length === 1) ctx.setSinkId = () => new Promise((resolve, reject) => {
+          settleSink = () => succeeds ? resolve() : reject(new Error('unplugged during selection'))
+        })
         return ctx
       },
       listOutputs: () => Promise.resolve([...present]),
@@ -91,7 +93,7 @@ describe('device contexts', () => {
     present.add('usb-1')
     await contexts.devicesChanged()
     const replacement = await contexts.get('usb-1')
-    rejectSink(new Error('unplugged during selection'))
+    settleSink()
     expect((await obsolete).fallback).toBe(true)
     expect(contexts.isUnavailable('usb-1')).toBe(false)
     expect((await contexts.get('usb-1')).ctx).toBe(replacement.ctx)

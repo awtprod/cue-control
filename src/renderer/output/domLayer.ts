@@ -64,10 +64,8 @@ export function releaseElement(el: HTMLMediaElement): void {
 
 /** Standby cues warmed ahead of GO: a loaded <video> (seeked to its in point) or a decoded image. */
 export class PreloadPool {
-  private videos = new Map<string, { url: string; el: HTMLVideoElement }>()
-  private images = new Map<string, { url: string; img: HTMLImageElement }>()
-  private keepV = new Set<string>()
-  private keepI = new Set<string>()
+  private videos = new Map<string, { url: string; el: HTMLVideoElement; expiresAt: number | null }>()
+  private images = new Map<string, { url: string; img: HTMLImageElement; expiresAt: number | null }>()
   private sweep: number | null = null
 
   /** Keep exactly these cues warm. */
@@ -77,12 +75,14 @@ export class PreloadPool {
     for (const { cueId, url, cue } of items.slice(0, 16)) {
       if (cue.media?.kind === 'image') {
         keepI.add(cueId)
-        if (this.images.get(cueId)?.url === url) continue
+        const old = this.images.get(cueId)
+        if (old?.url === url) continue
+        old?.img.removeAttribute('src')
         const img = new Image()
         img.decoding = 'async'
         img.src = url
         img.decode().catch(() => undefined /* reported when the cue plays */)
-        this.images.set(cueId, { url, img })
+        this.images.set(cueId, { url, img, expiresAt: null })
       } else {
         keepV.add(cueId)
         if (this.videos.get(cueId)?.url === url) continue
@@ -90,31 +90,40 @@ export class PreloadPool {
         if (old) releaseElement(old.el)
         const el = newVideoElement(url)
         el.currentTime = cue.inMs / 1000
-        this.videos.set(cueId, { url, el })
+        this.videos.set(cueId, { url, el, expiresAt: null })
       }
     }
-    this.keepV = keepV
-    this.keepI = keepI
     // GO sends the next step's preload just before the play of the cue it fires: release what left
-    // the standby list after a grace period, so that play adopts its warm element first.
-    if (this.sweep !== null) window.clearTimeout(this.sweep)
-    this.sweep = window.setTimeout(() => {
-      this.sweep = null
-      this.release()
-    }, PRELOAD_GRACE_MS)
+    // the standby list after a grace period. Later updates must not extend an old cue's deadline.
+    const deadline = performance.now() + PRELOAD_GRACE_MS
+    for (const [id, v] of this.videos) v.expiresAt = keepV.has(id) ? null : v.expiresAt ?? deadline
+    for (const [id, i] of this.images) i.expiresAt = keepI.has(id) ? null : i.expiresAt ?? deadline
+    this.release()
   }
 
-  private release(): void {
+  private release(force = false): void {
+    if (this.sweep !== null) window.clearTimeout(this.sweep)
+    const now = performance.now()
+    let next = Infinity
     for (const [id, v] of this.videos) {
-      if (this.keepV.has(id)) continue
+      const expiresAt = v.expiresAt ?? Infinity
+      if (!force && expiresAt > now) {
+        next = Math.min(next, expiresAt)
+        continue
+      }
       releaseElement(v.el)
       this.videos.delete(id)
     }
     for (const [id, i] of this.images) {
-      if (this.keepI.has(id)) continue
+      const expiresAt = i.expiresAt ?? Infinity
+      if (!force && expiresAt > now) {
+        next = Math.min(next, expiresAt)
+        continue
+      }
       i.img.removeAttribute('src')
       this.images.delete(id)
     }
+    this.sweep = next < Infinity ? window.setTimeout(() => this.release(), Math.max(1, next - now)) : null
   }
 
   takeVideo(cueId: string, url: string): HTMLVideoElement | null {
@@ -132,11 +141,7 @@ export class PreloadPool {
   }
 
   clear(): void {
-    if (this.sweep !== null) window.clearTimeout(this.sweep)
-    this.sweep = null
-    this.keepV = new Set()
-    this.keepI = new Set()
-    this.release()
+    this.release(true)
   }
 }
 
