@@ -23,6 +23,8 @@ export interface ContextLike {
 
 export interface DeviceDeps<C extends ContextLike> {
   create(): C
+  /** Retry a newly opened context in the background if its first resume leaves it suspended. */
+  retryInitialResume?: boolean
   /** The ids of the audio outputs present now, or null when they cannot be listed. */
   listOutputs(): Promise<string[] | null>
   log(level: 'info' | 'warn' | 'error', message: string, err?: unknown): void
@@ -188,8 +190,14 @@ export class DeviceContexts<C extends ContextLike> {
         if (typeof ctx.setSinkId !== 'function') throw new Error('this platform cannot choose an audio output device')
         await this.bounded(ctx.setSinkId(o.key), SINK_TIMEOUT_MS, 'Selecting the audio device')
       }
-      if (!(await this.ensureRunning(ctx))) this.deps.log('warn', `the AudioContext for ${o.key || 'the default device'} is not running yet`)
-      if (o.closing || this.disposed || this.open.get(o.key) !== o) throw new Error('The audio output changed while it was opening')
+      await this.ensureRunning(ctx)
+      if (o.closing || this.disposed || this.open.get(o.key) !== o || ctx.state === 'closed') {
+        throw new Error('The audio output changed while it was opening')
+      }
+      if (ctx.state !== 'running') {
+        this.deps.log('warn', `the AudioContext for ${o.key || 'the default device'} is not running yet`)
+        if (this.deps.retryInitialResume) this.onState(o)
+      }
       return ctx
     } catch (err) {
       o.ctx = null

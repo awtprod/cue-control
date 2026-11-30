@@ -110,6 +110,7 @@ export class AudioPlayer {
   constructor(private readonly opts: AudioPlayerOptions) {
     this.devices = new DeviceContexts<SinkContext>({
       create: () => new AudioContext({ latencyHint: 'interactive' }),
+      retryInitialResume: true,
       listOutputs: listAudioOutputs,
       log: opts.log,
       setTimeout: (fn, ms) => window.setTimeout(fn, ms),

@@ -178,6 +178,30 @@ describe('device contexts', () => {
     expect(clock.pending()).toBe(0)
   })
 
+  it('retries an unsuccessful initial resume without a state change', async () => {
+    const ctx = new FakeCtx()
+    ctx.state = 'suspended'
+    ctx.resumeWorks = false
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => ctx,
+      retryInitialResume: true,
+      listOutputs: () => Promise.resolve([]),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: () => undefined,
+    })
+    expect((await contexts.get(null)).ctx).toBe(ctx)
+    expect(ctx.resumes).toBe(1)
+    ctx.resumeWorks = true
+    clock.advance(250)
+    await flush()
+    expect(ctx.resumes).toBe(2)
+    expect(ctx.state).toBe('running')
+    expect(clock.pending()).toBe(0)
+    contexts.dispose()
+  })
+
   it('item 5: a device that disappears is closed and reported lost; its cues use the default until it returns', async () => {
     const usb = (await devices.get('usb-1')).ctx
     present.delete('usb-1')
