@@ -2,7 +2,7 @@ import { createSocket, type Socket } from 'node:dgram'
 import type { networkInterfaces } from 'node:os'
 import { afterEach, describe, expect, it } from 'vitest'
 import { sacnMulticastAddress } from '../../../src/main/lighting/packets'
-import { interfaceBroadcasts, listIpv4Interfaces, needsBroadcast, openArtNet, openSacn } from '../../../src/main/lighting/udp'
+import { interfaceBroadcasts, listIpv4Interfaces, MAX_IN_FLIGHT, needsBroadcast, openArtNet, openSacn } from '../../../src/main/lighting/udp'
 import type { DmxDriver } from '../../../src/main/lighting/driver'
 import { testLogger } from './helpers'
 
@@ -176,6 +176,54 @@ async function settle(): Promise<void> {
 }
 
 describe('UDP send errors are soft', () => {
+  it('reserves capacity for a blackout when ordinary UDP sends are backlogged', async () => {
+    const socket = new FakeSocket()
+    const ctx = { onFault: () => undefined, onSendError: () => undefined, log: testLogger() }
+    const driver = await openArtNet(
+      { id: 'a', name: 'a', kind: 'artnet', enabled: true, host: '127.0.0.1', universe: 0, interfaceAddress: null },
+      ctx,
+      { createSocket: () => socket, interfaces: ifaces },
+    )
+    drivers.push(driver)
+    for (let i = 0; i <= MAX_IN_FLIGHT; i++) driver.send(new Uint8Array(512).fill(255))
+    expect(socket.sent).toHaveLength(MAX_IN_FLIGHT)
+    driver.send(new Uint8Array(512), true)
+    driver.send(new Uint8Array(512), true)
+    expect(socket.sent).toHaveLength(MAX_IN_FLIGHT + 1)
+    expect(socket.sent.at(-1)?.data.at(-1)).toBe(0)
+  })
+
+  it('waits on sACN termination only for a matching universe on the same CID', async () => {
+    const terminations = new Map<number, Promise<void>>()
+    const ctx = { onFault: () => undefined, onSendError: () => undefined, log: testLogger() }
+    const output = { id: 'a', name: 'a', kind: 'sacn', enabled: true, host: '127.0.0.1', universe: 1, priority: 100, interfaceAddress: null } as const
+    const oldSocket = new FakeSocket()
+    const opts = { cid: new Uint8Array(16), sourceName: 't', terminations, interfaces: ifaces }
+    const old = await openSacn(output, ctx, { ...opts, createSocket: () => oldSocket })
+    const send = oldSocket.send.bind(oldSocket)
+    let release: (() => void) | undefined
+    oldSocket.send = (packet, port, address, cb) => {
+      if (release) send(packet, port, address, cb)
+      else release = () => send(packet, port, address, cb)
+    }
+
+    const closing = old.close()
+    let opened = false
+    const replacement = openSacn({ ...output, host: '127.0.0.2' }, ctx, { ...opts, createSocket: () => new FakeSocket() }).then((driver) => {
+      opened = true
+      drivers.push(driver)
+    })
+    const other = await openSacn({ ...output, universe: 2 }, ctx, { ...opts, createSocket: () => new FakeSocket() })
+    drivers.push(other)
+    expect(opened).toBe(false)
+    expect(release).toBeTypeOf('function')
+    release?.()
+    await closing
+    await replacement
+    expect(oldSocket.sent).toHaveLength(3)
+    expect(terminations.size).toBe(0)
+  })
+
   it('ENETUNREACH keeps the socket and sends every frame, health is failing, and it recovers on the first good send', async () => {
     const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
     const sockets: FakeSocket[] = []

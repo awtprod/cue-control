@@ -27,7 +27,7 @@ export function fitsPerFile(durationMs: number | null, sampleRate: number): bool
 
 /** Thrown when a file must be streamed rather than decoded. */
 export class TooBigToBuffer extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly exceedsFileLimit = true) {
     super(message)
     this.name = 'TooBigToBuffer'
   }

@@ -4,7 +4,7 @@
 import type { OpenResult, SaveResult, ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
 import type { Engine } from './engine'
-import type { ShowStore } from './show'
+import type { LoadedShow, ShowStore } from './show'
 
 export type UnsavedAnswer = 'save' | 'discard' | 'cancel'
 /** Answer to "A show is running. Stop it and open <next>?": stop (dropping unsaved changes), save then stop, or cancel. */
@@ -82,25 +82,30 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
     }
   }
 
-  const confirmDiscard = async (detail?: string): Promise<boolean> => {
+  // A successful save reports its destination, so Open can refresh a pre-save snapshot of that file.
+  const askDiscard = async (detail?: string): Promise<boolean | string> => {
     if (!store.isDirty()) return true
     const answer = await dialogs.confirmUnsaved(store.current().name || 'Untitled show', detail)
     if (answer === 'cancel') return false
     if (answer === 'discard') return true
     const saved = await save()
-    return saved.ok
+    return saved.ok ? saved.filePath : false
   }
+  const confirmDiscard = async (detail?: string): Promise<boolean> => Boolean(await askDiscard(detail))
 
   // ---- replacing the current show (New, Open, opens from the OS)
   // A running show (live cues) is never stopped without asking, even when it is saved; one question
   // covers both "running" and "unsaved". Idle shows keep the plain unsaved-changes guard.
   const isRunning = (): boolean => engine.status().instances.length > 0
-  const confirmReplace = async (nextName: string | null): Promise<boolean> => {
-    if (!isRunning()) return confirmDiscard()
+  const confirmReplace = async (nextName: string | null): Promise<boolean | string> => {
+    if (!isRunning()) return askDiscard()
     const unsavedName = store.isDirty() ? store.current().name || 'Untitled show' : null
     const answer = await dialogs.confirmStopRunning({ nextName, unsavedName })
     if (answer === 'cancel') return false
-    if (answer === 'save-and-stop') return (await save()).ok
+    if (answer === 'save-and-stop') {
+      const saved = await save()
+      return saved.ok ? saved.filePath : false
+    }
     return true
   }
 
@@ -111,6 +116,18 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
     } catch (err) {
       return { ok: false as const, canceled: false as const, error: errorMessage(err) }
     }
+  }
+
+  const replace = async (loaded: LoadedShow, confirm: boolean): Promise<OpenResult> => {
+    const decision = confirm ? await confirmReplace(loaded.show.name) : true
+    if (!decision) return { ok: false, canceled: true }
+    if (decision === loaded.filePath) {
+      const saved = await load(loaded.filePath)
+      if (!saved.ok) return saved
+      loaded = saved.loaded
+    }
+    engine.stopAll()
+    return { ok: true, state: store.adopt(loaded) }
   }
 
   return {
@@ -131,16 +148,12 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
       if (path === null) return { ok: false, canceled: true }
       const result = await load(path)
       if (!result.ok) return result
-      if ((wasRunning || isRunning()) && !(await confirmReplace(result.loaded.show.name))) return { ok: false, canceled: true }
-      engine.stopAll()
-      return { ok: true, state: store.adopt(result.loaded) }
+      return replace(result.loaded, wasRunning || isRunning())
     },
     async openPath(path) {
       const result = await load(path)
       if (!result.ok) return result
-      if (!(await confirmReplace(result.loaded.show.name))) return { ok: false, canceled: true }
-      engine.stopAll()
-      return { ok: true, state: store.adopt(result.loaded) }
+      return replace(result.loaded, true)
     },
     isRunning,
     async confirmClose({ unapplied }) {

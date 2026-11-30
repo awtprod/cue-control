@@ -34,12 +34,13 @@ export function preReady(): void {
 }
 
 export function createDriverFactory(cid: () => Promise<Uint8Array>): DriverFactory {
+  const terminations = new Map<number, Promise<void>>()
   return async (output: DmxOutput, ctx: DriverContext) => {
     switch (output.kind) {
       case 'artnet':
         return openArtNet(output, ctx)
       case 'sacn':
-        return openSacn(output, ctx, { cid: await cid(), sourceName: SACN_SOURCE_NAME })
+        return openSacn(output, ctx, { cid: await cid(), sourceName: SACN_SOURCE_NAME, terminations })
       case 'enttec-pro':
         return openEnttec(output, ctx)
     }

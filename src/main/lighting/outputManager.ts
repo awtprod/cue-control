@@ -117,11 +117,11 @@ export class OutputManager {
   }
 
   /** Hand a universe to an output's driver. Frames for outputs that are not ok are dropped. */
-  send(outputId: string, universe: Uint8Array): void {
+  send(outputId: string, universe: Uint8Array, blackout = false): void {
     const entry = this.entries.get(outputId)
     if (entry === undefined || !isOpen(entry.state) || entry.driver === null) return
     try {
-      entry.driver.send(universe)
+      entry.driver.send(universe, blackout)
     } catch (err) {
       this.fault(entry, entry.generation, toError(err))
       return
@@ -201,9 +201,13 @@ export class OutputManager {
     entry.retryAt = null
     const { log } = this.opts
     let timer: unknown
+    let expired = false
     const timeout = new Promise<never>((_, reject) => {
       timer = this.opts.timers.setTimeout(
-        () => reject(new Error(`Opening the output took longer than ${this.openTimeoutMs} ms`)),
+        () => {
+          expired = true
+          reject(new Error(`Opening the output took longer than ${this.openTimeoutMs} ms`))
+        },
         this.openTimeoutMs,
       )
     })
@@ -217,27 +221,22 @@ export class OutputManager {
     } catch (err) {
       attempt = Promise.reject(toError(err))
     }
-    // A driver that arrives after a timeout or a removal is closed, never leaked.
-    void attempt.then(
-      (driver) => {
-        if (entry.removed || entry.generation !== generation || entry.state !== 'opening') this.closeDriver(entry.output.id, driver)
-      },
-      () => undefined, // the race below reports the failure
-    )
-    entry.opening = Promise.race([attempt, timeout])
-      .then(
-        (driver) => {
-          if (entry.removed || entry.generation !== generation) return
-          entry.driver = driver
-          entry.state = 'ok'
-          entry.okSince = this.opts.timers.now()
-          entry.error = null
-        },
-        (err: unknown) => {
-          if (entry.removed || entry.generation !== generation) return
-          this.scheduleRetry(entry, toError(err))
-        },
-      )
+    const opened = attempt.then((driver) => {
+      if (expired || entry.removed || entry.generation !== generation) {
+        this.closeDriver(entry.output.id, driver)
+        return
+      }
+      this.opts.timers.clearTimeout(timer)
+      entry.driver = driver
+      entry.state = 'ok'
+      entry.okSince = this.opts.timers.now()
+      entry.error = null
+    })
+    entry.opening = Promise.race([opened, timeout])
+      .catch((err: unknown) => {
+        if (entry.removed || entry.generation !== generation) return
+        this.scheduleRetry(entry, toError(err))
+      })
       .finally(() => {
         this.opts.timers.clearTimeout(timer)
         if (entry.generation === generation) entry.opening = null
