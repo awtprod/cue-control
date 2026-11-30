@@ -304,6 +304,51 @@ test('Word scripts are converted and shown; unreadable files are refused with a 
   await expect(page.getByTestId('script-error')).toContainText('missing')
 })
 
+test('Save As during Word conversion keeps the originally picked script', async () => {
+  const originalDir = join(dir, 'original')
+  const movedDir = join(dir, 'moved')
+  mkdirSync(originalDir)
+  mkdirSync(movedDir)
+  const original = join(originalDir, 'original.cueshow')
+  const moved = join(movedDir, 'moved.cueshow')
+  const word = join(originalDir, 'script.docx')
+  cpSync(join(scripts, 'lighthouse-keeper.docx'), word)
+  writeFileSync(original, JSON.stringify(createShow('A show with a script')))
+  const page = await launch(original)
+  const a = app as ElectronApplication
+  await nextOpenDialog(word)
+  await a.evaluate(({ dialog, utilityProcess }, destination) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath: destination })
+    const fork = utilityProcess.fork.bind(utilityProcess)
+    utilityProcess.fork = (...args) => {
+      const child = fork(...args)
+      if (args[2]?.serviceName === 'Cue Control Word reader') {
+        utilityProcess.fork = fork
+        const post = child.postMessage.bind(child)
+        const state = globalThis as { deliverScriptBytes?: () => void }
+        child.postMessage = (bytes: unknown, transfer) => {
+          state.deliverScriptBytes = () => post(bytes, transfer)
+        }
+      }
+      return child
+    }
+  }, moved)
+
+  await page.getByTestId('toggle-script').click()
+  await page.getByTestId('script-open-empty').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { deliverScriptBytes?: () => void }).deliverScriptBytes)).toBe('function')
+  await page.getByRole('button', { name: 'Save as…', exact: true }).click()
+  await expect.poll(() => page.evaluate(async () => (await (window as unknown as CueWindow).cue.invoke('show.get')).filePath)).toBe(moved)
+  await a.evaluate(() => (globalThis as { deliverScriptBytes?: () => void }).deliverScriptBytes?.())
+  await expect(page.getByTestId('script-word')).toContainText('Not while I keep the light.')
+
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const saved = () => JSON.parse(readFileSync(moved, 'utf8')) as { script: { path: string } | null }
+  await expect.poll(() => saved().script).toEqual({ path: word })
+  await page.getByTestId('script-reload').click()
+  await expect(page.getByTestId('script-word')).toContainText('Not while I keep the light.')
+})
+
 test('a scanned PDF (JPEG 2000 page image) is drawn', async () => {
   const page = await launch()
   const warnings: string[] = []

@@ -173,7 +173,7 @@ export interface InvokeResults {
   /** stored path -> stored path relative to `to` (unchanged when it cannot be resolved). */
   'show.mapMediaPaths': Record<string, string>
   'media.check': MediaCheckResult
-  /** null when the dialog was cancelled. A file that cannot be read still returns its path, with the reason. */
+  /** null when cancelled. Otherwise includes the absolute picked path and its content or read error. */
   'script.pick': ScriptLoadResult | null
   /** null when the loaded show has no script. */
   'script.load': ScriptLoadResult | null

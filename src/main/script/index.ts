@@ -59,11 +59,10 @@ export const register: SliceRegister = (ctx) => {
     const picked = owner ? await dialog.showOpenDialog(owner, opts) : await dialog.showOpenDialog(opts)
     const abs = picked.canceled ? null : (picked.filePaths[0] ?? null)
     if (abs === null) return null
-    const stored = ctx.mediaPaths.toStored(abs)
     // The operator chose this file just now, so it is read even on a network computer (the show's
     // network review then asks whether to trust that computer for later). Device paths never.
     const blocked = mediaLocation(abs).kind === 'device'
-    const r = await loadScript(stored, blocked ? null : abs, 'Cue Control does not open device paths', deps)
+    const r = await loadScript(abs, blocked ? null : abs, 'Cue Control does not open device paths', deps)
     if (!r.ok) log.warn(`could not read the picked script ${abs}: ${r.error}`)
     return r
   })
