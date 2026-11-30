@@ -74,19 +74,19 @@ export class AudioBufferCache<B extends DecodedAudio> {
   get(url: string, holder: string, sampleRate: number): Promise<B> {
     let entry = this.entries.get(url)
     if (!entry) {
-      const created: Entry<B> = { promise: this.load(url, sampleRate), holders: new Set(), loading: true }
+      const holders = new Set([holder])
+      const created: Entry<B> = { promise: this.load(url, sampleRate, holders), holders, loading: true }
       entry = created
       this.entries.set(url, created)
       created.promise.then(
         () => {
           created.loading = false
-          // Every holder left while it loaded, or the cache was cleared: do not keep it.
-          if (this.entries.get(url) === created ? created.holders.size === 0 : !this.entries.has(url)) this.forget(url)
         },
         (err: unknown) => {
           created.loading = false
           // A failed load is not cached: the next attempt retries (or streams straight away).
-          if (this.entries.get(url) === created) this.forget(url)
+          if (this.entries.get(url) !== created) return
+          this.forget(url)
           if (err instanceof TooBigToBuffer && err.exceedsFileLimit) {
             if (this.streamOnly.size >= MAX_STREAM_ONLY) this.streamOnly.clear()
             this.streamOnly.add(url)
@@ -148,9 +148,13 @@ export class AudioBufferCache<B extends DecodedAudio> {
     )
   }
 
-  private async load(url: string, sampleRate: number): Promise<B> {
+  private async load(url: string, sampleRate: number, holders: Set<string>): Promise<B> {
+    const checkHolders = () => {
+      if (this.entries.get(url)?.holders !== holders || holders.size === 0) throw new Error('Audio load was cancelled')
+    }
     // 1. The file's real length (the stored probe may be stale).
     const probed = await this.deps.probe(url)
+    checkHolders()
     const known = probed.error === null && probed.durationMs !== null ? probed.durationMs : null
     if (known !== null && !fitsPerFile(known, sampleRate)) {
       throw new TooBigToBuffer(`${Math.round(known / 1000)} s of audio would decode past the per-file budget`)
@@ -177,12 +181,14 @@ export class AudioBufferCache<B extends DecodedAudio> {
       this.deps.clearTimeout(timer)
     }
     let buffer: B
+    checkHolders()
     try {
       buffer = await this.deps.decode(data)
     } catch (err) {
       throw new Error(`Audio file could not be decoded: ${message(err)}`, { cause: err })
     }
     // 4. The decoded size, exactly, against the per-file and total budgets.
+    checkHolders()
     const bytes = buffer.length * buffer.numberOfChannels * 4
     if (!this.admit(url, bytes)) throw new TooBigToBuffer(`${Math.round(bytes / 1_048_576)} MiB decoded does not fit the decoded-audio budget`, bytes > this.budget.fileMax)
     return buffer

@@ -62,6 +62,7 @@ export class DeviceContexts<C extends ContextLike> {
   private readonly open = new Map<string, Open<C>>()
   /** Devices that could not be opened or went away: cues for them use the default until they are listed again. */
   private readonly unavailable = new Set<string>()
+  private outputsGeneration = 0
   private disposed = false
 
   constructor(private readonly deps: DeviceDeps<C>) {}
@@ -115,11 +116,12 @@ export class DeviceContexts<C extends ContextLike> {
   /** Re-read the device list: close contexts whose device left, forget devices that came back. */
   async devicesChanged(): Promise<void> {
     if (this.disposed) return
+    const generation = ++this.outputsGeneration
     const present = await this.deps.listOutputs().catch((err: unknown) => {
       this.deps.log('warn', 'could not list audio outputs', err)
       return null
     })
-    if (this.disposed) return
+    if (this.disposed || generation !== this.outputsGeneration) return
     if (present === null) {
       this.unavailable.clear() // cannot tell: let the next cue try its device again
       return
@@ -210,15 +212,11 @@ export class DeviceContexts<C extends ContextLike> {
     const delay = RESUME_BACKOFF_MS[Math.min(o.resumeAttempts, RESUME_BACKOFF_MS.length - 1)] as number
     o.resumeAttempts++
     o.resumeTimer = this.deps.setTimeout(() => {
-      o.resumeTimer = null
       if (o.closing || this.disposed || o.ctx === null) return
-      ctx.resume().then(
-        () => this.onState(o),
-        (err: unknown) => {
-          this.deps.log('warn', `resuming the AudioContext for ${o.key || 'the default device'} failed`, err)
-          this.onState(o)
-        },
-      )
+      void this.ensureRunning(ctx).then(() => {
+        o.resumeTimer = null
+        this.onState(o)
+      })
     }, delay)
   }
 

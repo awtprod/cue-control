@@ -89,6 +89,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
 
   const createWindow = (spec: WindowSpec, events: PlayerWindowEvents): PlayerWindow => {
     const query: Record<string, string> = testHooks ? { testHooks: '1' } : {}
+    let pendingPlacement: Placement | null = spec.kind === 'output' && spec.placement.mode === 'fullscreen' ? spec.placement : null
+    let readyToPlace = spec.kind === 'audio'
     let win: BrowserWindow
     if (spec.kind === 'audio') {
       win = ctx.windows.create(AUDIO_KEY, 'audio', {
@@ -115,7 +117,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
         if (win.isDestroyed()) return
         // Never steal focus from the control window.
         win.showInactive()
-        if (p.mode === 'fullscreen') win.setFullScreen(true)
+        readyToPlace = true
+        applyPlacement()
       })
     }
     win.webContents.setBackgroundThrottling(false)
@@ -143,6 +146,32 @@ export const register: SliceRegister = (ctx: MainContext) => {
     win.on('closed', () => {
       if (!closedByUs && !quitting && controlOpen()) events.gone('was closed')
     })
+    let transitioning = false
+    const applyPlacement = (): void => {
+      if (!readyToPlace || win.isDestroyed() || transitioning || pendingPlacement === null) return
+      const transition = (on: boolean) => {
+        transitioning = true
+        const settled = () => {
+          transitioning = false
+          applyPlacement()
+        }
+        if (on) win.once('enter-full-screen', settled)
+        else win.once('leave-full-screen', settled)
+        win.setFullScreen(on)
+      }
+      if (process.platform === 'darwin' && win.isFullScreen()) {
+        transition(false)
+        return
+      }
+      const placement = pendingPlacement
+      pendingPlacement = null
+      if (win.isFullScreen()) win.setFullScreen(false)
+      win.setBounds(placement.bounds)
+      if (placement.mode === 'fullscreen') {
+        if (process.platform === 'darwin') transition(true)
+        else win.setFullScreen(true)
+      }
+    }
     return {
       send(cmd: RendererMediaCommand) {
         if (!contents.isDestroyed()) ctx.ipc.send(contents, 'media.command', cmd)
@@ -151,15 +180,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
         if (!contents.isDestroyed()) ctx.ipc.send(contents, 'media.probe', req)
       },
       place(placement: Placement) {
-        if (win.isDestroyed()) return
-        if (placement.mode === 'fullscreen') {
-          if (win.isFullScreen()) win.setFullScreen(false)
-          win.setBounds(placement.bounds)
-          win.setFullScreen(true)
-        } else {
-          if (win.isFullScreen()) win.setFullScreen(false)
-          win.setBounds(placement.bounds)
-        }
+        pendingPlacement = placement
+        applyPlacement()
       },
       setTitle(title) {
         if (!win.isDestroyed()) win.setTitle(title)

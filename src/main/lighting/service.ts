@@ -142,7 +142,7 @@ export class LightingService {
   private output(states: Map<string, FixtureState>, nowMs: number, force: boolean, blackout: boolean): void {
     const show = this.show
     this.universes = renderUniverses(this.patch, states)
-    for (const [id, universe] of this.universes) this.deps.manager.send(id, universe)
+    for (const [id, universe] of this.universes) this.deps.manager.send(id, universe, force)
     if (show !== null) {
       try {
         this.deps.ble.update(show, states, blackout)

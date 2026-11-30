@@ -61,7 +61,6 @@ function message(err: unknown): string {
 class Voice {
   state: 'starting' | 'playing' | 'done' = 'starting'
   /** A stop or fade-out arrived before the voice was playing. */
-  cancelled = false
   ctx: SinkContext | null = null
   deviceKey = ''
   fallback = false
@@ -103,6 +102,8 @@ export class AudioPlayer {
   private disposed = false
   private wantedHolders = new Set<string>()
   private wantedStreams = new Set<string>()
+  private readonly holderExpiry = new Map<string, number>()
+  private readonly streamExpiry = new Map<string, number>()
   private preloadSweep: number | null = null
 
   constructor(private readonly opts: AudioPlayerOptions) {
@@ -319,12 +320,9 @@ export class AudioPlayer {
     this.opts.emit({ kind: 'started', instanceId: voice.id, durationMs })
   }
 
-  /** True (and the voice is cleaned up) when it was stopped while still starting. */
+  /** Ignore late startup work after the voice has been released. */
   private abandoned(voice: Voice): boolean {
-    if (this.disposed || voice.state === 'done') return true
-    if (!voice.cancelled) return false
-    this.finish(voice, { kind: 'stopped', instanceId: voice.id })
-    return true
+    return this.disposed || voice.state === 'done'
   }
 
   // ------------------------------------------------------------------ fades and stops
@@ -333,7 +331,7 @@ export class AudioPlayer {
     const voice = this.voices.get(id)
     if (!voice || voice.state === 'done') return
     if (voice.state === 'starting') {
-      voice.cancelled = true // silent so far: it never starts
+      this.finish(voice, { kind: 'stopped', instanceId: id })
       return
     }
     const env = voice.env
@@ -353,10 +351,6 @@ export class AudioPlayer {
   private stop(id: string): void {
     const voice = this.voices.get(id)
     if (!voice || voice.state === 'done') return
-    if (voice.state === 'starting') {
-      voice.cancelled = true
-      return
-    }
     this.finish(voice, { kind: 'stopped', instanceId: id })
   }
 
@@ -440,7 +434,8 @@ export class AudioPlayer {
       holders.add(`${item.url}\n${holder}`)
       this.devices.get(cue.outputDeviceId).then(
         (r) => {
-          if (this.disposed || !fitsPerFile(cue.media?.durationMs ?? null, r.ctx.sampleRate) || this.buffers.mustStream(item.url)) return
+          if (this.disposed || !this.wantedHolders.has(`${item.url}\n${holder}`)) return
+          if (!fitsPerFile(cue.media?.durationMs ?? null, r.ctx.sampleRate) || this.buffers.mustStream(item.url)) return
           this.buffers.get(item.url, holder, r.ctx.sampleRate).catch((err: unknown) => this.opts.log('info', `preloading ${cue.name}: ${message(err)}`))
         },
         (err: unknown) => this.opts.log('warn', 'warming an audio device failed', err),
@@ -455,25 +450,41 @@ export class AudioPlayer {
       el.currentTime = cue.inMs / 1000
       this.streams.set(item.cueId, { url: item.url, el })
     }
-    this.wantedHolders = holders
-    this.wantedStreams = streams
     // GO sends the next step's preload just before the play of the cue it fires, so what drops out
     // of the standby list is released after a grace period: the play adopts it first.
-    if (this.preloadSweep !== null) window.clearTimeout(this.preloadSweep)
-    this.preloadSweep = window.setTimeout(() => {
-      this.preloadSweep = null
-      this.sweepPreloads()
-    }, PRELOAD_GRACE_MS)
+    this.updateExpiry(this.wantedHolders, holders, this.holderExpiry)
+    this.updateExpiry(this.wantedStreams, streams, this.streamExpiry)
+    this.wantedHolders = holders
+    this.wantedStreams = streams
+    this.sweepPreloads()
+  }
+
+  private updateExpiry(previous: Set<string>, wanted: Set<string>, expiry: Map<string, number>): void {
+    const deadline = performance.now() + PRELOAD_GRACE_MS
+    for (const key of previous) if (!wanted.has(key)) expiry.set(key, deadline)
+    for (const key of wanted) expiry.delete(key)
   }
 
   private sweepPreloads(): void {
-    this.buffers.dropHolders((url, h) => h.startsWith('preload:') && !this.wantedHolders.has(`${url}\n${h}`))
-    for (const [cueId, warm] of this.streams) {
-      if (!this.wantedStreams.has(cueId)) {
-        releaseElement(warm.el)
-        this.streams.delete(cueId)
+    if (this.preloadSweep !== null) window.clearTimeout(this.preloadSweep)
+    const now = performance.now()
+    let next = Infinity
+    this.buffers.dropHolders((url, h) => (this.holderExpiry.get(`${url}\n${h}`) ?? Infinity) <= now)
+    for (const [cueId, time] of this.streamExpiry) {
+      if (time > now) {
+        next = Math.min(next, time)
+        continue
       }
+      const warm = this.streams.get(cueId)
+      if (warm) releaseElement(warm.el)
+      this.streams.delete(cueId)
+      this.streamExpiry.delete(cueId)
     }
+    for (const [key, time] of this.holderExpiry) {
+      if (time <= now) this.holderExpiry.delete(key)
+      else next = Math.min(next, time)
+    }
+    this.preloadSweep = next < Infinity ? window.setTimeout(() => this.sweepPreloads(), Math.max(1, next - now)) : null
   }
 
   // ------------------------------------------------------------------ test hooks

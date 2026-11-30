@@ -106,6 +106,18 @@ describe('OutputManager', () => {
     expect(late.frames).toHaveLength(0)
   })
 
+  it('closes a driver that resolves just as its output is removed', async () => {
+    const h = harness({ slow: 'hang' })
+    h.manager.reconcile([artnet('slow')])
+    const attempt = h.hanging[0]!
+    const driver = new FakeDriver(attempt.output, attempt.ctx)
+    attempt.resolve(driver)
+    await Promise.resolve()
+    h.manager.reconcile([])
+    await flush()
+    expect(driver.closed).toBe(1)
+  })
+
   it('reconciles show edits without touching unaffected outputs', async () => {
     const h = harness()
     h.manager.reconcile([artnet('keep'), artnet('edit', '10.0.0.1'), artnet('drop')])
