@@ -1,0 +1,2 @@
+# Generic ESP32-S3 devkit (e.g. ESP32-S3-DevKitC-1) + external W5500 module
+CONFIG_CUE_BOARD_DEVKIT_W5500=y

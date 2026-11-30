@@ -1,0 +1,252 @@
+// The show model (DESIGN.md section 3) as Zod schemas. The inferred output types are the contract.
+//
+// Numeric fields are clamped to their range on load instead of being rejected for being slightly out.
+// Integer fields are rounded. Optional-looking fields that a hand-written file may omit carry defaults,
+// so the *input* type is a little looser than the output type, but the output type is exactly the
+// interfaces in DESIGN.md.
+
+import { z } from 'zod'
+
+export const SHOW_FILE_VERSION = 1 as const
+export const SHOW_FILE_EXTENSION = '.cueshow'
+
+/** Upper bound for any time value in a show: 24 hours. */
+export const MAX_TIME_MS = 86_400_000
+
+const clamp = (v: number, min: number, max: number): number => Math.min(max, Math.max(min, v))
+
+/** A finite number clamped into [min, max]. */
+export const clamped = (min: number, max: number) => z.number().transform((v) => clamp(v, min, max))
+/** A finite number rounded and clamped into [min, max]. */
+export const clampedInt = (min: number, max: number) =>
+  z.number().transform((v) => clamp(Math.round(v), min, max))
+
+const timeMs = clamped(0, MAX_TIME_MS)
+const id = z.string().min(1, 'id must not be empty')
+const nullableColor = z.string().nullable().default(null)
+
+export const CurveSchema = z.enum(['linear', 's-curve', 'ease-in', 'ease-out'])
+export type Curve = z.infer<typeof CurveSchema>
+
+export const ShowSettingsSchema = z.object({
+  goDebounceMs: clamped(0, 5_000).default(250),
+  panicFadeMs: clamped(0, 60_000).default(1_500),
+  audioOutputDeviceId: z.string().nullable().default(null),
+  autoAdvanceScenes: z.boolean().default(true),
+})
+export type ShowSettings = z.infer<typeof ShowSettingsSchema>
+
+export const CueReleaseSchema = z.discriminatedUnion('on', [
+  z.object({ on: z.literal('none') }),
+  z.object({ on: z.literal('next-go') }),
+  z.object({ on: z.literal('replaced') }),
+  z.object({ on: z.literal('scene-change') }),
+  z.object({ on: z.literal('cue-start'), cueId: z.string() }),
+])
+export type CueRelease = z.infer<typeof CueReleaseSchema>
+
+export const CueTriggerSchema = z.enum(['go', 'with-previous', 'after-previous'])
+export type CueTrigger = z.infer<typeof CueTriggerSchema>
+
+export const CueTimingSchema = z.object({
+  preWaitMs: timeMs.default(0),
+  fadeInMs: timeMs.default(0),
+  fadeInCurve: CurveSchema.default('linear'),
+  fadeOutMs: timeMs.default(0),
+  fadeOutCurve: CurveSchema.default('linear'),
+  durationMs: timeMs.nullable().default(null),
+})
+export type CueTiming = z.infer<typeof CueTimingSchema>
+
+export const MediaKindSchema = z.enum(['audio', 'video', 'image'])
+export type MediaKind = z.infer<typeof MediaKindSchema>
+
+export const MediaRefSchema = z.object({
+  path: z.string().min(1, 'media path must not be empty'),
+  kind: MediaKindSchema,
+  durationMs: timeMs.nullable().default(null),
+  width: clampedInt(0, 65_535).nullable().default(null),
+  height: clampedInt(0, 65_535).nullable().default(null),
+})
+export type MediaRef = z.infer<typeof MediaRefSchema>
+
+const cueBaseShape = {
+  id,
+  number: z.string().default(''),
+  name: z.string().default(''),
+  notes: z.string().default(''),
+  color: nullableColor,
+  enabled: z.boolean().default(true),
+  start: z.object({ trigger: CueTriggerSchema }),
+  timing: CueTimingSchema,
+  release: CueReleaseSchema,
+}
+
+export const VOLUME_DB_MIN = -60
+export const VOLUME_DB_MAX = 12
+
+export const AudioCueSchema = z.object({
+  ...cueBaseShape,
+  type: z.literal('audio'),
+  media: MediaRefSchema.nullable(),
+  volumeDb: clamped(VOLUME_DB_MIN, VOLUME_DB_MAX).default(0),
+  pan: clamped(-1, 1).default(0),
+  loop: z.boolean().default(false),
+  inMs: timeMs.default(0),
+  outMs: timeMs.nullable().default(null),
+  outputDeviceId: z.string().nullable().default(null),
+})
+export type AudioCue = z.infer<typeof AudioCueSchema>
+
+export const MAX_VIDEO_LAYER = 99
+
+export const VideoCueSchema = z.object({
+  ...cueBaseShape,
+  type: z.literal('video'),
+  media: MediaRefSchema.nullable(),
+  outputId: z.string(),
+  layer: clampedInt(0, MAX_VIDEO_LAYER).default(0),
+  fit: z.enum(['contain', 'cover', 'stretch']).default('contain'),
+  opacity: clamped(0, 1).default(1),
+  volumeDb: clamped(VOLUME_DB_MIN, VOLUME_DB_MAX).default(0),
+  loop: z.boolean().default(false),
+  inMs: timeMs.default(0),
+  outMs: timeMs.nullable().default(null),
+  holdLastFrame: z.boolean().default(false),
+})
+export type VideoCue = z.infer<typeof VideoCueSchema>
+
+export const RgbSchema = z.object({ r: clamped(0, 1), g: clamped(0, 1), b: clamped(0, 1) })
+export type Rgb = z.infer<typeof RgbSchema>
+
+export const CCT_MIN_K = 1_000
+export const CCT_MAX_K = 20_000
+
+export const LookEntrySchema = z.object({
+  intensity: clamped(0, 1),
+  color: RgbSchema.nullable().default(null),
+  cctK: clamped(CCT_MIN_K, CCT_MAX_K).nullable().default(null),
+})
+export type LookEntry = z.infer<typeof LookEntrySchema>
+
+export const LightCueSchema = z.object({
+  ...cueBaseShape,
+  type: z.literal('light'),
+  look: z.record(z.string(), LookEntrySchema),
+})
+export type LightCue = z.infer<typeof LightCueSchema>
+
+export const CueSchema = z.discriminatedUnion('type', [AudioCueSchema, VideoCueSchema, LightCueSchema])
+export type Cue = z.infer<typeof CueSchema>
+export type CueType = Cue['type']
+/** Fields every cue has, whatever its type. */
+export type CueBase = Pick<AudioCue, keyof typeof cueBaseShape>
+
+export const SceneSchema = z.object({
+  id,
+  name: z.string().default(''),
+  color: nullableColor,
+  notes: z.string().default(''),
+  cues: z.array(CueSchema).default([]),
+})
+export type Scene = z.infer<typeof SceneSchema>
+
+export const VideoOutputSchema = z.object({
+  id,
+  name: z.string().default(''),
+  /** null = a windowed preview on the primary display */
+  displayId: z.number().int().nullable().default(null),
+  fullscreen: z.boolean().default(false),
+})
+export type VideoOutput = z.infer<typeof VideoOutputSchema>
+
+export const ARTNET_MAX_UNIVERSE = 32_767
+export const SACN_MIN_UNIVERSE = 1
+export const SACN_MAX_UNIVERSE = 63_999
+
+export const DmxOutputSchema = z.discriminatedUnion('kind', [
+  z.object({
+    id,
+    name: z.string().default(''),
+    kind: z.literal('artnet'),
+    host: z.string().min(1),
+    /** 15-bit Art-Net port-address */
+    universe: clampedInt(0, ARTNET_MAX_UNIVERSE),
+  }),
+  z.object({
+    id,
+    name: z.string().default(''),
+    kind: z.literal('sacn'),
+    universe: clampedInt(SACN_MIN_UNIVERSE, SACN_MAX_UNIVERSE),
+    /** null = multicast */
+    host: z.string().min(1).nullable().default(null),
+    priority: clampedInt(0, 200).default(100),
+  }),
+  z.object({
+    id,
+    name: z.string().default(''),
+    kind: z.literal('enttec-pro'),
+    portPath: z.string().min(1),
+  }),
+])
+export type DmxOutput = z.infer<typeof DmxOutputSchema>
+
+export const DMX_UNIVERSE_SIZE = 512
+
+export const FixtureSchema = z.discriminatedUnion('kind', [
+  z.object({
+    id,
+    name: z.string().default(''),
+    kind: z.literal('dmx'),
+    outputId: z.string(),
+    address: clampedInt(1, DMX_UNIVERSE_SIZE),
+    profileId: z.string(),
+  }),
+  z.object({
+    id,
+    name: z.string().default(''),
+    kind: z.literal('ble'),
+    driver: z.literal('neewer'),
+    deviceName: z.string().nullable().default(null),
+    variant: z.string().nullable().default(null),
+  }),
+])
+export type Fixture = z.infer<typeof FixtureSchema>
+
+export const ChannelRoleSchema = z.union([
+  z.enum(['intensity', 'red', 'green', 'blue', 'white', 'amber', 'cct']),
+  z.object({ fixed: clampedInt(0, 255) }),
+])
+export type ChannelRole = z.infer<typeof ChannelRoleSchema>
+
+export const FixtureProfileSchema = z.object({
+  id,
+  name: z.string().default(''),
+  channels: z.array(ChannelRoleSchema).min(1).max(DMX_UNIVERSE_SIZE),
+})
+export type FixtureProfile = z.infer<typeof FixtureProfileSchema>
+
+/** The show schema without the cross-reference checks done in load.ts. */
+export const ShowSchema = z.object({
+  version: z.literal(SHOW_FILE_VERSION),
+  id,
+  name: z.string().default(''),
+  settings: ShowSettingsSchema.default({
+    goDebounceMs: 250,
+    panicFadeMs: 1_500,
+    audioOutputDeviceId: null,
+    autoAdvanceScenes: true,
+  }),
+  videoOutputs: z.array(VideoOutputSchema).default([]),
+  lighting: z
+    .object({
+      outputs: z.array(DmxOutputSchema).default([]),
+      fixtures: z.array(FixtureSchema).default([]),
+      customProfiles: z.array(FixtureProfileSchema).default([]),
+    })
+    .default({ outputs: [], fixtures: [], customProfiles: [] }),
+  scenes: z.array(SceneSchema).default([]),
+})
+export type Show = z.infer<typeof ShowSchema>
+/** What a show file or `show.replace` payload may look like before defaults and clamping. */
+export type ShowInput = z.input<typeof ShowSchema>
