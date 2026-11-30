@@ -71,6 +71,33 @@ beforeEach(() => {
 })
 
 describe('device contexts', () => {
+  it('an obsolete sink failure does not mark a replacement context unavailable', async () => {
+    let rejectSink = (_err: Error) => {}
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => {
+        const ctx = new FakeCtx()
+        if (FakeCtx.all.length === 1) ctx.setSinkId = () => new Promise((_resolve, reject) => { rejectSink = reject })
+        return ctx
+      },
+      listOutputs: () => Promise.resolve([...present]),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: () => undefined,
+    })
+    const obsolete = contexts.get('usb-1')
+    present.delete('usb-1')
+    await contexts.devicesChanged()
+    present.add('usb-1')
+    await contexts.devicesChanged()
+    const replacement = await contexts.get('usb-1')
+    rejectSink(new Error('unplugged during selection'))
+    expect((await obsolete).fallback).toBe(true)
+    expect(contexts.isUnavailable('usb-1')).toBe(false)
+    expect((await contexts.get('usb-1')).ctx).toBe(replacement.ctx)
+    contexts.dispose()
+  })
+
   it('uses only the latest device list when notifications resolve out of order', async () => {
     const lists: Array<(ids: string[]) => void> = []
     const contexts = new DeviceContexts<FakeCtx>({

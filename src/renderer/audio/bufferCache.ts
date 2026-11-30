@@ -172,8 +172,14 @@ export class AudioBufferCache<B extends DecodedAudio> {
     try {
       const res = await this.deps.fetch(url, abort.signal)
       if (!res.ok) throw new Error(res.status === 404 ? 'Media file not found' : `Media file could not be read (HTTP ${res.status})`)
-      const length = Number(res.headers.get('content-length'))
-      if (Number.isFinite(length) && length > COMPRESSED_FILE_MAX_BYTES) {
+      // The local media protocol advertises the exact bounded range it streams.
+      const lengthHeader = res.headers.get('content-length')
+      const length = lengthHeader === null ? null : Number(lengthHeader)
+      if (length === null || !Number.isSafeInteger(length) || length < 0) {
+        abort.abort()
+        throw new TooBigToBuffer('the file size is unknown')
+      }
+      if (length > COMPRESSED_FILE_MAX_BYTES) {
         abort.abort()
         throw new TooBigToBuffer(`the file is ${Math.round(length / 1_048_576)} MiB`)
       }

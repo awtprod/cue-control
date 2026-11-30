@@ -110,7 +110,7 @@ function run(cmd: string, args: string[], opts: { timeoutMs?: number; env?: Node
       live.delete(child)
       rejectRun(new Error(`${cmd}: ${err.message}`))
     })
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer)
       live.delete(child)
       if (code === 0) resolveRun(out)
@@ -417,7 +417,8 @@ async function smoke(target: Target): Promise<void> {
     // Whatever still runs from this target's work dir (an installed copy, an extracted AppImage).
     const stray = processesMatching(work)
     if (stray.length > 0) killPids(stray.map((p) => p.pid))
-    rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 1_000 })
+    if (target === 'nsis' && errors.length > 0) console.error(`  kept the install at ${join(work, 'install')} so uninstall can be retried`)
+    else rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 1_000 })
   } catch (err) {
     errors.push(err)
   }
