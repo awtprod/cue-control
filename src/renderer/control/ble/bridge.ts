@@ -303,6 +303,11 @@ export class BleBridge {
       this.notify()
       return null
     }
+    const owner = [...this.lights.values()].find((other) => other !== light && other.device !== null && (other.device.id === device.id || (address !== null && other.address === address)))
+    if (owner) {
+      this.notify()
+      throw new Error(`This Bluetooth light is already assigned to fixture ${owner.fixtureId}.`)
+    }
     if (light.device !== null && light.device.id !== device.id) light = this.releaseBinding(light)
     if (address !== null) this.addresses.set(device.id, address)
     this.bind(light, device, address)

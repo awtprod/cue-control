@@ -127,6 +127,29 @@ const command = (intensity: number): BleCommand => ({
 })
 
 describe('BleBridge', () => {
+  it('rejects a light already owned by another fixture and accepts a distinct light', async () => {
+    const clock = new FakeTimers()
+    const first = new FakeDevice(clock, 'NW-RGB660', 'a')
+    const second = new FakeDevice(clock, 'NW-RGB660', 'b')
+    let picked = first
+    const { api, emit } = fakeApi()
+    const bridge = new BleBridge(api, { requestDevice: () => Promise.resolve(picked) }, clock)
+    bridge.start()
+    emit('ble.command', command(0.5))
+    emit('ble.command', { ...command(0.8), fixtureId: 'fill' })
+    await bridge.choose('key')
+    await clock.advance(200)
+    await expect(bridge.choose('fill')).rejects.toThrow(/already assigned to fixture.*key/)
+    expect(bridge.getSnapshot().lights.fill?.hasDevice).toBe(false)
+    expect(first.gatt.connected).toBe(true)
+    picked = second
+    expect(await bridge.choose('fill')).toMatchObject({ deviceName: second.name })
+    await clock.advance(200)
+    expect(first.connects).toHaveLength(1)
+    expect(second.connects).toHaveLength(1)
+    bridge.stop()
+  })
+
   it('sends power-off before releasing a removed light and drops waiting colour frames', async () => {
     const clock = new FakeTimers()
     const device = new FakeDevice(clock)
