@@ -37,8 +37,10 @@ export const IMAGE_TYPES: Readonly<Record<string, string>> = {
   '.gif': 'image/gif',
 }
 
-/** Largest PDF or image main will read (a scanned script can be big; a show file cannot). */
+/** Largest PDF main will read (a scanned script can be big; a show file cannot). */
 export const MAX_SCRIPT_FILE_BYTES = 200 * 1024 * 1024
+/** Largest image (it is shown as a data: URL, so it is held as text too). */
+export const MAX_IMAGE_FILE_BYTES = 40 * 1024 * 1024
 /** Largest Word file (it is unzipped and converted, with its images). */
 export const MAX_WORD_FILE_BYTES = 50 * 1024 * 1024
 /** Largest text file: a long play is a few hundred KB of text. */
@@ -49,7 +51,7 @@ export const MAX_TEXT_LINES = 100_000
 export const MAX_SCRIPT_TEXT_CHARS = 20_000_000
 
 export function maxBytesFor(format: ScriptFormat): number {
-  return format === 'text' ? MAX_TEXT_FILE_BYTES : format === 'word' ? MAX_WORD_FILE_BYTES : MAX_SCRIPT_FILE_BYTES
+  return format === 'text' ? MAX_TEXT_FILE_BYTES : format === 'word' ? MAX_WORD_FILE_BYTES : format === 'image' ? MAX_IMAGE_FILE_BYTES : MAX_SCRIPT_FILE_BYTES
 }
 
 export function extensionOf(path: string): string {

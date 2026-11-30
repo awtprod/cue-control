@@ -3,7 +3,7 @@
 // of the show, never from a renderer, and are resolved and trust-checked like media paths.
 
 import { stat } from 'node:fs/promises'
-import { dialog, utilityProcess } from 'electron'
+import { app, dialog, utilityProcess } from 'electron'
 import { SCRIPT_FILTERS } from '../../shared/script'
 import type { SliceRegister } from '../context'
 import { mediaLocation } from '../mediaTrust'
@@ -12,6 +12,9 @@ import wordProcessPath from './wordProcess?modulePath'
 import { loadScript, readAtMost, type ReadDeps } from './read'
 
 const WORD_TIMEOUT_MS = 30_000
+/** The reader is stopped above this much memory (KB). Its heap is capped too, but unzipped parts are not. */
+const WORD_MAX_MEMORY_KB = 1_500_000
+const WATCH_MS = 200
 
 /** Convert in a utility process with a memory cap, killed if it takes too long. */
 function convertWord(bytes: Uint8Array): Promise<{ html: string; warnings: string[] }> {
@@ -22,10 +25,17 @@ function convertWord(bytes: Uint8Array): Promise<{ html: string; warnings: strin
       if (done) return
       done = true
       clearTimeout(timer)
+      clearInterval(watch)
       child.kill()
       fn()
     }
     const timer = setTimeout(() => finish(() => reject(new Error('it took too long'))), WORD_TIMEOUT_MS)
+    // Memory watchdog: the declared sizes checked before (zip.ts) can lie.
+    const watch = setInterval(() => {
+      const pid = child.pid
+      const used = pid === undefined ? undefined : app.getAppMetrics().find((m) => m.pid === pid)?.memory.workingSetSize
+      if (used !== undefined && used > WORD_MAX_MEMORY_KB) finish(() => reject(new Error('it needs too much memory')))
+    }, WATCH_MS)
     child.once('spawn', () => child.postMessage(bytes))
     child.on('message', (m: unknown) => {
       const r = m as { ok?: boolean; html?: unknown; warnings?: unknown; error?: unknown }

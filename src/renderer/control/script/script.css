@@ -73,7 +73,8 @@
 .tool-actions button.on { background: var(--select); border-color: var(--select-line); }
 
 .side-tabbed { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; min-width: 0; background: var(--panel); }
-.side-tabbed > .inspector, .side-tabbed > .script-pane { min-height: 0; }
+.side-tab-panel { display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; min-width: 0; grid-row: 2; grid-column: 1; }
+.side-tab-panel[hidden] { display: none; }
 .side-tabs { display: flex; gap: 4px; padding: 6px 10px 0; border-bottom: 1px solid var(--line); }
 .side-tabs button { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 0; font-size: 14px; }
 .side-tabs button.on { background: var(--select); border-color: var(--select-line); }

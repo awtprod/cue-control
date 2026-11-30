@@ -17,6 +17,8 @@ interface Size {
 
 /** Pages within this distance of the visible area are drawn; others give their memory back. */
 const NEAR = '150% 0px'
+/** Most pixels one page canvas may have (pdf.js's own viewer uses the same cap). */
+const MAX_CANVAS_PIXELS = 2 ** 25
 
 const PdfPage = memo(function PdfPage({ pdf, index, size, width, root, extras }: { pdf: PDFDocumentProxy; index: number; size: Size; width: number; root: HTMLElement | null; extras: ReactNode }) {
   const box = useRef<HTMLDivElement>(null)
@@ -38,6 +40,8 @@ const PdfPage = memo(function PdfPage({ pdf, index, size, width, root, extras }:
     if (!near) {
       cv.width = 0
       cv.height = 0
+      // Give back the page's decoded images and drawing commands too, not only the canvas.
+      void pdf.getPage(index + 1).then((page) => page.cleanup(), () => undefined)
       return
     }
     let task: RenderTask | null = null
@@ -45,7 +49,10 @@ const PdfPage = memo(function PdfPage({ pdf, index, size, width, root, extras }:
     void pdf.getPage(index + 1).then((page) => {
       if (cancelled) return
       const dpr = Math.min(3, window.devicePixelRatio || 1)
-      const viewport = page.getViewport({ scale: (width / size.w) * dpr })
+      let scale = (width / size.w) * dpr
+      const pixels = size.w * size.h * scale * scale
+      if (pixels > MAX_CANVAS_PIXELS) scale *= Math.sqrt(MAX_CANVAS_PIXELS / pixels)
+      const viewport = page.getViewport({ scale })
       const ctx = cv.getContext('2d')
       if (ctx === null) return
       cv.width = Math.floor(viewport.width)
@@ -57,7 +64,7 @@ const PdfPage = memo(function PdfPage({ pdf, index, size, width, root, extras }:
       cancelled = true
       task?.cancel()
     }
-  }, [pdf, index, near, width, size.w])
+  }, [pdf, index, near, width, size.w, size.h])
 
   return (
     <div ref={box} className="script-block script-page" data-block={index} data-testid="script-page" style={{ width, height }}>

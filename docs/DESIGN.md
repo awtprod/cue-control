@@ -227,21 +227,27 @@ cue's colour (else blue) otherwise. Marks within a tag's height of each other sh
 - **Anchors are per block**, not per pixel, so they survive zoom and pane width: a PDF page or the
   image, a line of a text file, a top-level paragraph (or heading, list, table) of a Word file.
   Replacing the script keeps every anchor; removing it keeps them too, for a revised script.
-- **Reading** happens in main (`src/main/script`), from a path in the show or from the native
-  dialog, never from a renderer, resolved and trust-checked like media (network hosts are part of
-  the show's network review). Only regular files with a script extension, at most 200 MB; a PDF
-  must start with `%PDF-` within 1 KB; text is decoded as UTF-8 (UTF-16 with a byte-order mark,
-  Windows-1252 when not valid UTF-8). Word files are converted to simple HTML by mammoth in a
-  utility process (memory-capped, killed after 30 s, linked files never fetched, only embedded
-  PNG/JPEG/GIF/WebP images kept); the control window sanitises that HTML again with DOMPurify
+- **Reading** happens in main (`src/main/script`). The path comes from the native dialog or from
+  the show (like media paths, which the control window edits through `show.replace`); it is
+  resolved and trust-checked like media (network hosts are part of the show's network review), and
+  only files with a script extension are ever read. Only regular files, read with a hard cap per
+  format (PDF 200 MB, image 40 MB, Word 50 MB, text 5 MB and 100 000 lines): the read stops one byte
+  past the cap. A PDF must start with `%PDF-` within 1 KB; text is decoded as UTF-8 (UTF-16 with a
+  byte-order mark, Windows-1252 when not valid UTF-8). A Word file's zip directory is checked first
+  (no ZIP64, at most 5000 parts and 300 MB unpacked), then mammoth converts it to simple HTML in a
+  utility process: heap-capped, stopped above 1.5 GB of memory (unzipped parts are outside the
+  heap, and declared sizes can lie) or after 30 s; linked files are never fetched, only embedded
+  PNG/JPEG/GIF/WebP images are kept. The control window sanitises that HTML again with DOMPurify
   (formatting tags and `data:image` sources only) before showing it.
-- **Drawing.** PDFs are drawn by pdf.js in the control window (its worker is an app file; no eval,
-  XFA off). Only pages near the visible part are drawn, and drawn pages far away are released.
-  Scanned pages (JBIG2, JPEG 2000) use pdf.js's JavaScript decoders, which the build ships at
-  `assets/pdfjs/` (no WebAssembly). Fonts a PDF does not embed fall back to system fonts.
+- **Drawing.** PDFs are drawn by pdf.js in the control window (its worker is an app file; pdf.js 6
+  has no eval path, XFA is off). Only pages near the visible part are drawn; pages that move away
+  give back their canvas and their decoded data (`page.cleanup()`), and one page canvas is at most
+  2^25 pixels. Scanned pages (JBIG2, JPEG 2000) use pdf.js's JavaScript decoders, which the build
+  ships at `assets/pdfjs/` (no WebAssembly). Fonts a PDF does not embed fall back to system fonts.
 - **Layout.** The pane is the right-most column. In Show mode the running cues move under the cue
   list while it is open. In Edit mode on a window too narrow for the inspector and the script side
-  by side, they share one column as two tabs (Show, Move and Mark in script switch to the script).
+  by side, they share one column as two tabs (Show, Move and Mark in script switch to the script);
+  both stay mounted, so switching keeps the script's place.
 - Pane preferences (open, width, zoom, follow) are kept on this computer (`localStorage`), not in
   the show.
 

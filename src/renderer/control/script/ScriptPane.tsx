@@ -7,6 +7,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { CueType, ScriptAnchor } from '../../../shared/schema'
 import type { ScriptFormat } from '../../../shared/script'
 import { cueLabel } from '../model/describe'
+import { inShowOrder } from '../model/edits'
 import { describeAnchor, followTarget, groupMarks, markLabel, outOfOrder, scriptMarks, type ScriptMark } from '../model/script'
 import { useController, useScript, useSession, useStatus, useUi } from '../state/hooks'
 import { ZOOM_MAX, ZOOM_MIN, type ScriptDoc } from '../state/script'
@@ -48,6 +49,8 @@ const Mark = memo(function Mark({ info, editable, onPick, onDragOver, onDragTo }
   const live = useStatus((s) => ids.some((id) => s.byCue.has(id)))
   const selected = useUi((u) => ids.some((id) => u.selection.includes(id)))
   const drag = useRef<{ x: number; y: number; moved: boolean } | null>(null)
+  // The click that ends a drag is not a click on the mark.
+  const suppressClick = useRef(false)
   const [dragging, setDragging] = useState(false)
   const enabled = info.marks.some((m) => m.cue.enabled)
 
@@ -71,7 +74,10 @@ const Mark = memo(function Mark({ info, editable, onPick, onDragOver, onDragTo }
     drag.current = null
     setDragging(false)
     onDragOver(null)
-    if (d?.moved === true) onDragTo(info, e.nativeEvent)
+    if (d?.moved === true) {
+      suppressClick.current = true
+      onDragTo(info, e.nativeEvent)
+    }
   }
   return (
     <button
@@ -96,7 +102,8 @@ const Mark = memo(function Mark({ info, editable, onPick, onDragOver, onDragTo }
       }}
       onClick={(e) => {
         e.stopPropagation()
-        if (!dragging) onPick(info)
+        if (suppressClick.current) suppressClick.current = false
+        else onPick(info)
       }}
       onContextMenu={(e) => e.stopPropagation()}
     >
@@ -152,7 +159,8 @@ function AddMenu({ menu, selectedLabel, onClose, onMarkSelected, onAdd }: { menu
     </button>
   )
   return (
-    <div ref={ref} className="script-menu" role="menu" style={{ left: menu.x, top: menu.y }} data-testid="script-menu">
+    // Clicks stay in the menu: the script under it must not take them as a click to mark a cue.
+    <div ref={ref} className="script-menu" role="menu" style={{ left: menu.x, top: menu.y }} data-testid="script-menu" onClick={(e) => e.stopPropagation()} onPointerMove={(e) => e.stopPropagation()}>
       {selectedLabel !== null && item(`Mark ${selectedLabel} here`, onMarkSelected, 'script-menu-mark')}
       {item('Add a light cue here', () => onAdd('light'), 'script-menu-light')}
       {item('Add an audio cue here…', () => onAdd('audio'), 'script-menu-audio')}
@@ -245,7 +253,9 @@ export function ScriptPane() {
   const editable = useUi((u) => u.mode === 'edit')
   const show = useSession((s) => s.show)
   const standbyId = useStatus((s) => s.status?.playhead?.cueId ?? null)
-  const selectedId = useUi((u) => u.selection[0] ?? null)
+  // The cue a click marks (ScriptController.placeSelectedAt): the first selected, in show order.
+  const selection = useUi((u) => u.selection)
+  const selectedId = useMemo(() => inShowOrder(show, selection)[0] ?? null, [show, selection])
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const docRef = useRef<HTMLDivElement>(null)

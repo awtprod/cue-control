@@ -41,8 +41,10 @@ describe('script file types', () => {
   it('lists every extension exactly once in the first "Scripts" filter', () => {
     const first = SCRIPT_FILTERS[0]
     expect(first?.name).toBe('Scripts')
-    const expected = Object.keys(SCRIPT_EXTENSIONS).map((e) => e.slice(1))
+    // Spelled out, not derived from SCRIPT_EXTENSIONS: adding a type must be a deliberate change here.
+    const expected = ['pdf', 'docx', 'txt', 'text', 'md', 'markdown', 'fountain', 'png', 'jpg', 'jpeg', 'webp', 'gif']
     expect([...(first?.extensions ?? [])].sort()).toEqual([...expected].sort())
+    expect(Object.keys(SCRIPT_EXTENSIONS).sort()).toEqual(expected.map((e) => `.${e}`).sort())
     expect(new Set(first?.extensions).size).toBe(first?.extensions.length)
   })
 

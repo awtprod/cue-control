@@ -271,3 +271,43 @@ test('a scanned PDF (JPEG 2000 page image) is drawn', async () => {
   await expect.poll(() => inkOf(page, 0), { timeout: 15_000 }).toBeGreaterThan(0.05)
   expect(warnings.filter((w) => /JpxImage|nowasm|wasm/i.test(w))).toEqual([])
 })
+
+test('while marking cues, the right-click menu and dragging a mark do not also mark or select', async () => {
+  const page = await launch()
+  for (let i = 0; i < 2; i++) await page.locator('[data-testid^="add-light"]').first().click()
+  await page.getByTestId('toggle-script').click()
+  await nextOpenDialog(join(scripts, 'lighthouse-keeper.fountain'))
+  await page.getByTestId('script-open-empty').click()
+  await expect(page.getByTestId('script-pane')).toHaveAttribute('data-format', 'text')
+  const firstId = await page.getByTestId('cue-row').first().getAttribute('data-cue-id')
+  await page.getByTestId('cue-row').first().click()
+  await page.getByTestId('script-place').click()
+  const line = (text: string) => page.locator('.script-line', { hasText: text }).first()
+  const cues = () =>
+    page.evaluate(async () => (await (window as unknown as CueWindow).cue.invoke('show.get')).show.scenes[0]?.cues.map((c) => ({ id: c.id, block: c.script?.block ?? null })))
+
+  // Right-click, add a light cue: it is marked where the menu was opened, and nothing else is marked.
+  await line('The door chimes').click({ button: 'right' })
+  await page.getByTestId('script-menu-light').click()
+  await expect.poll(async () => (await cues())?.length).toBe(3)
+  const afterAdd = await cues()
+  expect(afterAdd?.filter((c) => c.block !== null).map((c) => c.block)).toEqual([21])
+  expect(afterAdd?.find((c) => c.id === firstId)?.block).toBeNull()
+  const added = afterAdd?.find((c) => c.block === 21)?.id
+
+  // Select the first cue again, then drag the new cue's mark: it moves, the selection stays.
+  await page.locator(`[data-testid="cue-row"][data-cue-id="${firstId}"]`).click()
+  await page.getByTestId('script-scroll').evaluate((el) => el.scrollTo({ top: 0, behavior: 'instant' }))
+  const mark = page.locator(`[data-testid="script-mark"][data-cue-ids="${added}"]`)
+  await mark.scrollIntoViewIfNeeded()
+  const from = await mark.boundingBox()
+  const to = await line('The company logo').boundingBox()
+  if (!from || !to) throw new Error('no boxes')
+  await page.mouse.move(from.x + 20, from.y)
+  await page.mouse.down()
+  await page.mouse.move(from.x + 20, to.y + to.height / 2, { steps: 8 })
+  await page.mouse.up()
+  await expect.poll(async () => (await cues())?.find((c) => c.id === added)?.block).toBe(8)
+  await expect(page.locator(`[data-testid="cue-row"][data-cue-id="${firstId}"]`)).toHaveAttribute('data-selected', 'true')
+  expect((await cues())?.find((c) => c.id === firstId)?.block).toBeNull()
+})

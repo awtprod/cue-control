@@ -5,6 +5,7 @@ import { open } from 'node:fs/promises'
 import type { ScriptContent, ScriptLoadResult } from '../../shared/script'
 import { extensionOf, IMAGE_TYPES, MAX_TEXT_LINES, maxBytesFor, scriptFormatOf } from '../../shared/script'
 import { decodeText } from './text'
+import { checkZipDirectory } from './zip'
 
 export interface ReadDeps {
   /** fs.stat: `isFile` and `size`. Rejects when the file is missing. */
@@ -81,6 +82,8 @@ export async function readScriptFile(absPath: string, deps: ReadDeps): Promise<S
     }
     case 'word': {
       if (!(bytes[0] === 0x50 && bytes[1] === 0x4b)) throw new ScriptReadError('This file is not a Word .docx document (an old .doc? Save it as .docx or PDF)')
+      const refused = checkZipDirectory(bytes)
+      if (refused !== null) throw new ScriptReadError(`This Word document cannot be opened: ${refused}`)
       try {
         const { html, warnings } = await deps.convertWord(bytes)
         return { format, html, warnings }

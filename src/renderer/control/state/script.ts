@@ -6,7 +6,7 @@ import type { CueApi } from '../../../shared/ipc'
 import type { CueType, ScriptAnchor } from '../../../shared/schema'
 import * as E from '../model/edits'
 import { basename } from '../model/format'
-import { followTarget, nextInScene, placementFor } from '../model/script'
+import { followTarget, nextInScene } from '../model/script'
 import type { Controller } from './controller'
 import { invokeErrorMessage as message } from './invokeError'
 import { createStore, type Store } from './store'
@@ -209,12 +209,7 @@ export class ScriptController {
 
   /** Add a cue at a point of the script, in script order in the cue list. */
   addAt(type: CueType, anchor: ScriptAnchor): void {
-    const at = placementFor(this.c.session.show, anchor, this.c.ui.get().sceneId)
-    if (at === null) {
-      this.c.toast('Add a scene first.')
-      return
-    }
-    this.c.addCue(type, undefined, { ...at, script: anchor })
+    this.c.addCue(type, undefined, { script: anchor })
   }
 }
 

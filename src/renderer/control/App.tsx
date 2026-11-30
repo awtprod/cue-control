@@ -72,15 +72,17 @@ function SideTabs() {
           </button>
         ))}
       </div>
-      {tab === 'script' ? (
+      {/* Both stay mounted, so switching tabs keeps the script's place and never re-reads a PDF. */}
+      <div className="side-tab-panel" hidden={tab !== 'script'}>
         <PanelBoundary key="script" name="script" id="script">
           <ScriptPane />
         </PanelBoundary>
-      ) : (
+      </div>
+      <div className="side-tab-panel" hidden={tab !== 'inspector'}>
         <PanelBoundary key="inspector" name="inspector" id="inspector" className="inspector">
           <Inspector />
         </PanelBoundary>
-      )}
+      </div>
     </div>
   )
 }

@@ -11,6 +11,7 @@ import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
 import { goPlan, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
+import { placementFor } from '../model/script'
 import { createFrameFeed, type FrameFeed } from './frames'
 import { ScriptController } from './script'
 import { ShowSession } from './session'
@@ -18,10 +19,8 @@ import type { Store } from './store'
 import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type MediaAction, type Mode, type StatusState, type UiState } from './ui'
 
 
-/** Where `addCue` puts a cue added at a point of the script, and that point. */
+/** A cue added at a point of the script: it goes in the cue list in script order (placementFor). */
 export interface CuePlacement {
-  sceneId: string
-  index: number
   script: ScriptAnchor
 }
 
@@ -695,12 +694,17 @@ export class Controller {
   }
 
   private insertCue(type: CueType, media: MediaRef | null, placement?: CuePlacement): void {
-    const scene = placement === undefined ? this.scene : (this.session.show.scenes.find((s) => s.id === placement.sceneId) ?? null)
-    if (!scene) return
+    // At a point of the script: placed in script order in the show as it is now (after the picker).
+    const spot = placement === undefined ? null : placementFor(this.session.show, placement.script, this.ui.get().sceneId)
+    const scene = spot === null ? this.scene : (this.session.show.scenes.find((s) => s.id === spot.sceneId) ?? null)
+    if (!scene) {
+      if (placement !== undefined) this.toast('Add a scene first.')
+      return
+    }
     const sel = this.selectedIds()
     const lastSel = sel[sel.length - 1]
     const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) : -1
-    const index = placement !== undefined ? placement.index : at >= 0 ? at + 1 : scene.cues.length
+    const index = spot !== null ? spot.index : at >= 0 ? at + 1 : scene.cues.length
     let cue: Cue | null = null
     const ok = this.edit((s) => {
       const r = E.addCue(s, type, { sceneId: scene.id, index }, media)

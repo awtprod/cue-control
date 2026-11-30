@@ -10,6 +10,8 @@ import { wordToHtml } from '../../../src/main/script/word'
 import { MAX_SCRIPT_FILE_BYTES, MAX_TEXT_FILE_BYTES, MAX_TEXT_LINES, MAX_WORD_FILE_BYTES } from '../../../src/shared/script'
 
 const enc = (s: string) => new TextEncoder().encode(s)
+/** A real (tiny) Word document, so it passes the zip directory check. */
+const docx = () => new Uint8Array(readFileSync(join(__dirname, '../../../examples/script/lighthouse-keeper.docx')))
 const cat = (...parts: Array<Uint8Array | number[]>) => Uint8Array.from(parts.flatMap((p) => [...p]))
 
 describe('decodeText', () => {
@@ -140,7 +142,7 @@ describe('readScriptFile', () => {
   })
 
   it('converts a Word file', async () => {
-    const bytes = cat(enc('PK'), [3, 4])
+    const bytes = docx()
     const convertWord = vi.fn<ReadDeps['convertWord']>().mockResolvedValue({ html: '<h1>A</h1>', warnings: ['w'] })
     const c = await readScriptFile('/s/play.docx', fakeDeps({ bytes, convertWord }))
     expect(c).toEqual({ format: 'word', html: '<h1>A</h1>', warnings: ['w'] })
@@ -149,7 +151,7 @@ describe('readScriptFile', () => {
 
   it('says why a Word file could not be read', async () => {
     const convertWord = vi.fn<ReadDeps['convertWord']>().mockRejectedValue(new Error('it took too long'))
-    const err = await readScriptFile('/s/play.docx', fakeDeps({ bytes: enc('PK..'), convertWord })).catch((e: unknown) => e)
+    const err = await readScriptFile('/s/play.docx', fakeDeps({ bytes: docx(), convertWord })).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(ScriptReadError)
     expect((err as Error).message).toBe('The Word document could not be read: it took too long')
   })
@@ -214,7 +216,7 @@ describe('limits per format', () => {
     const deps = { stat: vi.fn<ReadDeps['stat']>().mockResolvedValue({ isFile: () => true, size: 8 }), readFile, convertWord }
     await readScriptFile('/s/play.pdf', deps)
     expect(readFile).toHaveBeenLastCalledWith('/s/play.pdf', MAX_SCRIPT_FILE_BYTES)
-    readFile.mockResolvedValue(cat(enc('PK'), [3, 4]))
+    readFile.mockResolvedValue(docx())
     await readScriptFile('/s/play.docx', deps)
     expect(readFile).toHaveBeenLastCalledWith('/s/play.docx', MAX_WORD_FILE_BYTES)
   })
@@ -246,5 +248,19 @@ describe('readAtMost', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('Word zip check before conversion', () => {
+  it('refuses a .docx whose directory declares too much, without starting the reader', async () => {
+    const big = Buffer.alloc(22)
+    big.writeUInt32LE(0x06054b50, 0)
+    big.writeUInt16LE(0xffff, 8)
+    big.writeUInt16LE(0xffff, 10)
+    const bytes = new Uint8Array(Buffer.concat([Buffer.from('PK'), big]))
+    const convertWord = vi.fn<ReadDeps['convertWord']>()
+    const deps = { stat: vi.fn<ReadDeps['stat']>().mockResolvedValue({ isFile: () => true, size: bytes.byteLength }), readFile: vi.fn<ReadDeps['readFile']>().mockResolvedValue(bytes), convertWord }
+    await expect(readScriptFile('/s/bomb.docx', deps)).rejects.toThrow('This Word document cannot be opened')
+    expect(convertWord).not.toHaveBeenCalled()
   })
 })
