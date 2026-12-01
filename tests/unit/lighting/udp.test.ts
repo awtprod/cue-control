@@ -187,10 +187,14 @@ describe('UDP send errors are soft', () => {
     drivers.push(driver)
     for (let i = 0; i <= MAX_IN_FLIGHT; i++) driver.send(new Uint8Array(512).fill(255))
     expect(socket.sent).toHaveLength(MAX_IN_FLIGHT)
+    const probe = driver.probe?.(universe)
     driver.send(new Uint8Array(512), true)
     driver.send(new Uint8Array(512), true)
+    await expect(probe).rejects.toThrow('The output is busy sending DMX frames.')
     expect(socket.sent).toHaveLength(MAX_IN_FLIGHT + 1)
     expect(socket.sent.at(-1)?.data.at(-1)).toBe(0)
+    await settle()
+    await expect(driver.probe?.(universe)).resolves.toMatchObject({ proof: 'sending' })
   })
 
   it('waits on sACN termination only for a matching universe on the same CID', async () => {
@@ -200,6 +204,7 @@ describe('UDP send errors are soft', () => {
     const oldSocket = new FakeSocket()
     const opts = { cid: new Uint8Array(16), sourceName: 't', terminations, interfaces: ifaces }
     const old = await openSacn(output, ctx, { ...opts, createSocket: () => oldSocket })
+    old.send(universe)
     const send = oldSocket.send.bind(oldSocket)
     let release: (() => void) | undefined
     oldSocket.send = (packet, port, address, cb) => {
@@ -220,8 +225,20 @@ describe('UDP send errors are soft', () => {
     release?.()
     await closing
     await replacement
-    expect(oldSocket.sent).toHaveLength(3)
+    expect(oldSocket.sent).toHaveLength(4)
     expect(terminations.size).toBe(0)
+  })
+
+  it('closes an sACN socket without terminating a stream it never sent', async () => {
+    const socket = new FakeSocket()
+    const driver = await openSacn(
+      { id: 'a', name: 'a', kind: 'sacn', enabled: true, host: '127.0.0.1', universe: 1, priority: 100, interfaceAddress: null },
+      ctx(),
+      { createSocket: () => socket, cid: new Uint8Array(16), sourceName: 't', interfaces: ifaces },
+    )
+    await driver.close()
+    expect(socket.sent).toEqual([])
+    expect(socket.calls).toContain('close')
   })
 
   it('ENETUNREACH keeps the socket and sends every frame, health is failing, and it recovers on the first good send', async () => {

@@ -71,6 +71,35 @@ beforeEach(() => {
 })
 
 describe('device contexts', () => {
+  it.each([true, false])('a replaced sink falls back without disabling its replacement (old open succeeds: %s)', async (succeeds) => {
+    let settleSink = () => {}
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => {
+        const ctx = new FakeCtx()
+        if (FakeCtx.all.length === 1) ctx.setSinkId = () => new Promise((resolve, reject) => {
+          settleSink = () => succeeds ? resolve() : reject(new Error('unplugged during selection'))
+        })
+        return ctx
+      },
+      listOutputs: () => Promise.resolve([...present]),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: () => undefined,
+    })
+    const obsolete = contexts.get('usb-1')
+    present.delete('usb-1')
+    await contexts.devicesChanged()
+    present.add('usb-1')
+    await contexts.devicesChanged()
+    const replacement = await contexts.get('usb-1')
+    settleSink()
+    expect((await obsolete).fallback).toBe(true)
+    expect(contexts.isUnavailable('usb-1')).toBe(false)
+    expect((await contexts.get('usb-1')).ctx).toBe(replacement.ctx)
+    contexts.dispose()
+  })
+
   it('uses only the latest device list when notifications resolve out of order', async () => {
     const lists: Array<(ids: string[]) => void> = []
     const contexts = new DeviceContexts<FakeCtx>({
@@ -149,6 +178,30 @@ describe('device contexts', () => {
     expect(clock.pending()).toBe(0)
   })
 
+  it('retries an unsuccessful initial resume without a state change', async () => {
+    const ctx = new FakeCtx()
+    ctx.state = 'suspended'
+    ctx.resumeWorks = false
+    const contexts = new DeviceContexts<FakeCtx>({
+      create: () => ctx,
+      retryInitialResume: true,
+      listOutputs: () => Promise.resolve([]),
+      log: () => undefined,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      onLost: () => undefined,
+    })
+    expect((await contexts.get(null)).ctx).toBe(ctx)
+    expect(ctx.resumes).toBe(1)
+    ctx.resumeWorks = true
+    clock.advance(250)
+    await flush()
+    expect(ctx.resumes).toBe(2)
+    expect(ctx.state).toBe('running')
+    expect(clock.pending()).toBe(0)
+    contexts.dispose()
+  })
+
   it('item 5: a device that disappears is closed and reported lost; its cues use the default until it returns', async () => {
     const usb = (await devices.get('usb-1')).ctx
     present.delete('usb-1')
@@ -179,6 +232,16 @@ describe('device contexts', () => {
     expect((await devices.get(null)).ctx).not.toBe(second)
   })
 
+  it.each(['closed', 'error'])('reopens a named output after its context is %s', async (failure) => {
+    const first = (await devices.get('usb-1')).ctx
+    if (failure === 'closed') first.set('closed')
+    else first.fire('error')
+    const next = await devices.get('usb-1')
+    expect(next).toMatchObject({ deviceKey: 'usb-1', fallback: false })
+    expect(next.ctx).not.toBe(first)
+    expect(lost.map(([ctx]) => ctx)).toEqual([first])
+  })
+
   it('ensureRunning is bounded and false for a dead context', async () => {
     const { ctx } = await devices.get(null)
     ctx.resumeWorks = false
@@ -196,5 +259,59 @@ describe('device contexts', () => {
     expect(FakeCtx.all.every((c) => c.state === 'closed')).toBe(true)
     expect(clock.pending()).toBe(0)
     expect(lost).toEqual([])
+  })
+
+  // Audit finding 9: one fallback rule for audio cues and video soundtracks.
+  it('getRunning: a device that accepts selection but never runs falls back to a running default, and says so', async () => {
+    const usb = (await devices.get('usb-1')).ctx
+    usb.resumeWorks = false
+    usb.state = 'suspended'
+    const r = await devices.getRunning('usb-1')
+    expect(r.running).toBe(true)
+    expect(r.fallback).toBe(true)
+    expect(r.deviceKey).toBe('')
+    expect(r.ctx).not.toBe(usb)
+    expect(r.ctx.state).toBe('running')
+    expect(logs.some((l) => l.includes('usb-1 is not running; playing on the system default'))).toBe(true)
+  })
+
+  it('getRunning: a running device is used as it is; a suspended one that resumes is not a fallback', async () => {
+    const first = await devices.getRunning('usb-1')
+    expect(first).toMatchObject({ running: true, fallback: false, deviceKey: 'usb-1' })
+    first.ctx.state = 'suspended'
+    const again = await devices.getRunning('usb-1')
+    expect(again.ctx).toBe(first.ctx)
+    expect(again).toMatchObject({ running: true, fallback: false })
+    expect(FakeCtx.all).toHaveLength(1)
+  })
+
+  it('getRunning: when neither the device nor the default runs it reports that, with the requested context', async () => {
+    const usb = (await devices.get('usb-1')).ctx
+    const def = (await devices.get(null)).ctx
+    for (const c of [usb, def]) {
+      c.resumeWorks = false
+      c.state = 'suspended'
+    }
+    const r = await devices.getRunning('usb-1')
+    expect(r.running).toBe(false)
+    expect(r.ctx).toBe(usb)
+    const d = await devices.getRunning(null)
+    expect(d.running).toBe(false)
+    expect(d.ctx).toBe(def)
+  })
+
+  it('getRunning: a resume that never settles is bounded by the given timeout', async () => {
+    const def = (await devices.get(null)).ctx
+    def.state = 'suspended'
+    def.resume = () => new Promise<void>(() => undefined)
+    let settled: boolean | null = null
+    void devices.getRunning(null, 500).then((r) => (settled = r.running))
+    await flush()
+    clock.advance(499)
+    await flush()
+    expect(settled).toBeNull()
+    clock.advance(1)
+    await flush()
+    expect(settled).toBe(false)
   })
 })

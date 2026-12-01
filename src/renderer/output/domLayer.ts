@@ -8,9 +8,10 @@
 
 import { FIRST_FRAME_TIMEOUT_MS } from '../../shared/mediaTiming'
 import type { VideoCue } from '../../shared/schema'
-import { dbToGain, durationMs, finalLevel, levelAt, lateOffsetMs, samplePoints, startOffsetSec, type Segment } from '../audio/envelope'
+import { dbToGain, durationMs, finalLevel, levelAt, samplePoints, startOffsetSec, type Segment } from '../audio/envelope'
 import { GainEnvelope } from '../audio/gainEnvelope'
 import { onFileEnded, regionAction, usesNativeLoop } from '../audio/region'
+import { NO_SOUND_OUTPUT, type SoundRoute } from './soundRoute'
 import type { LayerFactory, LayerHooks, LayerView, PlayCommand } from './stack'
 
 /** Act this long before the out point (about a frame), so the frame after it is never shown. */
@@ -21,10 +22,10 @@ const PRELOAD_GRACE_MS = 3_000
 export interface DomLayerEnv {
   container: HTMLElement
   /**
-   * The AudioContext for video soundtracks (on the show's audio output device), or null when Web
-   * Audio is unavailable (the video then plays muted).
+   * The AudioContext for video soundtracks (soundRoute.ts): `ctx` null when there is none (the
+   * video then plays muted), `problem` set when the sound has no running output.
    */
-  audio(): Promise<AudioContext | null>
+  audio(): Promise<SoundRoute<AudioContext>>
   pool: PreloadPool
   log(level: 'info' | 'warn' | 'error', message: string, err?: unknown): void
 }
@@ -64,10 +65,8 @@ export function releaseElement(el: HTMLMediaElement): void {
 
 /** Standby cues warmed ahead of GO: a loaded <video> (seeked to its in point) or a decoded image. */
 export class PreloadPool {
-  private videos = new Map<string, { url: string; el: HTMLVideoElement }>()
-  private images = new Map<string, { url: string; img: HTMLImageElement }>()
-  private keepV = new Set<string>()
-  private keepI = new Set<string>()
+  private videos = new Map<string, { url: string; el: HTMLVideoElement; expiresAt: number | null }>()
+  private images = new Map<string, { url: string; img: HTMLImageElement; expiresAt: number | null }>()
   private sweep: number | null = null
 
   /** Keep exactly these cues warm. */
@@ -77,12 +76,14 @@ export class PreloadPool {
     for (const { cueId, url, cue } of items.slice(0, 16)) {
       if (cue.media?.kind === 'image') {
         keepI.add(cueId)
-        if (this.images.get(cueId)?.url === url) continue
+        const old = this.images.get(cueId)
+        if (old?.url === url) continue
+        old?.img.removeAttribute('src')
         const img = new Image()
         img.decoding = 'async'
         img.src = url
         img.decode().catch(() => undefined /* reported when the cue plays */)
-        this.images.set(cueId, { url, img })
+        this.images.set(cueId, { url, img, expiresAt: null })
       } else {
         keepV.add(cueId)
         if (this.videos.get(cueId)?.url === url) continue
@@ -90,31 +91,40 @@ export class PreloadPool {
         if (old) releaseElement(old.el)
         const el = newVideoElement(url)
         el.currentTime = cue.inMs / 1000
-        this.videos.set(cueId, { url, el })
+        this.videos.set(cueId, { url, el, expiresAt: null })
       }
     }
-    this.keepV = keepV
-    this.keepI = keepI
     // GO sends the next step's preload just before the play of the cue it fires: release what left
-    // the standby list after a grace period, so that play adopts its warm element first.
-    if (this.sweep !== null) window.clearTimeout(this.sweep)
-    this.sweep = window.setTimeout(() => {
-      this.sweep = null
-      this.release()
-    }, PRELOAD_GRACE_MS)
+    // the standby list after a grace period. Later updates must not extend an old cue's deadline.
+    const deadline = performance.now() + PRELOAD_GRACE_MS
+    for (const [id, v] of this.videos) v.expiresAt = keepV.has(id) ? null : v.expiresAt ?? deadline
+    for (const [id, i] of this.images) i.expiresAt = keepI.has(id) ? null : i.expiresAt ?? deadline
+    this.release()
   }
 
-  private release(): void {
+  private release(force = false): void {
+    if (this.sweep !== null) window.clearTimeout(this.sweep)
+    const now = performance.now()
+    let next = Infinity
     for (const [id, v] of this.videos) {
-      if (this.keepV.has(id)) continue
+      const expiresAt = v.expiresAt ?? Infinity
+      if (!force && expiresAt > now) {
+        next = Math.min(next, expiresAt)
+        continue
+      }
       releaseElement(v.el)
       this.videos.delete(id)
     }
     for (const [id, i] of this.images) {
-      if (this.keepI.has(id)) continue
+      const expiresAt = i.expiresAt ?? Infinity
+      if (!force && expiresAt > now) {
+        next = Math.min(next, expiresAt)
+        continue
+      }
       i.img.removeAttribute('src')
       this.images.delete(id)
     }
+    this.sweep = next < Infinity ? window.setTimeout(() => this.release(), Math.max(1, next - now)) : null
   }
 
   takeVideo(cueId: string, url: string): HTMLVideoElement | null {
@@ -132,11 +142,7 @@ export class PreloadPool {
   }
 
   clear(): void {
-    if (this.sweep !== null) window.clearTimeout(this.sweep)
-    this.sweep = null
-    this.keepV = new Set()
-    this.keepI = new Set()
-    this.release()
+    this.release(true)
   }
 }
 
@@ -145,7 +151,6 @@ type VideoFrameMeta = { mediaTime: number; presentedFrames: number }
 class DomLayer implements LayerView {
   private readonly box: HTMLDivElement
   private readonly cue: VideoCue
-  private readonly receivedAt = performance.now()
   private video: HTMLVideoElement | null = null
   private image: HTMLImageElement | null = null
   private anim: Animation | null = null
@@ -223,70 +228,44 @@ class DomLayer implements LayerView {
     this.box.append(v)
     this.env.container.append(this.box)
 
-    // The initial data can still be buffering after metadata and audio routing are ready.
-    const readyToPlay = () => {
-      if (v.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) go()
-      else this.on(v, 'canplay', go, true)
-    }
     const go = () => {
       if (this.disposed) return
-      const lateMs = this.lateMs()
-      const offset = this.videoOffset(v, lateMs)
+      const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : (cue.media?.durationMs ?? null)
+      const offset = startOffsetSec({ inMs: cue.inMs, outMs: cue.outMs, loop: cue.loop, lateMs: this.cmd.lateByMs, mediaMs })
       if (Math.abs(v.currentTime - offset) > 0.03) v.currentTime = offset
-      this.watchFrames(lateMs)
+      this.watchFrames()
       v.play().catch((err: unknown) => {
         if (!this.disposed) this.fail(`Video could not start: ${err instanceof Error ? err.message : String(err)}`)
       })
     }
     // The sound is routed before playback starts, so it never plays unrouted on the default device.
     this.env.audio().then(
-      (ctx) => {
+      ({ ctx, problem }) => {
         if (this.disposed) return
-        this.routeSound(v, ctx)
-        readyToPlay()
+        if (!this.routeSound(v, ctx) || problem !== null) this.hooks.warning(problem ?? NO_SOUND_OUTPUT)
+        if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
+        else this.on(v, 'loadedmetadata', go, true)
       },
       (err: unknown) => {
         this.env.log('warn', 'no audio output for video sound; playing muted', err)
         if (this.disposed) return
         this.routeSound(v, null)
-        readyToPlay()
+        this.hooks.warning(NO_SOUND_OUTPUT)
+        if (v.readyState >= HTMLMediaElement.HAVE_METADATA) go()
+        else this.on(v, 'loadedmetadata', go, true)
       },
     )
   }
 
-  private lateMs(): number {
-    return this.cmd.lateByMs + (performance.now() - this.receivedAt)
-  }
-
-  private videoOffset(v: HTMLVideoElement, lateMs: number): number {
-    const { inMs, outMs, loop } = this.cue
-    const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : (this.cue.media?.durationMs ?? null)
-    return startOffsetSec({ inMs, outMs, loop, lateMs, mediaMs })
-  }
-
   /** Each presented frame: the first one makes the layer visible; later ones enforce the trim. */
-  private watchFrames(beforePlay: number): void {
+  private watchFrames(): void {
     const v = this.video
     if (!v) return
     const cue = this.cue
-    let checkedFirstFrame = false
     const onFrame = (_now: number, meta: VideoFrameMeta) => {
       this.rvfc = null
       if (this.disposed) return
-      if (!checkedFirstFrame) {
-        checkedFirstFrame = true
-        // Seeking can buffer again. Correct once, while the stale first frame is still hidden.
-        const lateMs = this.lateMs()
-        if (lateOffsetMs(lateMs) - lateOffsetMs(beforePlay) > FRAME_MARGIN_MS) {
-          const offset = this.videoOffset(v, lateMs)
-          if (Math.abs(v.currentTime - offset) > 0.05) {
-            v.currentTime = offset
-            this.rvfc = v.requestVideoFrameCallback(onFrame)
-            return
-          }
-        }
-      }
-      if (!this.presented) this.onPresented(Number.isFinite(v.duration) ? Math.round(v.duration * 1000) : null)
+      if (!this.presented) this.onPresented(Number.isFinite(v.duration) ? Math.round(v.duration * 1000) : null, meta.mediaTime * 1000)
       const mediaMs = Number.isFinite(v.duration) ? v.duration * 1000 : null
       const action = regionAction(meta.mediaTime * 1000, cue, mediaMs, FRAME_MARGIN_MS)
       if (action === 'loop') v.currentTime = cue.inMs / 1000
@@ -300,11 +279,12 @@ class DomLayer implements LayerView {
     this.rvfc = v.requestVideoFrameCallback(onFrame)
   }
 
-  private routeSound(v: HTMLVideoElement, ctx: AudioContext | null): void {
+  /** False when the sound could not be routed (the video is muted). */
+  private routeSound(v: HTMLVideoElement, ctx: AudioContext | null): boolean {
     const volume = dbToGain(this.cue.volumeDb)
     if (ctx === null) {
       v.muted = true
-      return
+      return false
     }
     try {
       this.source = ctx.createMediaElementSource(v)
@@ -316,17 +296,19 @@ class DomLayer implements LayerView {
       this.sound = new GainEnvelope(envGain.gain, () => ctx.currentTime)
       const sink = (ctx as AudioContext & { sinkId?: unknown }).sinkId
       this.box.dataset['sinkId'] = typeof sink === 'string' ? sink : ''
+      return true
     } catch (err) {
       this.env.log('warn', `video sound for ${this.cmd.instanceId} cannot be routed; playing muted`, err)
       v.muted = true
+      return false
     }
   }
 
-  private onPresented(durationMs: number | null): void {
+  private onPresented(durationMs: number | null, positionMs?: number): void {
     if (this.disposed || this.presented) return
     this.presented = true
     this.box.dataset['presented'] = '1'
-    this.hooks.presented(durationMs, performance.now() - this.receivedAt)
+    this.hooks.presented(durationMs, positionMs)
   }
 
   fade(seg: Segment, done: () => void): void {

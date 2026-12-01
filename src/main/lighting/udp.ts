@@ -129,6 +129,7 @@ function closeSocket(socket: UdpSocketLike): Promise<void> {
 
 interface UdpSender {
   socket: UdpSocketLike
+  hasSentData(): boolean
   send(packet: Uint8Array, blackout?: boolean): void
   /** Send now, waiting for the OS to take it (used for the final terminate packets). */
   sendAndWait(packet: Uint8Array): Promise<void>
@@ -159,6 +160,7 @@ async function openUdp(
   }
   socket.on('error', (err) => ctx.onFault(err))
   let inFlight = 0
+  let sentData = false
   let dropped = 0
   let failing = false
   let failedSends = 0
@@ -187,6 +189,7 @@ async function openUdp(
   }
   return {
     socket,
+    hasSentData: () => sentData,
     send(packet, blackout = false) {
       // Reserve one slot for Panic's blackout, even while ordinary frames are backlogged.
       if (inFlight >= MAX_IN_FLIGHT + Number(blackout)) {
@@ -196,9 +199,11 @@ async function openUdp(
       }
       inFlight++
       socket.send(packet, port, address, onSent)
+      sentData = true
     },
     target: `${address}:${port}`,
     probe(packet) {
+      if (inFlight >= MAX_IN_FLIGHT) return Promise.reject(new Error('The output is busy sending DMX frames.'))
       return new Promise((resolve, reject) => {
         inFlight++
         socket.send(packet, port, address, (err) => {
@@ -206,6 +211,7 @@ async function openUdp(
           if (err) reject(err)
           else resolve()
         })
+        sentData = true
       })
     },
     sendAndWait(packet) {
@@ -341,6 +347,10 @@ export async function openSacn(
       if (closed) return
       closed = true
       // Tell receivers this source is gone, so they stop holding our last look.
+      if (!sender.hasSentData()) {
+        await closeSocket(sender.socket)
+        return
+      }
       const finished = (terminations?.get(stream) ?? Promise.resolve()).then(async () => {
         try {
           for (let i = 0; i < SACN_TERMINATE_PACKETS; i++) await sender.sendAndWait(packet(last, SACN_OPTION_STREAM_TERMINATED))

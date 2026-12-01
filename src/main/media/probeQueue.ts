@@ -5,9 +5,8 @@
 //   sent as soon as the window is ready.
 // - A probe that was sent to a window that then dies (crash, close, reload, hang) is sent again to
 //   its replacement.
-// - Each attempt is bounded (PROBE_ATTEMPT_MS, generous for a slow disk); a timed-out attempt is
-//   retried once with a fresh request id, so a late answer to the first attempt cannot be mistaken
-//   for the second. After that the probe resolves with nulls and an error: bounded overall.
+// - Each attempt bounds the wait for the window and gives the renderer a full response window
+//   after dispatch. A timed-out attempt is retried once with a fresh request id.
 // - A result is matched by request id and accepted once.
 
 import type { MediaProbeRequest, SendRequest } from '../../shared/ipc'
@@ -34,6 +33,8 @@ interface Pending {
   timer: unknown
   /** Sent to the current window and not answered yet. */
   sent: boolean
+  /** This attempt's response timer is running, even if the original window has been lost. */
+  awaitingResponse: boolean
   resolve: (r: ProbeResult) => void
 }
 
@@ -52,11 +53,11 @@ export class ProbeQueue {
     private readonly attempts = PROBE_ATTEMPTS,
   ) {}
 
-  /** Probe `url`; never rejects, resolves within attempts x attemptMs. */
+  /** Probe `url`; never rejects, resolves within attempts x 2 x attemptMs. */
   probe(url: string, kind: MediaKind): Promise<ProbeResult> {
     if (this.disposed) return Promise.resolve(nothing('Shutting down'))
     return new Promise<ProbeResult>((resolve) => {
-      const p: Pending = { url, kind, requestId: '', attempt: 0, timer: null, sent: false, resolve }
+      const p: Pending = { url, kind, requestId: '', attempt: 0, timer: null, sent: false, awaitingResponse: false, resolve }
       this.startAttempt(p)
     })
   }
@@ -95,6 +96,7 @@ export class ProbeQueue {
     p.attempt++
     p.requestId = `probe-${++this.seq}`
     p.sent = false
+    p.awaitingResponse = false
     this.pending.set(p.requestId, p)
     p.timer = this.clock.setTimeout(() => this.onTimeout(p), this.attemptMs)
     if (this.send !== null) this.dispatch(p)
@@ -122,6 +124,12 @@ export class ProbeQueue {
       // The window went away under us: keep it queued for the next one.
       p.sent = false
       this.log.warn('could not send a probe to the audio window; it will be sent when the window is back', err)
+      return
+    }
+    if (!p.awaitingResponse && this.pending.get(p.requestId) === p) {
+      p.awaitingResponse = true
+      if (p.timer !== null) this.clock.clearTimeout(p.timer)
+      p.timer = this.clock.setTimeout(() => this.onTimeout(p), this.attemptMs)
     }
   }
 

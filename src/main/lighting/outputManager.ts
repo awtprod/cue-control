@@ -152,7 +152,7 @@ export class OutputManager {
    * lighting.testOutput: retry a failed output now (no waiting for the backoff), then send `universe`
    * and report the result.
    */
-  async test(outputId: string, universe: Uint8Array): Promise<TestOutputResult> {
+  async test(outputId: string, universe: Uint8Array, signal?: AbortSignal): Promise<TestOutputResult> {
     const entry = this.entries.get(outputId)
     if (entry === undefined || this.disposed) return { ok: false, error: 'There is no such DMX output in the show.' }
     if (entry.state === 'off') return { ok: false, error: 'This output is switched off. Switch it on to test it.' }
@@ -162,6 +162,7 @@ export class OutputManager {
       this.open(entry)
     }
     if (entry.opening) await entry.opening
+    if (signal?.aborted) return { ok: false, error: 'Panic cancelled the output test.' }
     if (!isOpen(entry.state) || entry.driver === null) return { ok: false, error: entry.error ?? 'The output is not ready.' }
     const driver = entry.driver
     if (driver.probe) {
@@ -202,6 +203,7 @@ export class OutputManager {
     const { log } = this.opts
     let timer: unknown
     let expired = false
+    let openingFault: Error | null = null
     const timeout = new Promise<never>((_, reject) => {
       timer = this.opts.timers.setTimeout(
         () => {
@@ -214,7 +216,10 @@ export class OutputManager {
     let attempt: Promise<DmxDriver>
     try {
       attempt = this.opts.factory(entry.output, {
-        onFault: (err) => this.fault(entry, generation, err),
+        onFault: (err) => {
+          if (entry.generation === generation && entry.state === 'opening') openingFault ??= err
+          else this.fault(entry, generation, err)
+        },
         onSendError: (err) => this.sendHealth(entry, generation, err),
         log: log.child(entry.output.id),
       })
@@ -225,6 +230,10 @@ export class OutputManager {
       if (expired || entry.removed || entry.generation !== generation) {
         this.closeDriver(entry.output.id, driver)
         return
+      }
+      if (openingFault !== null) {
+        this.closeDriver(entry.output.id, driver)
+        throw openingFault
       }
       this.opts.timers.clearTimeout(timer)
       entry.driver = driver

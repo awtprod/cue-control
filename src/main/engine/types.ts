@@ -5,8 +5,12 @@ export type { EngineStatus, FixtureState, MediaCommand, MediaEvent }
 
 /** DESIGN.md section 5. */
 export interface Engine {
-  /** Live edits. Running instances are unaffected. */
-  setShow(show: Show): void
+  /**
+   * Live edits: standby is re-validated and stays where it is. `adopt` is for a document that
+   * replaces the loaded one (New, Open, the show the app was launched with): standby goes to its
+   * first step. Running instances are unaffected either way.
+   */
+  setShow(show: Show, opts?: { adopt?: boolean }): void
   /** Advance engine time to `nowMs` and process everything due up to then, in time order. */
   tick(nowMs: number): void
   go(): void

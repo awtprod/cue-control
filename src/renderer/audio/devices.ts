@@ -9,7 +9,7 @@
 // - On `devicechange` the output list is read again: a context whose device disappeared is closed
 //   and reported lost (the player fails what was playing on it, so nothing claims to play into a
 //   dead device); a device that came back is opened again on its next cue.
-// - A context that closes or errors on its own is treated the same way.
+// - A context that closes or errors on its own is reported lost. The next cue can reopen its device.
 
 export interface ContextLike {
   readonly state: string
@@ -23,6 +23,8 @@ export interface ContextLike {
 
 export interface DeviceDeps<C extends ContextLike> {
   create(): C
+  /** Retry a newly opened context in the background if its first resume leaves it suspended. */
+  retryInitialResume?: boolean
   /** The ids of the audio outputs present now, or null when they cannot be listed. */
   listOutputs(): Promise<string[] | null>
   log(level: 'info' | 'warn' | 'error', message: string, err?: unknown): void
@@ -79,17 +81,33 @@ export class DeviceContexts<C extends ContextLike> {
     } catch (err) {
       if (key === '') throw err
       this.deps.log('warn', `audio output device ${key} could not be opened; playing on the system default`, err)
-      this.unavailable.add(key)
       return { ctx: await this.ctxFor(''), deviceKey: '', fallback: true }
     }
   }
 
+  /**
+   * A context that is running: the one for `deviceId`, else (logged) the system default's. Used by
+   * audio cues; video soundtracks follow the same rule with their own timing (output/soundRoute.ts).
+   * `running: false` when neither runs: `ctx` is then the requested device's, which is still being
+   * resumed in the background. Each resume waits at most `resumeTimeoutMs`.
+   */
+  async getRunning(deviceId: string | null, resumeTimeoutMs = RESUME_TIMEOUT_MS): Promise<Resolved<C> & { running: boolean }> {
+    const r = await this.get(deviceId)
+    if (await this.ensureRunning(r.ctx, resumeTimeoutMs)) return { ...r, running: true }
+    if (r.deviceKey !== '') {
+      this.deps.log('warn', `audio output ${r.deviceKey} is not running; playing on the system default`)
+      const d = await this.get(null)
+      if (await this.ensureRunning(d.ctx, resumeTimeoutMs)) return { ...d, fallback: true, running: true }
+    }
+    return { ...r, running: false }
+  }
+
   /** Make sure `ctx` is running (bounded). False when it cannot run (closed, or would not resume). */
-  async ensureRunning(ctx: C): Promise<boolean> {
+  async ensureRunning(ctx: C, timeoutMs = RESUME_TIMEOUT_MS): Promise<boolean> {
     if (ctx.state === 'running') return true
     if (ctx.state === 'closed') return false
     try {
-      await this.bounded(ctx.resume(), RESUME_TIMEOUT_MS, 'Resuming audio')
+      await this.bounded(ctx.resume(), timeoutMs, 'Resuming audio')
     } catch (err) {
       this.deps.log('warn', 'an AudioContext would not resume', err)
     }
@@ -118,7 +136,7 @@ export class DeviceContexts<C extends ContextLike> {
     }
     for (const o of [...this.open.values()]) {
       if (o.key === '' || list.has(o.key) || o.ctx === null) continue
-      this.lose(o, 'the audio output device was disconnected')
+      this.lose(o, 'the audio output device was disconnected', true)
     }
   }
 
@@ -147,7 +165,9 @@ export class DeviceContexts<C extends ContextLike> {
     o.promise = this.openContext(o)
     this.open.set(key, o)
     o.promise.catch(() => {
-      if (this.open.get(key) === o) this.open.delete(key)
+      if (this.open.get(key) !== o) return
+      this.open.delete(key)
+      if (key !== '') this.unavailable.add(key)
     })
     return o.promise
   }
@@ -170,7 +190,14 @@ export class DeviceContexts<C extends ContextLike> {
         if (typeof ctx.setSinkId !== 'function') throw new Error('this platform cannot choose an audio output device')
         await this.bounded(ctx.setSinkId(o.key), SINK_TIMEOUT_MS, 'Selecting the audio device')
       }
-      if (!(await this.ensureRunning(ctx))) this.deps.log('warn', `the AudioContext for ${o.key || 'the default device'} is not running yet`)
+      await this.ensureRunning(ctx)
+      if (o.closing || this.disposed || this.open.get(o.key) !== o || ctx.state === 'closed') {
+        throw new Error('The audio output changed while it was opening')
+      }
+      if (ctx.state !== 'running') {
+        this.deps.log('warn', `the AudioContext for ${o.key || 'the default device'} is not running yet`)
+        if (this.deps.retryInitialResume) this.onState(o)
+      }
       return ctx
     } catch (err) {
       o.ctx = null
@@ -203,12 +230,12 @@ export class DeviceContexts<C extends ContextLike> {
     }, delay)
   }
 
-  private lose(o: Open<C>, reason: string): void {
+  private lose(o: Open<C>, reason: string, disconnected = false): void {
     if (o.closing) return
     const ctx = o.ctx
     if (this.open.get(o.key) === o) this.open.delete(o.key)
-    if (o.key !== '') this.unavailable.add(o.key)
-    this.deps.log('warn', `${reason} (${o.key || 'system default'}); ${o.key ? 'its cues play on the system default until it is back' : 'reopening it'}`)
+    if (disconnected) this.unavailable.add(o.key)
+    this.deps.log('warn', `${reason} (${o.key || 'system default'}); ${disconnected ? 'its cues play on the system default until it is back' : 'will reopen it for the next cue'}`)
     this.close(o)
     if (ctx !== null) this.deps.onLost(ctx, reason)
   }

@@ -44,6 +44,7 @@ typedef struct {
 /* Each test file exports a NULL-terminated table. */
 extern const test_case_t enttec_tests[];
 extern const test_case_t artnet_tests[];
+extern const test_case_t backoff_tests[];
 extern const test_case_t sacn_tests[];
 extern const test_case_t arbiter_tests[];
 extern const test_case_t status_tests[];

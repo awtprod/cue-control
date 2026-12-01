@@ -71,7 +71,7 @@ describe('sACN CID', () => {
 })
 
 describe('BleCommandSender', () => {
-  const show = showWith({ fixtures: [{ id: 'k', name: 'k', kind: 'ble', driver: 'neewer', deviceName: 'NW-CB60', variant: 'CB60 RGB' }] })
+  const show = showWith({ fixtures: [{ id: 'k', name: 'k', kind: 'ble', driver: 'neewer', deviceName: 'NW-CB60', deviceId: null, variant: 'CB60 RGB' }] })
   const s = (intensity: number) => ({ intensity, r: 1, g: 1, b: 1, cctK: null })
 
   it('drops repeats that look the same on the light, resends after the light connects or the window reloads', () => {
@@ -109,6 +109,62 @@ describe('BleCommandSender', () => {
     sender.update(show, new Map())
     expect(sent).toHaveLength(1)
     expect(sent[0]?.state.intensity).toBe(0)
+  })
+
+  it('tells the bridge which Bluetooth fixtures the show has, again after a show change or a window reload (review finding 4)', () => {
+    const rosters: string[][] = []
+    let deliver = false
+    const sender = new BleCommandSender(
+      () => true,
+      (r) => {
+        if (deliver) rosters.push(r.fixtureIds)
+        return deliver
+      },
+    )
+    sender.update(show, new Map()) // no control window yet
+    deliver = true
+    sender.update(show, new Map())
+    sender.update(show, new Map())
+    expect(rosters).toEqual([['k']]) // sent once it could be delivered, not every frame
+    // Another show: its own Bluetooth fixture, and the old one became a DMX fixture with the same id.
+    const next = showWith({
+      outputs: [{ id: 'a', name: 'a', kind: 'artnet', enabled: false, host: '127.0.0.1', universe: 0, interfaceAddress: null }],
+      fixtures: [
+        { id: 'k', name: 'k', kind: 'dmx', outputId: 'a', address: 1, profileId: 'dimmer' },
+        { id: 'n', name: 'n', kind: 'ble', driver: 'neewer', deviceName: null, deviceId: null, variant: null },
+      ],
+    })
+    sender.update(next, new Map())
+    expect(rosters.at(-1)).toEqual(['n'])
+    sender.update(showWith({ fixtures: [] }), new Map())
+    expect(rosters.at(-1)).toEqual([])
+    sender.resetAll() // the control window reloaded: its bridge knows nothing
+    sender.update(showWith({ fixtures: [] }), new Map())
+    expect(rosters).toHaveLength(4)
+  })
+
+  it('a change of the saved unit or of blackout is a new command even when the look is the same', () => {
+    const sent: BleCommand[] = []
+    const sender = new BleCommandSender((c) => {
+      sent.push(c)
+      return true
+    })
+    const withUnit = (deviceName: string | null, deviceId: string | null) =>
+      showWith({ fixtures: [{ id: 'k', name: 'k', kind: 'ble', driver: 'neewer', deviceName, deviceId, variant: null }] })
+    const look = new Map([['k', s(0.5)]])
+    sender.update(withUnit('NW-660', 'AA:01'), look)
+    sender.update(withUnit('NW-660', 'AA:01'), look)
+    expect(sent).toHaveLength(1)
+    sender.update(withUnit('NW-660', 'AA:02'), look) // same name, another unit
+    expect(sent.at(-1)).toMatchObject({ deviceName: 'NW-660', deviceId: 'AA:02', blackout: false })
+    sender.update(withUnit('NW-660', 'AA:02'), look, true)
+    expect(sent.at(-1)).toMatchObject({ blackout: true })
+    sender.update(withUnit(null, null), look, true) // Forget
+    expect(sent.at(-1)).toMatchObject({ deviceName: null, deviceId: null })
+    expect(sent).toHaveLength(4)
+    expect(sender.connection('k')).toBeNull()
+    sender.report('k', 'connected', null)
+    expect(sender.connection('k')).toBe('connected')
   })
 
   it('keys on brightness steps, colour temperature and colour', () => {

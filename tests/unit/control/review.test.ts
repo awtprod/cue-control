@@ -7,12 +7,12 @@ import { createEngine } from '../../../src/main/engine'
 import { copyCues, pasteCues } from '../../../src/renderer/control/model/clipboard'
 import { describeInstance } from '../../../src/renderer/control/model/describe'
 import * as E from '../../../src/renderer/control/model/edits'
-import { dmxOutputOfKind, enttecOutput, newBleFixture, newDmxFixture, newProfile, setBleField } from '../../../src/renderer/control/model/setup'
+import { dmxOutputOfKind, enttecOutput, newBleFixture, newDmxFixture, newProfile, setBleDevice, setBleField } from '../../../src/renderer/control/model/setup'
 import { goPlan, goTarget, nextGoReleaseLabels } from '../../../src/renderer/control/model/steps'
 import { stableJson } from '../../../src/renderer/control/state/session'
 import { isTyping, togglesWithEnter } from '../../../src/renderer/control/shortcuts'
 import { createShow } from '../../../src/shared/defaults'
-import { parseShow, parseShowJson } from '../../../src/shared/load'
+import { parseShow, parseShowJson, serializeShow } from '../../../src/shared/load'
 import type { Cue, Show } from '../../../src/shared/schema'
 
 const demo = (): Show => parseShowJson(readFileSync(join(__dirname, '../../../examples/demo.cueshow'), 'utf8'))
@@ -67,6 +67,18 @@ describe('every add, convert, duplicate and paste helper makes a show main accep
       acceptedAsIs(named)
       acceptedAsIs(setBleField(named, ble.id, 'variant', 'RGB660 PRO'))
       expect(setBleField(named, ble.id, 'deviceName', 'NEEWER-RGB660 PRO')).toBe(named) // same value: no undo step
+      // Choosing saves the name and the unit's id in one edit; Forget clears both, so a reload restores nothing.
+      const chosen = setBleDevice(named, ble.id, 'NEEWER-RGB660 PRO', 'AA:BB:CC:00:00:01')
+      acceptedAsIs(chosen)
+      expect(chosen.lighting.fixtures.find((f) => f.id === ble.id)).toMatchObject({ deviceName: 'NEEWER-RGB660 PRO', deviceId: 'AA:BB:CC:00:00:01' })
+      expect(setBleDevice(chosen, ble.id, 'NEEWER-RGB660 PRO', 'AA:BB:CC:00:00:01')).toBe(chosen)
+      const forgotten = setBleDevice(chosen, ble.id, null, null)
+      acceptedAsIs(forgotten)
+      expect(forgotten.lighting.fixtures.find((f) => f.id === ble.id)).toMatchObject({ deviceName: null, deviceId: null })
+      expect(parseShowJson(serializeShow(forgotten)).lighting.fixtures.find((f) => f.id === ble.id)).toMatchObject({ deviceName: null, deviceId: null })
+      // An Enttec output chosen from the list keeps which interface it was.
+      expect(enttecOutput('COM3', undefined, 'EN123')).toMatchObject({ portPath: 'COM3', serialNumber: 'EN123', enabled: false })
+      expect(enttecOutput('COM3')).toMatchObject({ serialNumber: null })
       acceptedAsIs({ ...base, lighting: { ...base.lighting, customProfiles: [...base.lighting.customProfiles, newProfile()] } })
       acceptedAsIs(E.addVideoOutput(base))
       acceptedAsIs(E.addScene(base).show)

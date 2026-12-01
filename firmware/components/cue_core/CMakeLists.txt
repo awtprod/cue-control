@@ -4,6 +4,7 @@
 set(CUE_CORE_SRCS
     src/arbiter.c
     src/artnet.c
+    src/backoff.c
     src/enttec_pro.c
     src/sacn.c
     src/status.c

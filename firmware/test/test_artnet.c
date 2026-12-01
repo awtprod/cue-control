@@ -204,7 +204,38 @@ static void test_poll_reply_limits(void)
     CHECK_EQ(artnet_build_poll_reply(&info, r, sizeof(r)), 0);
 }
 
+static void test_sequence_order(void)
+{
+    /* normal order, including the 255 -> 1 wrap (0 is never a sequence) */
+    CHECK(artnet_sequence_is_newer(1, 2));
+    CHECK(artnet_sequence_is_newer(254, 255));
+    CHECK(artnet_sequence_is_newer(255, 1));
+    CHECK(artnet_sequence_is_newer(250, 5));
+    /* late packets: 1 to 19 behind, also across the wrap */
+    CHECK(!artnet_sequence_is_newer(2, 1));
+    CHECK(!artnet_sequence_is_newer(1, 255));
+    CHECK(!artnet_sequence_is_newer(5, 250));
+    CHECK(!artnet_sequence_is_newer(100, 81));
+    CHECK(!artnet_sequence_is_newer(10, 246)); /* 19 behind across the wrap */
+    /* 20 or more behind is a restarted sender, not a late packet */
+    CHECK(artnet_sequence_is_newer(100, 80));
+    CHECK(artnet_sequence_is_newer(10, 245));
+    /* a repeat is accepted */
+    CHECK(artnet_sequence_is_newer(7, 7));
+    /* every pair: exactly the 19 values behind `last` are refused */
+    for (unsigned last = 1; last <= 255; last++) {
+        unsigned refused = 0;
+        for (unsigned seq = 1; seq <= 255; seq++) {
+            if (!artnet_sequence_is_newer((uint8_t)last, (uint8_t)seq)) {
+                refused++;
+            }
+        }
+        CHECK_EQ(refused, 19);
+    }
+}
+
 const test_case_t artnet_tests[] = {
+    {"sequence_order", test_sequence_order},
     {"valid_artdmx", test_valid_artdmx},
     {"truncated_artdmx", test_truncated_artdmx},
     {"bad_artdmx_fields", test_bad_artdmx_fields},

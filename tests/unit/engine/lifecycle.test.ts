@@ -227,3 +227,35 @@ describe('instance lifecycle and natural end (4.2, 4.3)', () => {
     expect(r.instance('b')?.elapsedMs).toBe(250)
   })
 })
+
+describe('adopting a document (audit finding 8)', () => {
+  const twoCues = () => makeShow([{ id: 's1', cues: [audio('a'), audio('b')] }])
+
+  it('an opened copy with the same show id stands by on its first step, not where the previous show was', () => {
+    const r = rig(twoCues())
+    r.engine.go()
+    r.engine.stopAll()
+    r.advance(5_000)
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: 'b' })
+    r.commands.length = 0
+    r.engine.setShow(twoCues(), { adopt: true }) // Save As keeps the id, so a saved copy has it too
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: 'a' })
+    expect(r.commands).toContainEqual({ kind: 'preload', cueIds: ['a'] })
+  })
+
+  it('an edit or Save As of the same show keeps standby where it is', () => {
+    const r = rig(twoCues())
+    r.engine.go()
+    r.engine.setShow(twoCues())
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: 'b' })
+    r.engine.setShow(twoCues(), { adopt: false })
+    expect(r.engine.status().playhead).toEqual({ sceneId: 's1', cueId: 'b' })
+  })
+
+  it('adopting does not touch what is running', () => {
+    const r = rig(twoCues())
+    r.engine.go()
+    r.engine.setShow(twoCues(), { adopt: true })
+    expect(r.live()).toEqual(['a'])
+  })
+})

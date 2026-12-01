@@ -2,7 +2,7 @@
 // UI. This is the only file that imports it.
 
 import { BleFixturePanel, NEEWER_MODELS, startBleBridge } from './ble'
-import { setBleField } from './model/setup'
+import { setBleDevice, setBleField } from './model/setup'
 import { useController, useSession } from './state/hooks'
 import { Select } from './components/fields'
 
@@ -30,7 +30,11 @@ export function BleFixtureSlot({ fixtureId }: { fixtureId: string }) {
         ]}
         onChange={(v) => c.change((s) => setBleField(s, fixtureId, 'variant', v === AUTOMATIC ? null : v))}
       />
-      <BleFixturePanel fixtureId={fixtureId} onDeviceChosen={(name) => c.change((s) => setBleField(s, fixtureId, 'deviceName', name))} />
+      <BleFixturePanel
+        fixtureId={fixtureId}
+        onDeviceChosen={(name, deviceId) => c.change((s) => setBleDevice(s, fixtureId, name, deviceId))}
+        onDeviceForgotten={() => c.change((s) => setBleDevice(s, fixtureId, null, null))}
+      />
     </div>
   )
 }

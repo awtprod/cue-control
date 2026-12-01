@@ -62,6 +62,7 @@ interface Show {
     customProfiles: FixtureProfile[]
   }
   scenes: Scene[]
+  script: ScriptRef | null          // the script the operator follows (3.4). null = none
 }
 
 interface Scene { id: string; name: string; color: string | null; notes: string; cues: Cue[] }
@@ -81,6 +82,13 @@ interface CueBase {
     durationMs: number | null       // total live time, fade-in start to fade-out end. null = natural (see 4.3)
   }
   release: CueRelease               // what ends the cue early (see 4.4)
+  script: ScriptAnchor | null       // where the cue is marked in the show's script (3.4). null = not marked
+}
+
+interface ScriptRef { path: string }  // stored like MediaRef.path
+interface ScriptAnchor {
+  block: number                     // 0-based: PDF page, image (0), text line or Word paragraph. 0..1 000 000
+  y: number                         // how far down that block the cue line is, 0..1. default 0
 }
 
 type CueRelease =
@@ -146,7 +154,7 @@ type DmxOutput =
       interfaceAddress: string | null }
   | { id: string; name: string; kind: 'sacn'; universe: number; host: string | null; priority: number // null host = multicast
       interfaceAddress: string | null }
-  | { id: string; name: string; kind: 'enttec-pro'; portPath: string }
+  | { id: string; name: string; kind: 'enttec-pro'; portPath: string; serialNumber: string | null }  // USB serial number of the interface, null = port name only
 // one output = one DMX universe
 // Every DMX output also has `enabled: boolean`. Off = no socket or port is opened and nothing is
 // sent. Files without it load as on (shows written before it existed keep working); outputs made by
@@ -158,7 +166,7 @@ type DmxOutput =
 
 type Fixture =
   | { id: string; name: string; kind: 'dmx'; outputId: string; address: number /* 1..512 */; profileId: string }
-  | { id: string; name: string; kind: 'ble'; driver: 'neewer'; deviceName: string | null; variant: string | null }
+  | { id: string; name: string; kind: 'ble'; driver: 'neewer'; deviceName: string | null; deviceId: string | null; variant: string | null }  // deviceId: the system's Bluetooth id of the chosen unit
 
 type ChannelRole = 'intensity' | 'red' | 'green' | 'blue' | 'white' | 'amber' | 'cct' | { fixed: number }
 interface FixtureProfile { id: string; name: string; channels: ChannelRole[] }
@@ -195,6 +203,53 @@ Load details (`src/shared/load.ts`, `src/shared/problems.ts`):
 - Id-keyed records (`look`, and any other record keyed by an id) are only ever read by own
   property (`Object.hasOwn`), so ids such as `constructor` or `toString` are ordinary ids.
 - `VideoOutput.fullscreen` defaults to false. Audio and video fades default to `linear`.
+- `script` (show) and `script` (cue) default to null, so files written before they existed load.
+
+### 3.4 Script
+
+A show may carry its script: a PDF, a Word `.docx`, a text file (`.txt .text .md .markdown
+.fountain`, shown as plain text) or an image (`.png .jpg .jpeg .webp .gif`). The control window
+shows it in the script pane beside the cue list, and every cue with a `script` anchor is drawn as a
+line across it with the cue's number in the margin: amber for standby, green while running, the
+cue's colour (else blue) otherwise. Marks within a tag's height of each other share one tag
+("12 +1"), so a cue and the cues that go with it read as one place in the script.
+
+- **Following.** With *Follow standby* on (the default), the pane scrolls whenever standby moves to
+  put the standby cue's mark (or the next marked cue after it in show order) about a third of the
+  way down. Not while cues are being marked. *Go to standby* does it on demand.
+- **Marking (Edit mode).** *Mark cues*, then each click on the script marks the selected cue there
+  and selects the next cue in its scene. A mark can be dragged to move it (with every cue on its
+  tag). Right-click offers "Mark <selected cue> here" and "Add a light / audio / video cue here",
+  which inserts the new cue in script order: after the latest cue marked at or before that point
+  (in its scene), else before the first marked cue after it, else at the end of the current scene.
+  The inspector shows where a cue is marked, with Show, Move and Unmark. A cue marked earlier in
+  the script than a cue above it in the list gets a red-ringed tag.
+- **Anchors are per block**, not per pixel, so they survive zoom and pane width: a PDF page or the
+  image, a line of a text file, a top-level paragraph (or heading, list, table) of a Word file.
+  Replacing the script keeps every anchor; removing it keeps them too, for a revised script.
+- **Reading** happens in main (`src/main/script`). The path comes from the native dialog or from
+  the show (like media paths, which the control window edits through `show.replace`); it is
+  resolved and trust-checked like media (network hosts are part of the show's network review), and
+  only files with a script extension are ever read. Only regular files, read with a hard cap per
+  format (PDF 200 MB, image 40 MB, Word 50 MB, text 5 MB and 100 000 lines): the read stops one byte
+  past the cap. A PDF must start with `%PDF-` within 1 KB; text is decoded as UTF-8 (UTF-16 with a
+  byte-order mark, Windows-1252 when not valid UTF-8). A Word file's zip directory is checked first
+  (no ZIP64, at most 5000 parts and 300 MB unpacked), then mammoth converts it to simple HTML in a
+  utility process: heap-capped, stopped above 1.5 GB of memory (unzipped parts are outside the
+  heap, and declared sizes can lie) or after 30 s; linked files are never fetched, only embedded
+  PNG/JPEG/GIF/WebP images are kept. The control window sanitises that HTML again with DOMPurify
+  (formatting tags and `data:image` sources only) before showing it.
+- **Drawing.** PDFs are drawn by pdf.js in the control window (its worker is an app file; pdf.js 6
+  has no eval path, XFA is off). Only pages near the visible part are drawn; pages that move away
+  give back their canvas and their decoded data (`page.cleanup()`), and one page canvas is at most
+  2^25 pixels. Scanned pages (JBIG2, JPEG 2000) use pdf.js's JavaScript decoders, which the build
+  ships at `assets/pdfjs/` (no WebAssembly). Fonts a PDF does not embed fall back to system fonts.
+- **Layout.** The pane is the right-most column. In Show mode the running cues move under the cue
+  list while it is open. In Edit mode on a window too narrow for the inspector and the script side
+  by side, they share one column as two tabs (Show, Move and Mark in script switch to the script);
+  both stay mounted, so switching keeps the script's place.
+- Pane preferences (open, width, zoom, follow) are kept on this computer (`localStorage`), not in
+  the show.
 
 ## 4. Engine semantics
 
@@ -260,6 +315,18 @@ reached, not from 1.
   begins at `end - fadeOutMs`.
 - Video with `holdLastFrame`, images, and lights with `durationMs: null` have no natural end. They
   live until released.
+- A video with no `durationMs` is timed from its **first frame on screen** (the output window's
+  `started`), not from the cue's start: the time the window takes to load and decode the file is
+  not part of the picture, so the cue plays its whole region, with its natural fade-out, and its
+  after-previous follower starts when it really ends. Until that frame is reported the engine has
+  no end for it (`remainingMs` is null); a frame that never comes is the output window's `error`
+  (`FIRST_FRAME_TIMEOUT_MS`, section 6), never a silent end. Everything else stays on the show
+  clock from the cue's start: its fade-in, the releases it causes, the cues that start with it, and
+  stop, release and Panic, which act at once whether or not a frame is up. A late start
+  (`lateByMs`) still seeks forward: only what is left of the region after the first frame's
+  position is counted.
+- `durationMs` is the operator's deadline on the show clock: it runs from the cue's start and is
+  never moved by a late first frame. Audio is timed from the cue's start as well.
 - If `fadeInMs + fadeOutMs` exceeds the live time, both are scaled down proportionally.
 - If the media duration was never probed, the engine relies on the player's `ended` event and the
   cue ends with a cut.
@@ -363,7 +430,7 @@ time. For a given engine state and time the result is deterministic.
 
 ```ts
 interface Engine {
-  setShow(show: Show): void                       // live edits. running instances are unaffected
+  setShow(show: Show, opts?: { adopt?: boolean }): void  // live edits; adopt: New/Open/launch, standby goes to the first step. running instances are unaffected
   tick(nowMs: number): void
   go(): void
   fire(cueId: string): void
@@ -396,11 +463,14 @@ type MediaCommand =
   | { kind: 'stop-all' }
 
 type MediaEvent =
-  | { kind: 'started'; instanceId: string; durationMs: number | null }  // if the cue's media was never
+  | { kind: 'started'; instanceId: string; durationMs: number | null    // if the cue's media was never
                                                 // probed, the engine adopts this to schedule the natural end
+      positionMs?: number }                     // video: where in the file the first frame is. A video with
+                                                // no durationMs is timed from this event (4.3)
   | { kind: 'ended'; instanceId: string }       // media reached its natural end
   | { kind: 'stopped'; instanceId: string }     // after a fade-out or stop
   | { kind: 'error'; instanceId: string; message: string }
+  | { kind: 'warning'; instanceId: string; message: string }  // still playing, not as cued (e.g. a video with no working sound output)
 
 interface EngineStatus {
   playhead: { sceneId: string; cueId: string | null } | null   // cueId null = parked at end of scene
@@ -436,12 +506,23 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   (opens a failed output now and sends the current frame; on success `{ ok: true, proof, message }`
   where `proof` says what was shown: `'sending'` for Art-Net/sACN, the OS took the packet and nothing
   confirms a receiver; `'port-accepting'` for Enttec, the port is open and a frame was written),
-  `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
+  `lighting.identify(fixtureId)` (`{ ok: true, message }` when the flash was requested, which is
+  not proof that the light showed it; `{ ok: false, error }` and nothing requested when something
+  known here stops it: blackout, an output that is off or not working, an unpatched fixture, a
+  Bluetooth light that is not connected), `lighting.subscribeFrames({ on })`,
+  `script.pick` (native dialog filtered to script files, then reads the picked file; `null` when
+  cancelled) and `script.load` (reads the loaded show's script again, path from main's show, after
+  any network-computer question is answered; `null` when the show has none). Both answer
+  `{ ok: true, path, name, content } | { ok: false, path, name, error }`, `content` being
+  `{ format: 'pdf', bytes } | { format: 'image', mime, bytes } | { format: 'text', text } |
+  { format: 'word', html, warnings }` (3.4).
 - main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
   `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
   `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
-  `ble.command`, `ble.devices` (the Web Bluetooth device chooser's scan results).
+  `ble.command` (a Bluetooth fixture's state, its saved device and whether blackout is on),
+  `ble.fixtures` (the ids of the show's Bluetooth fixtures, whenever that set changes),
+  `ble.devices` (the Web Bluetooth device chooser's scan results).
 - control -> main: `show.flushed { requestId, unapplied }`, the answer to `show.flushRequest`;
   `show.pending { pending, unapplied }` whenever the control window starts or stops holding edits
   main has not accepted (or a text field is being typed in), so a clean close needs no round trip.
@@ -452,6 +533,24 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 - `media.check` returns the loaded show's cues whose media file cannot be read (paths resolved in
   main from the show; bounded, `src/main/mediaCheck.ts`). The control window calls it when a show
   loads, after media edits and when it regains focus, and flags those cues before the show.
+- Media on network computers (Windows `\\host\share\...` paths; `src/main/mediaTrust.ts`): a show
+  file is data from elsewhere, and touching such a path makes Windows connect and sign in to that
+  host. Main checks, probes, preloads and plays a show's network media only on hosts the operator
+  trusts: the host the show file itself is on, or one they allowed when asked ("Allow <show> to use
+  media on this network computer?", default Don't Allow; remembered in `userData/trusted-media-hosts.json`,
+  never in the show). Until then those cues count as missing media and `cue-media://` serves nothing
+  for them. Mapped drive letters are local paths and are not asked about.
+- Show files are at most 16 MB on disk (`MAX_SHOW_FILE_BYTES`), on Open and on Save: a save that
+  would be larger indented is written as compact JSON, and one that is still too large is refused
+  before anything is written (the old file stays, the show stays unsaved).
+- A show replaced from outside the control window (closing it, a show file opened from the OS) first
+  asks the window for its pending edits (`show.flushRequest`, 1 s). Edits it reported and then did
+  not confirm in time are never dropped silently: the question that follows says so (`src/main/closeFlush.ts`).
+  A show opened from the OS goes to the window as `show.changed` with a marker (`replaced`). The
+  window answers it (`show.flushed`) in the step in which it takes that show, and until then main
+  drops the window's `show.replace`: a busy window's late edit was made to the previous show. A page
+  that starts (its first `show.get`) holds nothing older and ends that too; a starting page also
+  keeps a `show.changed` that arrives before its controller listens.
 - main -> control: `menu.command { command }` from the application menu (`src/main/appMenu.ts`):
   File (New, Open, Save, Save As) and Edit (Undo, Redo) run through the control window's own
   handlers and rules; Cut/Copy/Paste/Select All are the standard roles for text fields. The menu
@@ -587,7 +686,13 @@ output -> send. Drivers:
   for timing: the Pro's FTDI FIFO interface and native-USB CDC devices (e.g. an ESP32-S3 dongle)
   are baud-independent. Interfaces built on a plain USB-UART bridge (CP210x, CH340 and similar),
   whose line actually runs at the configured baud rate, are **not supported** by the `enttec-pro`
-  output.
+  output. A port chosen from the list saves the interface's USB `serialNumber` with the port name.
+  With one saved, every open (the first and each reconnect) asks the system which port carries
+  that serial number (compared without case), opens that port even when its name changed, and
+  fails with a health error when it is not connected or the port list cannot be read; it never
+  falls back to the saved name. When several connected interfaces report the same serial number
+  (clones do), the output reports the ambiguity and stays closed. Without a saved serial number (older files, typed
+  ports, interfaces that report none) the port name is all there is, as before.
 - **Bluetooth (Neewer)**: main sends changed fixture states to the control window's BLE bridge,
   which writes GATT over Web Bluetooth. Rate-limited per light with newest-wins coalescing.
   Unverified against real hardware so far.
@@ -605,6 +710,18 @@ other outputs. A UDP **send** error (ENETUNREACH, EHOSTUNREACH, EPERM, ENOBUFS) 
 socket is kept, every frame is still sent, health is `failing` with the error (logged once, then at
 most every 10 s), and it is `ok` again on the first send that succeeds. Only a socket-level error
 closes and reopens a UDP driver.
+
+Blackout holds after the mix too. The engine zeroes the mix; the lighting service then cancels any
+Identify flash while blackout is on and refuses to start one, and each `ble.command` carries the
+flag, so the bridge refuses its own Test flash and ends one that is running.
+
+Which light a Bluetooth fixture drives is the show's decision, and the bridge follows it. A
+command whose saved device differs from the previous command's is a change of unit: the link to a
+bound light that is not that unit is dropped (another show with the same fixture id, an edited
+patch). A command that repeats the old saved device changes nothing, so a Choose or Forget whose
+show edit is still on its way is not undone. `ble.fixtures` retires every light whose fixture left
+the show: link, reconnect and retry timers go, and a chooser or lookup still in flight binds
+nothing. Forget drops the link and clears the fixture's `deviceName` and `deviceId` in the show.
 
 Bluetooth delivery: main sends a fixture's state only when it changes, so the bridge owns
 convergence. A failed write drops what the bridge believes the light has and re-applies the latest
@@ -629,8 +746,16 @@ user gesture. Its delegate's `GetPermittedDevices()` is not implemented, and no 
 handler covers Bluetooth. With `WebBluetoothGetDevices`, `getDevices()` can return devices chosen
 earlier in the same run (e.g. after a window reload), which the bridge uses to reconnect without a
 click; nothing survives an app restart. Otherwise a fixture with a saved `deviceName` reports
-"Needs re-selecting" (`LightView.needsReselect`), and the panel offers a one-click Re-select that
-scans for that name only and picks the first match.
+"Needs re-selecting" (`LightView.needsReselect`), and the panel offers Re-select, which scans for
+that name only.
+
+Lights that share a name: a pick in the chooser saves the unit's `deviceId` (the id Electron's
+`select-bluetooth-device` lists) next to its name. Re-select answers the chooser on its own only for the unit with the saved
+id, in whatever order the scan finds units. With only a name saved (older files) nothing is picked
+for the operator; the list marks same-named units with the end of their id. `getDevices()` restores
+a light without a click only by the saved id (known for units picked in this run), or, with no id
+saved, when exactly one granted device and one fixture carry that name; a second fixture arriving
+with the same name takes such a restore back.
 
 Encoding (`src/main/lighting/patch.ts`): values are `round(v * 255)`. A profile without an
 `intensity` channel multiplies intensity into red/green/blue/white/amber. `white` takes
@@ -661,14 +786,16 @@ src/preload/**                contextBridge                                     
 src/main/lighting/**          output loop, DMX encode, drivers                          lighting-io
 src/renderer/control/ble/**   Web Bluetooth bridge                                      lighting-io
 src/main/media/**             window management, command routing, probing               media
+src/main/script/**            script.pick / script.load, Word conversion process        script
                               (CUE_MEDIA=simulated swaps in a simulated player, no windows)
 src/renderer/audio/**         audio player window                                       media
 src/renderer/output/**        video output window                                       media
-src/renderer/control/**       operator UI (everything but ble/)                         control-ui
+src/renderer/control/**       operator UI (everything but ble/), script pane in script/ control-ui
 src/renderer/global.d.ts      types window.cue for every renderer                       foundation
 tests/unit/<area>/**          Vitest unit tests                                          each slice adds its own folder
 tests/e2e/**                  Playwright Electron tests                                  each slice adds its own file
-examples/**                   demo show and its media                                    foundation
+examples/**                   demo show, its media and its script (examples/script,
+                              written by scripts/make-sample-scripts.mts)                foundation
 ```
 
 The foundation leaves a stub module with a `register(ctx)` entry point for each later slice and
@@ -679,11 +806,14 @@ bootstrap. A slice that needs a contract change edits `src/shared` and says so i
 most 3 s on quit. `ctx` holds `engine`, `show` (the store), `ipc` (`handle` / `on` with Zod
 validation, `send`, `broadcast`), `windows` (`create(role, page, opts)` with the secure defaults,
 `get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `temporaryUrl(absPath, kind)`, `onCommand(listener)`), `engineEvents`
-(`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`) and `log`. Renderer pages are
+(`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`, `settled()`: resolves once a pending
+network-computer question has been answered) and `log`. Renderer pages are
 `src/renderer/{control,audio,output}/index.html`; they are already in the build config.
 
 ## 9. Not in v1
 
 Pause/resume, timecode/MIDI/OSC triggers, a remote control page, moving-light attributes beyond
 intensity and colour, effects (chases, strobes), projection mapping, collecting media into the show
-folder, signed installers. Keep the model open to them, build none of them.
+folder, signed installers. Keep the model open to them, build none of them. Script pane: text
+search, a separate script window, PDF annotations or text selection, CJK PDFs whose fonts are not
+embedded, legacy `.doc`, `.rtf`, `.odt` and Final Draft `.fdx` (save those as PDF).

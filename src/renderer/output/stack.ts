@@ -20,11 +20,16 @@ import type { Curve } from '../../shared/schema'
 export type PlayCommand = Extract<RendererMediaCommand, { kind: 'play' }>
 
 export interface LayerHooks {
-  /** The first frame is on screen. `durationMs` is the media's real length (null for images/unknown). */
-  presented(durationMs: number | null, startupMs?: number): void
+  /**
+   * The first frame is on screen. `durationMs` is the media's real length (null for images/unknown);
+   * `positionMs` is where in the file that frame is (video only).
+   */
+  presented(durationMs: number | null, positionMs?: number): void
   /** The media reached its natural end (never for images). */
   ended(): void
   error(message: string): void
+  /** The layer plays, but not as cued (its sound has no working output). Reported while it is live. */
+  warning(message: string): void
 }
 
 export interface LayerView {
@@ -157,9 +162,12 @@ export class OutputStack {
     }
     for (const id of cmd.replaces) this.freezeUnder(id, rec)
     const hooks: LayerHooks = {
-      presented: (durationMs, startupMs = 0) => this.onPresented(rec, durationMs, startupMs),
+      presented: (durationMs, positionMs) => this.onPresented(rec, durationMs, positionMs),
       ended: () => this.onEnded(rec),
       error: (message) => this.finish(rec, { kind: 'error', instanceId: rec.id, message }),
+      warning: (message) => {
+        if (!rec.terminal) this.deps.emit({ kind: 'warning', instanceId: rec.id, message })
+      },
     }
     try {
       rec.view = this.deps.create(cmd, hooks)
@@ -229,13 +237,14 @@ export class OutputStack {
 
   // ------------------------------------------------------------------ view events
 
-  private onPresented(rec: Rec, durationMs: number | null, startupMs: number): void {
+  private onPresented(rec: Rec, durationMs: number | null, positionMs?: number): void {
     if (rec.terminal || rec.presented) return
     rec.presented = true
-    this.deps.emit({ kind: 'started', instanceId: rec.id, durationMs })
+    const at = positionMs !== undefined && Number.isFinite(positionMs) && positionMs >= 0 ? { positionMs } : {}
+    this.deps.emit({ kind: 'started', instanceId: rec.id, durationMs, ...at })
     // A layer frozen before its first frame stays at its frozen level (0): it never fades in.
     if (rec.exiting || rec.frozen) return
-    const seg = fadeIn(rec.cmd.fadeInCurve, rec.cmd.fadeInMs, lateOffsetMs(rec.cmd.lateByMs + startupMs))
+    const seg = fadeIn(rec.cmd.fadeInCurve, rec.cmd.fadeInMs, lateOffsetMs(rec.cmd.lateByMs))
     rec.view.fade(seg, () => {
       if (rec.terminal || rec.exiting) return
       rec.fadeInDone = true

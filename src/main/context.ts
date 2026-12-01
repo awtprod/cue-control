@@ -89,6 +89,8 @@ export interface MediaPaths {
   resolve(stored: string): string | null
   /** How to store an absolute media path in the loaded show. */
   toStored(absolute: string): string
+  /** Resolves once a pending question about the show's network computers has been answered. */
+  settled(): Promise<void>
 }
 
 export interface MainContext {

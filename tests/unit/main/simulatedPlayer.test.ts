@@ -9,6 +9,7 @@ import type { MediaCommand, MediaEvent } from '../../../src/shared/engine'
 
 let dir: string
 let events: MediaEvent[]
+let onEvent: ((event: MediaEvent) => void) | undefined
 let send: (cmd: MediaCommand) => void
 let dispose: () => void
 
@@ -16,23 +17,39 @@ beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'cue-sim-'))
   await writeFile(join(dir, 'a.wav'), 'x')
   events = []
+  onEvent = undefined
   dispose = startSimulatedPlayer({
     onCommand: (l) => {
       send = l
       return () => undefined
     },
-    emit: (e) => events.push(e),
-    paths: { resolve: (p) => join(dir, p), toStored: (p) => p },
+    emit: (event) => {
+      events.push(event)
+      onEvent?.(event)
+    },
+    paths: { resolve: (p) => join(dir, p), toStored: (p) => p, settled: () => Promise.resolve() },
     log: createLogger('test'),
   })
 })
 afterEach(async () => {
   dispose()
+  vi.useRealTimers()
   await rm(dir, { recursive: true, force: true })
 })
 
 const cue = (path: string, durationMs: number | null) =>
   createAudioCue({ media: { path, kind: 'audio', durationMs, width: null, height: null } })
+
+function playAndWait(cmd: Extract<MediaCommand, { kind: 'play' }>): Promise<void> {
+  return new Promise((resolve) => {
+    onEvent = (event) => {
+      if (event.kind !== 'started' || event.instanceId !== cmd.instanceId) return
+      onEvent = undefined
+      resolve()
+    }
+    send(cmd)
+  })
+}
 
 describe('simulated media player', () => {
   it('answers play with started (probed duration) and ended at the natural end', async () => {
@@ -54,21 +71,21 @@ describe('simulated media player', () => {
   })
 
   it('layer-0 handoff: the replaced layer is frozen and reported stopped once the new fade-in is done', async () => {
-    send({ kind: 'play', instanceId: 'A', cue: cue('a.wav', 80), fadeInMs: 0, fadeInCurve: 'linear', lateByMs: 0, replaces: [] })
-    await vi.waitFor(() => expect(events).toHaveLength(1))
-    const sent = Date.now()
-    send({ kind: 'play', instanceId: 'B', cue: cue('a.wav', 10_000), fadeInMs: 150, fadeInCurve: 'linear', lateByMs: 0, replaces: ['A'] })
-    await vi.waitFor(() => expect(events.map((e) => `${e.kind}:${e.instanceId}`)).toEqual(['started:A', 'started:B', 'stopped:A']), { timeout: 2_000 })
-    expect(Date.now() - sent).toBeGreaterThanOrEqual(140) // not before the fade-in; A's own 80 ms end was frozen
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await playAndWait({ kind: 'play', instanceId: 'A', cue: cue('a.wav', 80), fadeInMs: 0, fadeInCurve: 'linear', lateByMs: 0, replaces: [] })
+    await playAndWait({ kind: 'play', instanceId: 'B', cue: cue('a.wav', 10_000), fadeInMs: 150, fadeInCurve: 'linear', lateByMs: 0, replaces: ['A'] })
+    await vi.advanceTimersByTimeAsync(149)
+    expect(events.map((e) => `${e.kind}:${e.instanceId}`)).toEqual(['started:A', 'started:B'])
+    await vi.advanceTimersByTimeAsync(1)
+    expect(events.map((e) => `${e.kind}:${e.instanceId}`)).toEqual(['started:A', 'started:B', 'stopped:A'])
   })
 
   it('layer-0 handoff is cancelled when the new layer is faded out first', async () => {
-    send({ kind: 'play', instanceId: 'A', cue: cue('a.wav', 10_000), fadeInMs: 0, fadeInCurve: 'linear', lateByMs: 0, replaces: [] })
-    await vi.waitFor(() => expect(events).toHaveLength(1))
-    send({ kind: 'play', instanceId: 'B', cue: cue('a.wav', 10_000), fadeInMs: 100, fadeInCurve: 'linear', lateByMs: 0, replaces: ['A'] })
-    await vi.waitFor(() => expect(events).toHaveLength(2))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    await playAndWait({ kind: 'play', instanceId: 'A', cue: cue('a.wav', 10_000), fadeInMs: 0, fadeInCurve: 'linear', lateByMs: 0, replaces: [] })
+    await playAndWait({ kind: 'play', instanceId: 'B', cue: cue('a.wav', 10_000), fadeInMs: 100, fadeInCurve: 'linear', lateByMs: 0, replaces: ['A'] })
     send({ kind: 'fade-out', instanceId: 'B', fadeOutMs: 0, curve: 'linear' })
-    await new Promise((r) => setTimeout(r, 250))
+    await vi.advanceTimersByTimeAsync(250)
     expect(events.map((e) => `${e.kind}:${e.instanceId}`)).toEqual(['started:A', 'started:B', 'stopped:B'])
   })
 
