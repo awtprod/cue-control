@@ -13,6 +13,7 @@
 
 #include "board.h"
 #include "cue/artnet.h"
+#include "cue/backoff.h"
 #include "cue/sacn.h"
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -214,6 +215,21 @@ static int open_udp(uint16_t port)
     return fd;
 }
 
+/* Opens *fd if it is closed. After a failure the next attempt waits a second,
+ * without blocking the caller: the other socket keeps being serviced. */
+static void ensure_udp(int *fd, uint16_t port, cue_backoff_t *retry)
+{
+    if (*fd >= 0) {
+        return;
+    }
+    uint32_t now = (uint32_t)xTaskGetTickCount();
+    if (!cue_backoff_due(retry, now, pdMS_TO_TICKS(1000))) {
+        return;
+    }
+    *fd = open_udp(port);
+    cue_backoff_result(retry, *fd >= 0, now);
+}
+
 static bool set_membership(int fd, uint32_t group_host_order, bool join)
 {
     struct ip_mreq mreq = {
@@ -239,7 +255,7 @@ static void handle_artnet(int fd, size_t len, const struct sockaddr_in *from)
         }
         cue_src_id_t src = {.kind = CUE_SRC_ARTNET};
         memcpy(src.id, &from->sin_addr.s_addr, 4);
-        if (shared_net_frame(&src, pkt.slots, pkt.slot_count, -1)) {
+        if (shared_net_frame(&src, pkt.slots, pkt.slot_count, pkt.sequence)) {
             atomic_fetch_add(&s_art_dmx, 1);
         } else {
             atomic_fetch_add(&s_art_rej, 1);
@@ -346,20 +362,17 @@ static void net_task(void *arg)
     const uint32_t group = sacn_multicast_group(CONFIG_CUE_SACN_UNIVERSE);
     int art = -1;
     int sacn = -1;
+    cue_backoff_t art_retry = {0};
+    cue_backoff_t sacn_retry = {0};
     bool joined = false;
     uint32_t joined_ip = 0;
     TickType_t last_check = 0;
 
     for (;;) {
-        if (art < 0) {
-            art = open_udp(ARTNET_UDP_PORT);
-        }
+        ensure_udp(&art, ARTNET_UDP_PORT, &art_retry);
         if (sacn < 0) {
-            sacn = open_udp(SACN_UDP_PORT);
             joined = false;
-        }
-        if (art < 0 || sacn < 0) {
-            vTaskDelay(pdMS_TO_TICKS(1000)); /* back off, then retry */
+            ensure_udp(&sacn, SACN_UDP_PORT, &sacn_retry);
         }
 
         /* (Re)join the sACN group when first opened and whenever the address
@@ -384,6 +397,7 @@ static void net_task(void *arg)
         }
 
         if (art < 0 && sacn < 0) {
+            vTaskDelay(pdMS_TO_TICKS(250)); /* nothing to select on; wait for the retry */
             continue;
         }
         fd_set rfds;

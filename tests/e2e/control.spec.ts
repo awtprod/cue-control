@@ -554,6 +554,122 @@ async function installRejectSwitch(a: ElectronApplication): Promise<void> {
 }
 const setReject = (a: ElectronApplication, on: boolean) => a.evaluate((_e, v) => ((globalThis as { __rejectReplace?: boolean }).__rejectReplace = v), on)
 
+test('running cards are drawn again only when what they show changes, and Fade out, Cut and Panic still reach every one', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
+  const show = createShow('Running')
+  const sc = createScene('One')
+  // One dimmer on an output that is switched off: nothing leaves the machine.
+  show.lighting.outputs = [{ id: 'out', name: 'Off', kind: 'artnet', enabled: false, host: '127.0.0.1', universe: 0, interfaceAddress: null }]
+  show.lighting.fixtures = [{ id: 'f1', name: 'Dimmer', kind: 'dmx', outputId: 'out', address: 1, profileId: 'dimmer' }]
+  const look = { f1: { intensity: 0.5, color: null, cctK: null } }
+  const still = { preWaitMs: 0, fadeInMs: 0, fadeOutMs: 0 }
+  const hold = createLightCue({ id: 'hold', number: '1', name: 'Hold', release: { on: 'none' }, look })
+  hold.timing = { ...hold.timing, ...still, durationMs: null }
+  const timed = createLightCue({ id: 'timed', number: '2', name: 'Timed', start: { trigger: 'with-previous' }, release: { on: 'none' }, look })
+  timed.timing = { ...timed.timing, ...still, durationMs: 60_000 }
+  const more = Array.from({ length: 6 }, (_, i) => {
+    const q = createLightCue({ id: `more-${i}`, number: `${i + 3}`, name: `More ${i}`, start: { trigger: 'with-previous' }, release: { on: 'none' }, look })
+    q.timing = { ...q.timing, ...still, durationMs: null }
+    return q
+  })
+  sc.cues = [hold, timed, ...more]
+  show.scenes = [sc]
+  const file = join(dir, 'running.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+  const page = await launch(file)
+
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Space')
+  await expect(page.getByTestId('running-count')).toHaveText('8 cues')
+  await expect(instance(page, 'hold')).toHaveAttribute('data-state', 'running')
+  await expect(instance(page, 'hold').locator('.inst-num')).toHaveText('1')
+  await expect(instance(page, 'more-5').locator('.inst-num')).toHaveText('8')
+
+  // Over a second of status updates (ten a second): a cue with nothing to count leaves its card
+  // untouched; the one counting down keeps its time left moving.
+  const changes = await page.evaluate(async () => {
+    const count = (id: string) => {
+      const el = document.querySelector(`[data-testid="instance"][data-cue-id="${id}"]`) as Element
+      const seen = { n: 0 }
+      new MutationObserver((list) => (seen.n += list.length)).observe(el, { attributes: true, characterData: true, childList: true, subtree: true })
+      return seen
+    }
+    const hold = count('hold')
+    const timed = count('timed')
+    await new Promise((r) => setTimeout(r, 1_200))
+    return { hold: hold.n, timed: timed.n }
+  })
+  expect(changes.hold).toBe(0)
+  expect(changes.timed).toBeGreaterThan(3)
+
+  // Every card still acts on its own cue, by mouse and by keyboard.
+  await instance(page, 'more-3').getByTestId('instance-stop').click()
+  await expect(instance(page, 'more-3')).toHaveCount(0)
+  await expect(page.getByTestId('running-count')).toHaveText('7 cues')
+  await instance(page, 'hold').getByTestId('instance-release').focus()
+  await page.keyboard.press('Enter')
+  await expect(instance(page, 'hold')).toHaveCount(0)
+  await expect(instance(page, 'timed')).toHaveAttribute('data-state', 'running')
+  await expect(page.getByTestId('running-count')).toHaveText('6 cues')
+  await page.keyboard.press('Shift+Escape')
+  await expect(page.getByTestId('instance')).toHaveCount(0)
+  await expect(page.getByTestId('running-count')).toHaveText('Nothing running')
+})
+
+test('a GO that starts 450 cues at once fills the Running panel a batch at a time, ends with every card, and Panic clears it', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'cue-control-e2e-'))
+  const show = createShow('Many')
+  show.settings.goDebounceMs = 0 // Both GO presses must reach the engine regardless of renderer speed.
+  show.lighting.outputs = [{ id: 'out', name: 'Off', kind: 'artnet', enabled: false, host: '127.0.0.1', universe: 0, interfaceAddress: null }]
+  show.lighting.fixtures = [{ id: 'f1', name: 'Dimmer', kind: 'dmx', outputId: 'out', address: 1, profileId: 'dimmer' }]
+  const sc = createScene('One')
+  sc.cues = Array.from({ length: 900 }, (_, i) => {
+    const q = createLightCue({ id: `q${i}`, number: `${i + 1}`, name: `Look ${i + 1}`, start: { trigger: i % 450 === 0 ? 'go' : 'with-previous' }, release: { on: 'next-go' }, look: { f1: { intensity: 0.5, color: null, cctK: null } } })
+    q.timing = { ...q.timing, preWaitMs: 0, fadeInMs: 0, fadeOutMs: 0, durationMs: null }
+    return q
+  })
+  show.scenes = [sc]
+  const file = join(dir, 'many.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+  const page = await launch(file)
+
+  // Every size the list of cards takes while it fills.
+  await page.evaluate(() => {
+    const list = document.querySelector('[data-testid="instances"]') as Element
+    const sizes: number[] = []
+    ;(window as unknown as { cardCounts: number[] }).cardCounts = sizes
+    new MutationObserver(() => {
+      if (sizes[sizes.length - 1] !== list.childElementCount) sizes.push(list.childElementCount)
+    }).observe(list, { childList: true })
+  })
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Space')
+  // The count is the truth at once; the cards follow.
+  await expect(page.getByTestId('running-count')).toHaveText('450 cues')
+  await expect(page.getByTestId('instance')).toHaveCount(450)
+  const sizes = await page.evaluate(() => (window as unknown as { cardCounts: number[] }).cardCounts)
+  expect(sizes).toEqual([200, 400, 450])
+  // In cue order, each with its own number, the last one reachable by keyboard.
+  expect(await page.getByTestId('instance').evaluateAll((els) => els.map((e) => e.getAttribute('data-cue-id')).join())).toBe(Array.from({ length: 450 }, (_, i) => `q${i}`).join())
+  await expect(instance(page, 'q449').locator('.inst-num')).toHaveText('450')
+  // Exchange the entire group in one GO, with no increase in the total running count.
+  await page.evaluate(() => { (window as unknown as { cardCounts: number[] }).cardCounts.length = 0 })
+  await page.getByTestId('cue-list').focus()
+  await page.keyboard.press('Space')
+  await expect(instance(page, 'q899')).toHaveCount(1)
+  expect(await page.evaluate(() => (window as unknown as { cardCounts: number[] }).cardCounts)).toEqual([200, 400, 450])
+  await expect(instance(page, 'q449')).toHaveCount(0)
+  await instance(page, 'q899').getByTestId('instance-stop').focus()
+  await page.keyboard.press('Enter')
+  await expect(instance(page, 'q899')).toHaveCount(0)
+  await expect(page.getByTestId('running-count')).toHaveText('449 cues')
+  await expect(page.getByTestId('instance')).toHaveCount(449)
+
+  await page.keyboard.press('Shift+Escape')
+  await expect(page.getByTestId('running-count')).toHaveText('Nothing running')
+  await expect(page.getByTestId('instance')).toHaveCount(0)
+})
+
 test('a change main rejects pauses GO, fire, standby and Save until it is undone; Fade all still works', async () => {
   const showPath = tempDemo()
   const page = await launch(showPath)
@@ -880,7 +996,9 @@ test('lighting: adapters, health, Test and Identify, patch problems, the monitor
   // Fixtures: Identify completes; a deliberate overlap shows once on each fixture, by name.
   await page.getByTestId('setup-tab-fixtures').click()
   await page.locator('[data-fixture-id="fx-back"]').getByTestId('identify').click()
-  await expect(page.locator('[data-fixture-id="fx-back"]').getByTestId('identify-result')).toHaveText('Identify: flashing at full for 3 s.')
+  await expect(page.locator('[data-fixture-id="fx-back"]').getByTestId('identify-result')).toHaveText(
+    'Identify requested. Sent to output "Art-Net universe 0": flash at full for 3 s. Nothing confirms that the light received it.',
+  )
   const address = page.locator('[data-fixture-id="fx-front-r"]').getByTestId('fixture-address')
   await address.fill('1')
   await address.press('Enter')
@@ -1036,6 +1154,37 @@ test('closing with a half-typed cue name: it is committed and offered for saving
   await b.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
   await gone
   app = undefined
+})
+
+test('closing while the window is too busy to confirm a half-typed edit asks instead of dropping it', async () => {
+  const showPath = tempDemo()
+  const page = await launch(showPath)
+  const a = app as ElectronApplication
+  await countMessageBoxes(a, 1) // Cancel for "Close without ...?"; Don't Save for "Save changes ...?"
+  await row(page, 'House music').click()
+  await page.getByTestId('cue-name-input').fill('Typed while the window was busy')
+  const mainShow = () => page.evaluate(() => (window as unknown as { cue: { invoke(c: 'show.get'): Promise<{ show: unknown; dirty: boolean }> } }).cue.invoke('show.get'))
+  expect((await mainShow()).dirty).toBe(false)
+  // The window stops answering for longer than main waits for it (1 s), then recovers.
+  void page.evaluate(() => {
+    const until = Date.now() + 3_000
+    while (Date.now() < until) {
+      // busy
+    }
+  }).catch(() => undefined)
+  await new Promise((r) => setTimeout(r, 300))
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await expect.poll(() => boxes(a), { timeout: 5_000 }).toEqual(['Close without the changes that were never applied?'])
+  expect(await controlWindow(a)).toBe(true) // Cancel: still open, the saved show on disk untouched
+  expect(readFileSync(showPath, 'utf8')).not.toContain('Typed while the window was busy')
+
+  // Once it answers again the edit arrives after all, and the next close offers to save it.
+  await expect.poll(async () => JSON.stringify((await mainShow()).show), { timeout: 10_000 }).toContain('Typed while the window was busy')
+  const exited = new Promise<void>((done) => a.process().once('exit', () => done()))
+  await a.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find((w) => w.webContents.getURL().includes('/renderer/control/'))?.close())
+  await exited
+  app = undefined
+  expect(readFileSync(showPath, 'utf8')).not.toContain('Typed while the window was busy') // Don't Save
 })
 
 test('a rejected and unsaved show asks one question when closing (item 9)', async () => {
@@ -1351,8 +1500,9 @@ test('scene badges wrap instead of being cut at 1100x700 (item 14)', async () =>
   expect(cut).toEqual([])
 })
 
-test('pasting a copied audio cue after Save As keeps the original media file', async () => {
+test('pasting a copied audio cue after Save As keeps its media file and insertion point', async () => {
   const page = await launch(tempDemo())
+  const a = app as ElectronApplication
   await row(page, 'House music').click()
   await page.keyboard.press('ControlOrMeta+c')
   await expect(page.getByTestId('toast-info').filter({ hasText: 'Copied a cue' })).toBeVisible()
@@ -1360,17 +1510,34 @@ test('pasting a copied audio cue after Save As keeps the original media file', a
   const folder = join(dir as string, 'elsewhere')
   mkdirSync(folder)
   const target = join(folder, 'copy.cueshow')
-  await app?.evaluate(({ dialog }, filePath) => {
+  await a.evaluate(({ dialog }, filePath) => {
     dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
   }, target)
   await page.keyboard.press('ControlOrMeta+Shift+s')
   await expect(page.getByTestId('toast-info').filter({ hasText: 'Saved' })).toBeVisible()
+  const original = join(dir as string, 'media', 'tone.ogg')
+  await expect(page.getByTestId('media-path')).toHaveText(original)
+  await a.evaluate(({ ipcMain }) => {
+    type Handler = (event: unknown, payload: unknown) => unknown
+    const handlers = (ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })._invokeHandlers
+    const channel = 'show.mapMediaPaths'
+    const mapPaths = handlers.get(channel) as Handler
+    const pending = globalThis as { resumePaste?: () => void }
+    handlers.set(channel, async (event, payload) => {
+      await new Promise<void>((resolve) => { pending.resumePaste = resolve })
+      handlers.set(channel, mapPaths)
+      return mapPaths(event, payload)
+    })
+  })
+  await row(page, 'Pre-show wash').click()
   await page.keyboard.press('ControlOrMeta+v')
-  await expect(row(page, 'House music')).toHaveCount(2)
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { resumePaste?: unknown }).resumePaste)).toBe('function')
+  await row(page, 'Logo').click()
+  await a.evaluate(() => (globalThis as { resumePaste?: () => void }).resumePaste?.())
+  await expect(rows(page).getByTestId('cue-name')).toHaveText(['House music', 'Pre-show wash', 'House music', 'Logo'])
   await page.getByTestId('save').click()
   await expect(page.getByTestId('unsaved')).toHaveCount(0)
   const saved = JSON.parse(readFileSync(target, 'utf8')) as { scenes: Array<{ cues: Array<{ name: string; media?: { path: string } }> }> }
-  const original = join(dir as string, 'media', 'tone.ogg')
   expect(saved.scenes[0]?.cues.filter((cue) => cue.name === 'House music').map((cue) => cue.media?.path)).toEqual([original, original])
 })
 

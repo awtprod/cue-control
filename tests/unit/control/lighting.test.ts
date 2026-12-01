@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { buildPatch, CCT_COOL_K, CCT_DEFAULT_K, CCT_WARM_K } from '../../../src/main/lighting/patch'
 import { CCT_CHANNEL_COOL_K, CCT_CHANNEL_DEFAULT_K, CCT_CHANNEL_WARM_K } from '../../../src/shared/cct'
-import { CCT_CHANNEL_MAX_K, CCT_CHANNEL_MIN_K, colourCaps, colourModeOf, colourModes, describeHealth, describeTest, fixturePatchProblems, withCct, withColourMode } from '../../../src/renderer/control/model/lighting'
+import { CCT_CHANNEL_MAX_K, CCT_CHANNEL_MIN_K, colourCaps, colourModeOf, colourModes, describeHealth, describeIdentify, describeTest, fixturePatchProblems, withCct, withColourMode } from '../../../src/renderer/control/model/lighting'
 import { sendTarget } from '../../../src/renderer/control/model/setup'
 import { createArtNetOutput, createEnttecOutput, createSacnOutput } from '../../../src/shared/defaults'
 import type { OutputHealth } from '../../../src/shared/ipc'
@@ -112,5 +112,18 @@ describe('colour and white temperature follow what each fixture can show (DESIGN
     expect(withCct({ intensity: 1, color: { r: 0, g: 0, b: 1 }, cctK: null }, 2_000, caps)).toEqual({ intensity: 1, color: null, cctK: 2_700 })
     expect(withCct({ intensity: 1, color: null, cctK: null }, 9_000, caps).cctK).toBe(6_500)
     expect(withColourMode({ intensity: 1, color: null, cctK: 10_000 }, 'temperature', caps).cctK).toBe(6_500)
+  })
+})
+
+describe('the Identify result in words (review finding 17)', () => {
+  it('a request is called a request, and a refusal says why nothing was sent', () => {
+    expect(describeIdentify({ ok: true, message: 'Sent to output "Front": flash at full for 3 s. Nothing confirms that the light received it.' })).toEqual({
+      bad: false,
+      text: 'Identify requested. Sent to output "Front": flash at full for 3 s. Nothing confirms that the light received it.',
+    })
+    expect(describeIdentify({ ok: false, error: 'Output "Front" is switched off, so nothing is sent. Switch Sending on to identify this light.' })).toEqual({
+      bad: true,
+      text: 'Identify not sent: Output "Front" is switched off, so nothing is sent. Switch Sending on to identify this light.',
+    })
   })
 })

@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { absoluteShowPath, isRemotePath, isShowFileName, showFileFromOsArgs, showPathFromArgs } from '../../../src/main/args'
 import { ShowStore } from '../../../src/main/show'
-import { createShowActions, type UnsavedAnswer } from '../../../src/main/showActions'
+import { createShowActions, UNAPPLIED_NOTE, UNCONFIRMED_NOTE, type UnsavedAnswer } from '../../../src/main/showActions'
 import { createShow } from '../../../src/shared/defaults'
 import { serializeShow } from '../../../src/shared/load'
 
@@ -49,7 +49,7 @@ describe('openPath', () => {
     await rm(dir, { recursive: true, force: true })
   })
 
-  function setup(unsaved: UnsavedAnswer) {
+  function setup(unsaved: UnsavedAnswer, drop = false) {
     const store = new ShowStore(createShow('Running show'))
     const log: string[] = []
     const actions = createShowActions({
@@ -58,12 +58,15 @@ describe('openPath', () => {
       dialogs: {
         pickOpenPath: () => Promise.reject(new Error('openPath must not show the open dialog')),
         pickSavePath: () => Promise.resolve(null),
-        confirmUnsaved: () => {
-          log.push('asked')
+        confirmUnsaved: (_name, detail) => {
+          log.push(detail === undefined ? 'asked' : `asked | ${detail}`)
           return Promise.resolve(unsaved)
         },
         confirmStopRunning: () => Promise.reject(new Error('nothing is running in these tests')),
-        confirmDropUnapplied: () => Promise.reject(new Error('not closing in these tests')),
+        confirmDropUnapplied: (note, opening) => {
+          log.push(`open ${opening ?? '?'} without them? ${note === UNCONFIRMED_NOTE ? 'unconfirmed' : note === UNAPPLIED_NOTE ? 'unapplied' : note}`)
+          return Promise.resolve(drop)
+        },
       },
     })
     return { store, log, actions }
@@ -100,6 +103,82 @@ describe('openPath', () => {
     expect(await actions.openPath(good)).toEqual({ ok: false, canceled: true })
     expect(store.current().name).toBe('Edited')
     expect(log).toEqual(['asked'])
+  })
+})
+
+describe('openPath when the control window still holds edits', () => {
+  let dir: string
+  let good: string
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'cue-os-open-edits-'))
+    good = join(dir, 'good.cueshow')
+    await writeFile(good, serializeShow(createShow('From the OS')))
+  })
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true })
+  })
+
+  function setup(o: { unsaved?: UnsavedAnswer; drop?: boolean; running?: boolean }) {
+    const store = new ShowStore(createShow('Current show'))
+    const log: string[] = []
+    const actions = createShowActions({
+      store,
+      engine: { stopAll: () => log.push('stopAll'), status: () => ({ instances: o.running === true ? ['cue-a'] : [] }) },
+      dialogs: {
+        pickOpenPath: () => Promise.reject(new Error('openPath must not show the open dialog')),
+        pickSavePath: () => Promise.resolve(null),
+        confirmUnsaved: (_name, detail) => {
+          log.push(`unsaved? ${detail ?? '-'}`)
+          return Promise.resolve(o.unsaved ?? 'cancel')
+        },
+        confirmStopRunning: ({ nextName, note }) => {
+          log.push(`stop running? next=${nextName ?? '-'} note=${note ?? '-'}`)
+          return Promise.resolve('cancel')
+        },
+        confirmDropUnapplied: (note, opening) => {
+          log.push(`open "${opening ?? '?'}" without them? ${note}`)
+          return Promise.resolve(o.drop ?? false)
+        },
+      },
+    })
+    return { store, log, actions }
+  }
+
+  it('unconfirmed edits on a saved, idle show: asks, and Cancel keeps the current show', async () => {
+    const { store, log, actions } = setup({})
+    expect(await actions.openPath(good, { unconfirmed: true })).toEqual({ ok: false, canceled: true })
+    expect(store.current().name).toBe('Current show')
+    expect(log).toEqual([`open "From the OS" without them? ${UNCONFIRMED_NOTE}`])
+  })
+
+  it('refused edits on a saved, idle show: asks; the operator may open without them', async () => {
+    const { store, log, actions } = setup({ drop: true })
+    expect((await actions.openPath(good, { unapplied: true })).ok).toBe(true)
+    expect(store.current().name).toBe('From the OS')
+    expect(log).toEqual([`open "From the OS" without them? ${UNAPPLIED_NOTE}`, 'stopAll'])
+  })
+
+  it('a dirty show: still ONE question, which says some changes are missing', async () => {
+    const { store, log, actions } = setup({ unsaved: 'cancel' })
+    expect(store.replace({ ...store.current(), name: 'Edited' }).ok).toBe(true)
+    expect(await actions.openPath(good, { unconfirmed: true })).toEqual({ ok: false, canceled: true })
+    expect(store.current().name).toBe('Edited')
+    expect(log).toEqual([`unsaved? ${UNCONFIRMED_NOTE} Save the rest first?`])
+  })
+
+  it('a running show: the stop question carries the note', async () => {
+    const { store, log, actions } = setup({ running: true })
+    expect(await actions.openPath(good, { unconfirmed: true })).toEqual({ ok: false, canceled: true })
+    expect(store.current().name).toBe('Current show')
+    expect(log).toEqual([`stop running? next=From the OS note=${UNCONFIRMED_NOTE}`])
+  })
+
+  it('a bad file is refused before any question, whatever the window holds', async () => {
+    const bad = join(dir, 'bad.cueshow')
+    await writeFile(bad, '{"not": "a show"}')
+    const { log, actions } = setup({})
+    expect((await actions.openPath(bad, { unconfirmed: true })).ok).toBe(false)
+    expect(log).toEqual([])
   })
 })
 

@@ -35,7 +35,7 @@ typedef struct {
     artnet_kind_t kind;
     /* ARTNET_DMX */
     uint16_t port_address; /* 15-bit Net:SubUni */
-    uint8_t sequence;
+    uint8_t sequence;      /* 0: sequencing disabled */
     const uint8_t *slots; /* points into the packet */
     uint16_t slot_count;  /* 1..512 */
     /* ARTNET_POLL */
@@ -47,6 +47,13 @@ typedef struct {
 /* Shape-checks and decodes one UDP payload. On anything other than ARTNET_DMX
  * or ARTNET_POLL the contents of *out are unspecified. */
 artnet_kind_t artnet_parse(const uint8_t *buf, size_t len, artnet_packet_t *out);
+
+/* ArtDmx Sequence runs 1..255 and wraps from 255 to 1; 0 means the sender does
+ * not sequence its packets (callers must not pass 0 here). Returns false if
+ * `seq` is 1 to 19 behind `last`, i.e. a late, reordered packet. A repeat of
+ * `last` is accepted: a duplicated datagram carries the same look, and a
+ * sender that never advances a non-zero sequence must not be locked out. */
+bool artnet_sequence_is_newer(uint8_t last, uint8_t seq);
 
 /* True if this node must answer the given ArtPoll (honours Targeted Mode). */
 bool artnet_poll_wants_reply(const artnet_packet_t *poll, uint16_t my_port_address);

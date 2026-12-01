@@ -241,6 +241,107 @@ static void test_sequence_checks(void)
     CHECK(!cue_arb_net_frame(&arb, &s, d, 512, 102, 2540));
 }
 
+/* Art-Net: the look that stays on the output is the newest one sent, whatever
+ * order the datagrams arrive in. */
+static void test_artnet_late_frame_cannot_undo_newer_look(void)
+{
+    uint8_t old_look[CUE_DMX_SLOTS], new_look[CUE_DMX_SLOTS];
+    fill(old_look, sizeof(old_look), 0xFF);
+    fill(new_look, sizeof(new_look), 0x00);
+    cue_src_id_t a = artnet_src(1);
+    cue_arb_init(&arb);
+    /* normal order */
+    CHECK(cue_arb_net_frame(&arb, &a, old_look, 512, 9, 0));
+    CHECK(cue_arb_net_frame(&arb, &a, old_look, 512, 10, 25));
+    /* 11 (old look) and 12 (new look) are delivered reversed; 11 is the last
+     * packet to arrive and nothing follows it */
+    CHECK(cue_arb_net_frame(&arb, &a, new_look, 512, 12, 50));
+    CHECK(!cue_arb_net_frame(&arb, &a, old_look, 512, 11, 51));
+    CHECK(look_is(60, 0x00));
+    /* ... so the held look is the new one, and the late packet did not
+     * extend the holder's 2.5 s */
+    CHECK_EQ(cue_arb_resolve(&arb, 2550, out), CUE_OWNER_HOLD);
+    CHECK_EQ(out[0], 0x00);
+}
+
+static void test_artnet_sequence_wrap(void)
+{
+    uint8_t x[CUE_DMX_SLOTS], y[CUE_DMX_SLOTS];
+    fill(x, sizeof(x), 1);
+    fill(y, sizeof(y), 2);
+    cue_src_id_t a = artnet_src(1);
+    cue_arb_init(&arb);
+    /* a full trip round the sequence, as the app sends it: 1..255, 1, 2 */
+    uint32_t now = 0;
+    for (int seq = 1; seq <= 255; seq++) {
+        CHECK(cue_arb_net_frame(&arb, &a, x, 512, seq, now += 25));
+    }
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 1, now += 25));
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 2, now += 25));
+    /* reversed delivery across the wrap: 254 (x), then 1 (y) before 255 (x) */
+    cue_arb_init(&arb);
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 254, 0));
+    CHECK(cue_arb_net_frame(&arb, &a, y, 512, 1, 25));
+    CHECK(!cue_arb_net_frame(&arb, &a, x, 512, 255, 26));
+    CHECK(look_is(30, 2));
+}
+
+static void test_artnet_sequence_disabled(void)
+{
+    uint8_t x[CUE_DMX_SLOTS], y[CUE_DMX_SLOTS];
+    fill(x, sizeof(x), 1);
+    fill(y, sizeof(y), 2);
+    cue_src_id_t a = artnet_src(1);
+    cue_arb_init(&arb);
+    /* sequence 0 on every packet: all accepted, last arrival wins */
+    for (uint32_t i = 0; i < 300; i++) {
+        CHECK(cue_arb_net_frame(&arb, &a, (i & 1) ? y : x, 512, 0, i * 25));
+    }
+    CHECK(look_is(300 * 25, 2));
+    /* a sender that turns sequencing off and on again is not compared with
+     * the numbers it used before */
+    cue_arb_init(&arb);
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 50, 0));
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 0, 25));
+    CHECK(cue_arb_net_frame(&arb, &a, y, 512, 45, 50));
+    CHECK(!cue_arb_net_frame(&arb, &a, x, 512, 44, 75));
+    CHECK(look_is(80, 2));
+    /* sACN sequence 0 is an ordinary number: 255 -> 0 is in order, 0 after 1 is late */
+    cue_src_id_t s = sacn_src(1);
+    cue_arb_init(&arb);
+    CHECK(cue_arb_net_frame(&arb, &s, x, 512, 255, 0));
+    CHECK(cue_arb_net_frame(&arb, &s, x, 512, 0, 25));
+    CHECK(cue_arb_net_frame(&arb, &s, x, 512, 1, 50));
+    CHECK(!cue_arb_net_frame(&arb, &s, x, 512, 0, 75));
+}
+
+static void test_artnet_restart_and_repeats(void)
+{
+    uint8_t x[CUE_DMX_SLOTS], y[CUE_DMX_SLOTS];
+    fill(x, sizeof(x), 1);
+    fill(y, sizeof(y), 2);
+    cue_src_id_t a = artnet_src(1);
+    cue_src_id_t b = artnet_src(2);
+    cue_arb_init(&arb);
+    /* a repeated sequence number is accepted */
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 7, 0));
+    CHECK(cue_arb_net_frame(&arb, &a, y, 512, 7, 25));
+    CHECK(look_is(30, 2));
+    /* the app restarts and counts from 1 again while the dongle remembers 7:
+     * its first packets look late, but they do not keep the slot alive, so
+     * after 2.5 s without an accepted packet the sender is taken as new */
+    CHECK(!cue_arb_net_frame(&arb, &a, x, 512, 1, 50));
+    CHECK(!cue_arb_net_frame(&arb, &a, x, 512, 6, 175));
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 8, 225)); /* caught up after 7 packets */
+    cue_arb_init(&arb);
+    CHECK(cue_arb_net_frame(&arb, &a, y, 512, 7, 0));
+    CHECK(!cue_arb_net_frame(&arb, &a, x, 512, 3, 2499));
+    CHECK(cue_arb_net_frame(&arb, &a, x, 512, 3, 2500));
+    CHECK(look_is(2500, 1));
+    /* another controller taking a stale slot starts with no history */
+    CHECK(cue_arb_net_frame(&arb, &b, y, 512, 2, 5000));
+}
+
 #define MS_2POW32 ((uint64_t)1 << 32) /* 49.7 days of milliseconds */
 
 static void test_times_across_2pow32_ms(void)
@@ -292,6 +393,10 @@ const test_case_t arbiter_tests[] = {
     {"hold_after_total_loss", test_hold_after_total_loss},
     {"hold_keeps_most_recent_owner_look", test_hold_keeps_most_recent_owner_look},
     {"sequence_checks", test_sequence_checks},
+    {"artnet_late_frame_cannot_undo_newer_look", test_artnet_late_frame_cannot_undo_newer_look},
+    {"artnet_sequence_wrap", test_artnet_sequence_wrap},
+    {"artnet_sequence_disabled", test_artnet_sequence_disabled},
+    {"artnet_restart_and_repeats", test_artnet_restart_and_repeats},
     {"times_across_2pow32_ms", test_times_across_2pow32_ms},
     {"stale_usb_stays_stale_after_2pow32_ms", test_stale_usb_stays_stale_after_2pow32_ms},
     {NULL, NULL},

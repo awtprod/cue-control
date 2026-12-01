@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { app, dialog, Menu, protocol, screen, type BrowserWindow } from 'electron'
 import type { EngineStatus, MediaCommand } from '../shared/engine'
-import type { OpenResult, ShowState } from '../shared/ipc'
+import type { ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
 import { absoluteShowPath, isRemotePath, isShowFileName, showPathFromArgs } from './args'
 import { Emitter, type MainContext, type SliceRegister } from './context'
@@ -13,11 +13,13 @@ import { createTypedIpc } from './ipc'
 import { preReady as lightingPreReady, register as registerLighting } from './lighting'
 import { createLogger } from './logger'
 import { register as registerMedia } from './media'
+import { register as registerScript } from './script'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
 import { appMenuTemplate } from './appMenu'
-import { createFlushRequester, needsFlushBeforeClose } from './closeFlush'
+import { createFlushRequester, needsFlushBeforeClose, settleEdits, type EditsVerdict, type RendererEdits } from './closeFlush'
 import { checkMedia } from './mediaCheck'
+import { createNetworkMediaReview, MediaTrust, TRUSTED_HOSTS_FILE } from './mediaTrust'
 import { createShowActions, type ShowDialogs } from './showActions'
 import { runDisposers, shutdownExitCode, type NamedDisposer } from './shutdown'
 import { createWindowRegistry } from './windows'
@@ -56,7 +58,9 @@ async function main(): Promise<void> {
   const windows = createWindowRegistry(log.child('windows'))
   const ipc = createTypedIpc(windows, log.child('ipc'))
   const store = new ShowStore()
-  const registry = new MediaRegistry()
+  // Media on network computers is touched only on hosts the operator trusts (mediaTrust.ts).
+  const trust = new MediaTrust({ filePath: join(app.getPath('userData'), TRUSTED_HOSTS_FILE), warn: (m) => log.warn(m) })
+  const registry = new MediaRegistry(undefined, (abs, showFile) => trust.allows(abs, showFile))
   const mediaCommands = new Emitter<[MediaCommand]>(log.child('media-bus'))
   const statusEvents = new Emitter<[EngineStatus]>(log.child('status-bus'))
   const panicEvents = new Emitter<[]>(log.child('panic-bus'))
@@ -98,6 +102,12 @@ async function main(): Promise<void> {
     }
   })
 
+  /** The file a stored media path names, or null when it cannot be resolved or main may not touch it. */
+  const resolveTrustedMedia = (stored: string): string | null => {
+    const abs = resolveMediaPath(stored, store.path())
+    return abs !== null && trust.allows(abs, store.path()) ? abs : null
+  }
+
   const ctx: MainContext = {
     clock,
     engine,
@@ -114,25 +124,64 @@ async function main(): Promise<void> {
       onPanic: (l) => panicEvents.on(l),
     },
     mediaPaths: {
-      resolve: (stored) => resolveMediaPath(stored, store.path()),
+      resolve: resolveTrustedMedia,
       toStored: (abs) => toStoredMediaPath(abs, store.path()),
+      settled: async () => {
+        await networkMedia?.settled()
+      },
     },
     log,
   }
 
   // ---- show store -> engine, protocol allowlist, renderers
+  let networkMedia: ReturnType<typeof createNetworkMediaReview> | null = null
   store.on('changed', (state: ShowState, cause, moved) => {
-    engine.setShow(state.show)
+    // New and Open replace the document; everything else (edits, Save, Save As) is the same show.
+    engine.setShow(state.show, { adopt: cause === 'new' || cause === 'open' || cause === 'launch' })
     refreshMediaAllowlist()
-    ipc.broadcast('show.changed', moved ? { ...state, cause, moved } : { ...state, cause })
+    // Another show: hosts refused for the last one are asked about again. Then ask about new ones.
+    if (cause === 'open' || cause === 'launch' || cause === 'new') networkMedia?.forget()
+    networkMedia?.review()
+    // A show opened from the OS replaces the document without the control window asking for it:
+    // its edits are held back until it has taken this show (see FlushRequester.showReplaced).
+    const replaced = openingFromOs && cause === 'open' ? { replaced: flusher.showReplaced() } : {}
+    ipc.broadcast('show.changed', { ...state, cause, ...(moved ? { moved } : {}), ...replaced })
   })
   store.on('dirty', (dirty) => ipc.broadcast('show.dirty', { dirty }))
 
   const controlWindow = (): BrowserWindow | null => windows.get('control')
 
+  // Closing and a show opened from the OS: main asks the control window for its pending edits first
+  // (bounded), so an edit made just before is never missed.
+  const flusher = createFlushRequester({
+    send: (requestId) => {
+      const control = controlWindow()
+      if (!control || control.isDestroyed() || control.webContents.isDestroyed()) return false
+      ipc.send(control.webContents, 'show.flushRequest', { requestId })
+      return true
+    },
+  })
+  let openingFromOs = false
+
   // ---- show.*
-  ipc.handle('show.get', () => store.get())
-  ipc.handle('show.replace', (show) => store.replace(show), { onInvalid: (error) => ({ ok: false, error }) })
+  ipc.handle('show.get', (_payload, sender) => {
+    if (windows.roleOf(sender) === 'control') flusher.showRead()
+    return store.get()
+  })
+  // After a show opened from the OS replaced the document, whatever the control window sends before
+  // it has taken the new show was typed into the previous one (see FlushRequester.showReplaced): it
+  // is dropped, never applied to the show that was just opened.
+  ipc.handle(
+    'show.replace',
+    (show, sender) => {
+      if (flusher.holdsStaleEdits() && windows.roleOf(sender) === 'control') {
+        log.warn('dropped an edit the control window made to the show that was open before')
+        return { ok: true }
+      }
+      return store.replace(show)
+    },
+    { onInvalid: (error) => ({ ok: false, error }) },
+  )
   const fileFilters = [{ name: 'Cue Control show', extensions: [SHOW_FILE_EXTENSION.slice(1)] }]
   const dialogs: ShowDialogs = {
     async pickOpenPath() {
@@ -185,14 +234,14 @@ async function main(): Promise<void> {
       if (response === cancelId) return 'cancel'
       return unsavedName !== null && response === 0 ? 'save-and-stop' : 'stop'
     },
-    async confirmDropUnapplied(note) {
+    async confirmDropUnapplied(note, opening) {
       const win = controlWindow()
       const opts = {
         type: 'warning' as const,
         title: 'Cue Control',
-        message: 'Close without the changes that were never applied?',
+        message: `${opening === undefined ? 'Close' : `Open "${opening}"`} without the changes that were never applied?`,
         detail: note,
-        buttons: ['Close Without Them', 'Cancel'],
+        buttons: [`${opening === undefined ? 'Close' : 'Open'} Without Them`, 'Cancel'],
         defaultId: 1,
         cancelId: 1,
         noLink: true,
@@ -217,7 +266,12 @@ async function main(): Promise<void> {
     ),
   )
   // Which media files of the loaded show cannot be read (paths from the show, resolved here).
-  ipc.handle('media.check', () => checkMedia(store.current(), { resolve: (stored) => resolveMediaPath(stored, store.path()) }))
+  // A question about the show's network computers is answered first, so the check neither touches
+  // them early nor reports them missing a moment before they are allowed.
+  ipc.handle('media.check', async () => {
+    await networkMedia?.settled()
+    return checkMedia(store.current(), { resolve: resolveTrustedMedia })
+  })
 
   // ---- transport.*
   ipc.handle('transport.go', () => engine.go())
@@ -251,6 +305,7 @@ async function main(): Promise<void> {
   const slices: Array<[string, SliceRegister]> = [
     ['lighting', registerLighting],
     ['media', registerMedia],
+    ['script', registerScript],
   ]
   for (const [name, register] of slices) {
     try {
@@ -308,33 +363,66 @@ async function main(): Promise<void> {
       }),
     ),
   )
+  let controlIsShown: () => void = () => undefined
+  const controlShown = new Promise<void>((done) => {
+    controlIsShown = done
+  })
+  networkMedia = createNetworkMediaReview({
+    trust,
+    current: () => ({ show: store.current(), filePath: store.path() }),
+    ask: (hosts, showName) => {
+      if (control.isDestroyed()) return null
+      const one = hosts.length === 1
+      const question = {
+        type: 'warning' as const,
+        title: 'Cue Control',
+        message: `Allow "${showName}" to use media on ${one ? 'this network computer' : 'these network computers'}?`,
+        detail:
+          `${hosts.map((h) => `\\\\${h}`).join('\n')}\n\n` +
+          `The show names media files there. To check and play them, Cue Control connects to ${one ? 'that computer' : 'those computers'}, and Windows may sign in with your account. ` +
+          'Allow this only for computers you know; it is remembered on this computer. Otherwise those cues are shown as missing media.',
+        buttons: ['Allow', "Don't Allow"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      }
+      // Asked over the control window, so not before it is up (a show given at launch).
+      return controlShown.then(() => dialog.showMessageBox(control, question)).then(({ response }) => response === 0)
+    },
+    onTrusted: () => refreshMediaAllowlist(),
+    warn: (m) => log.warn(m),
+  })
+  networkMedia.review() // the show the app was launched with; asked once the window is up
   control.once('ready-to-show', () => {
     control.show()
+    controlIsShown()
     if (startupError !== null) {
       dialog
         .showMessageBox(control, { type: 'error', title: 'Cue Control', message: startupError })
         .catch((err: unknown) => log.error('could not show the startup error', err))
     }
   })
-  // Closing or opening a show from the OS: ask the control window to send any pending edits first,
-  // so the unsaved-changes prompt includes edits in the window as well as those main already has.
-  const flusher = createFlushRequester({
-    send: (requestId) => {
-      if (control.isDestroyed() || control.webContents.isDestroyed()) return false
-      ipc.send(control.webContents, 'show.flushRequest', { requestId })
-      return true
-    },
-  })
+  // Closing: first ask the control window to send its pending edits, then Save / Don't Save / Cancel
+  // if the show is unsaved.
   ipc.on('show.flushed', ({ requestId, unapplied }, sender) => {
     if (windows.roleOf(sender) === 'control') flusher.answer(requestId, unapplied)
   })
+  control.webContents.on('did-navigate', () => flusher.pageLoaded())
   // What the control window last reported: nothing pending lets a clean close skip the round trip.
-  let rendererState: { pending: boolean; unapplied: boolean } | null = null
+  let rendererState: RendererEdits = null
   ipc.on('show.pending', (state, sender) => {
     if (windows.roleOf(sender) !== 'control') return
     rendererState = state
     editingText = state.editingText
   })
+  // Closing and a show opened from the OS both drop the current show from outside the control
+  // window: its pending edits (a half-typed field included) are asked for first. Edits it reported
+  // and then did not confirm in time are never dropped silently: the question that follows says so.
+  const settleWindowEdits = async (why: string): Promise<EditsVerdict> => {
+    const verdict = await settleEdits({ dirty: () => store.isDirty(), renderer: () => rendererState, request: () => flusher.request() })
+    if (verdict === 'unconfirmed') log.warn(`the control window did not confirm its pending edits before ${why}`)
+    return verdict
+  }
   let closeConfirmed = false
   let asking = false
   // One decision at most (see actions.confirmClose): a running show is never stopped by closing
@@ -342,14 +430,9 @@ async function main(): Promise<void> {
   const confirmClose = async (): Promise<boolean> => {
     const flush = needsFlushBeforeClose({ dirty: store.isDirty(), renderer: rendererState })
     if (!flush && !actions.isRunning()) return true
-    let unapplied = false
-    if (flush) {
-      const answer = await flusher.request()
-      if (answer.timedOut) log.warn('the control window did not confirm its pending edits before closing')
-      unapplied = answer.unapplied
-    }
+    const edits = flush ? await settleWindowEdits('closing') : 'in-sync'
     if (control.isDestroyed()) return true
-    return actions.confirmClose({ unapplied })
+    return actions.confirmClose({ unapplied: edits === 'unapplied', unconfirmed: edits === 'unconfirmed' })
   }
   control.on('close', (event) => {
     if (closeConfirmed) return
@@ -379,14 +462,16 @@ async function main(): Promise<void> {
   }
   // A show file opened from the OS while running: through the same guarded, validated path as
   // File > Open (unsaved-changes prompt, parse and validate before anything is replaced). One at a time.
-  const openPathFromOs = async (path: string): Promise<OpenResult> => {
-    if (needsFlushBeforeClose({ dirty: store.isDirty(), renderer: rendererState })) {
-      const answer = await flusher.request()
-      if (answer.unapplied || (answer.timedOut && (rendererState?.pending || rendererState?.unapplied))) {
-        return { ok: false, canceled: false, error: 'The control window could not apply its pending edits. Return to Cue Control and use File > Open.' }
-      }
+  // File > Open runs in the control window, which sends its edits first; here main has to ask for them.
+  const openPathFromOs = async (path: string) => {
+    const edits = await settleWindowEdits('opening a show from the OS')
+    // The window may still be busy with the previous show; its late edits must not land in this one.
+    openingFromOs = true
+    try {
+      return await actions.openPath(path, { unapplied: edits === 'unapplied', unconfirmed: edits === 'unconfirmed' })
+    } finally {
+      openingFromOs = false
     }
-    return actions.openPath(path)
   }
   let osOpenChain: Promise<void> = Promise.resolve()
   openFromOs = (path: string) => {

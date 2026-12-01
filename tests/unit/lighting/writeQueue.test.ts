@@ -82,6 +82,19 @@ describe('LightWriteQueue', () => {
     expect(t.writes.map((w) => w.b)).toEqual([0, 9, 2])
   })
 
+  it('dropWaiting: the frames still waiting are dropped, the one in flight finishes, and the new frames are the last written', async () => {
+    const clock = new FakeTimers()
+    const t = transport(clock)
+    const q = new LightWriteQueue(t.write, { clock })
+    q.submit([cmd('cct', 1)])
+    await flush()
+    q.submit([cmd('power', 2), cmd('cct', 3)]) // waiting behind the 50 ms spacing
+    q.submit([cmd('power', 4)], true)
+    expect(q.pendingCount).toBe(1)
+    await clock.advance(500)
+    expect(t.writes.map((w) => w.b)).toEqual([1, 4])
+  })
+
   it('after a write times out it writes nothing more until the link is re-established (cancelAll)', async () => {
     const clock = new FakeTimers()
     const t = transport(clock)

@@ -199,3 +199,10 @@ export function describeInstance(inst: Pick<InstanceStatus, 'type' | 'state' | '
       return { state: 'Fading out', short: 'Fading out', time: inst.remainingMs === null ? '' : left(inst.remainingMs) }
   }
 }
+
+/** Cue id -> cue number for the whole show (the first cue wins if an id were ever repeated). */
+export function cueNumbers(show: Pick<Show, 'scenes'>): Map<string, string> {
+  const numbers = new Map<string, string>()
+  for (const s of show.scenes) for (const q of s.cues) if (!numbers.has(q.id)) numbers.set(q.id, q.number)
+  return numbers
+}

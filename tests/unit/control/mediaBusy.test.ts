@@ -228,3 +228,63 @@ describe('cutting while media paths settle', () => {
     }
   })
 })
+
+describe('pasting while media paths settle', () => {
+  it.each(['copy', 'cut'])('keeps the original paste position after a pending %s', async (action) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.select('cue-preshow-wash')
+    const rebase = deferred<boolean>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+
+    const cut = action === 'cut'
+    const copying = c.copySelection(cut)
+    const pasting = c.paste()
+    c.select('cue-logo')
+    rebase.resolve(true)
+    await Promise.all([copying, pasting])
+
+    const names = c.scene?.cues.map((cue) => cue.name)
+    expect(names).toEqual(cut ? ['House music', 'Pre-show wash', 'Logo'] : ['House music', 'Pre-show wash', 'Pre-show wash', 'Logo'])
+    expect(E.findCue(c.session.show, 'cue-preshow-wash') !== null).toBe(!cut)
+  })
+
+  it('cancels Paste when the visible scene changes during the wait', async () => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.select('cue-house-music')
+    await c.copySelection()
+
+    const before = c.session.show
+    const rebase = deferred<boolean>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    const pasting = c.paste()
+    c.selectScene('scene-act1')
+    rebase.resolve(true)
+    await pasting
+
+    expect(c.session.show).toEqual(before)
+  })
+
+  it.each([false, true])('pastes the pending copy with an existing clipboard: %s', async (hasClipboard) => {
+    const { c } = setup(demo())
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.selectScene('scene-preshow')
+    if (hasClipboard) {
+      c.select('cue-preshow-wash')
+      await c.copySelection()
+    }
+    const rebase = deferred<boolean>()
+    vi.spyOn(c.session, 'settled').mockReturnValue(rebase.promise)
+    c.select('cue-house-music')
+    const copying = c.copySelection()
+    const pasting = c.paste()
+    rebase.resolve(true)
+    await Promise.all([copying, pasting])
+
+    const cues = c.session.show.scenes[0]?.cues ?? []
+    expect(cues.filter((cue) => cue.name === 'House music')).toHaveLength(2)
+    expect(cues.filter((cue) => cue.id === 'cue-preshow-wash')).toHaveLength(1)
+    expect(cues).toHaveLength(4)
+  })
+})

@@ -90,7 +90,7 @@ describe('buildPatch / renderUniverses', () => {
         dmx('noout', 'nope', 1, 'dimmer'),
         dmx('noprof', 'a', 1, 'mystery'),
         dmx('ok', 'a', 509, 'dimmer-rgb'),
-        { id: 'ble', name: 'ble', kind: 'ble', driver: 'neewer', deviceName: null, variant: null },
+        { id: 'ble', name: 'ble', kind: 'ble', driver: 'neewer', deviceName: null, deviceId: null, variant: null },
       ],
     })
     const patch = buildPatch(show)

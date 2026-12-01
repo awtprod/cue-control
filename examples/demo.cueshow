@@ -67,6 +67,7 @@
         "kind": "ble",
         "driver": "neewer",
         "deviceName": null,
+        "deviceId": null,
         "variant": null
       }
     ],
@@ -99,6 +100,10 @@
           },
           "release": {
             "on": "next-go"
+          },
+          "script": {
+            "block": 0,
+            "y": 0.177
           },
           "type": "audio",
           "media": {
@@ -135,6 +140,10 @@
           },
           "release": {
             "on": "replaced"
+          },
+          "script": {
+            "block": 0,
+            "y": 0.177
           },
           "type": "light",
           "look": {
@@ -179,6 +188,10 @@
           },
           "release": {
             "on": "replaced"
+          },
+          "script": {
+            "block": 0,
+            "y": 0.247
           },
           "type": "video",
           "media": {
@@ -227,6 +240,10 @@
           "release": {
             "on": "replaced"
           },
+          "script": {
+            "block": 1,
+            "y": 0.098
+          },
           "type": "video",
           "media": {
             "path": "media/test-pattern.webm",
@@ -265,6 +282,10 @@
           },
           "release": {
             "on": "scene-change"
+          },
+          "script": {
+            "block": 1,
+            "y": 0.098
           },
           "type": "light",
           "look": {
@@ -324,6 +345,10 @@
           "release": {
             "on": "none"
           },
+          "script": {
+            "block": 1,
+            "y": 0.28
+          },
           "type": "audio",
           "media": {
             "path": "media/tone.ogg",
@@ -361,6 +386,10 @@
             "on": "cue-start",
             "cueId": "cue-blackout"
           },
+          "script": {
+            "block": 1,
+            "y": 0.439
+          },
           "type": "light",
           "look": {
             "fx-back": {
@@ -395,6 +424,10 @@
           },
           "release": {
             "on": "replaced"
+          },
+          "script": {
+            "block": 2,
+            "y": 0.212
           },
           "type": "light",
           "look": {
@@ -443,6 +476,10 @@
           },
           "release": {
             "on": "replaced"
+          },
+          "script": {
+            "block": 2,
+            "y": 0.28
           },
           "type": "light",
           "look": {
@@ -502,6 +539,10 @@
           "release": {
             "on": "next-go"
           },
+          "script": {
+            "block": 2,
+            "y": 0.28
+          },
           "type": "audio",
           "media": {
             "path": "media/tone.ogg",
@@ -538,6 +579,10 @@
           "release": {
             "on": "replaced"
           },
+          "script": {
+            "block": 2,
+            "y": 0.326
+          },
           "type": "light",
           "look": {
             "fx-front-l": {
@@ -569,5 +614,8 @@
         }
       ]
     }
-  ]
+  ],
+  "script": {
+    "path": "script/lighthouse-keeper.pdf"
+  }
 }

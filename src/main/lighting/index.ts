@@ -6,7 +6,6 @@
 // blackout frame at once. Quitting closes every driver without a blackout (receivers hold the look).
 
 import { app, type WebContents } from 'electron'
-import { SerialPort } from 'serialport'
 import { errorMessage } from '../../shared/errorMessage'
 import type { DmxOutput } from '../../shared/schema'
 import type { MainContext, SliceRegister } from '../context'
@@ -15,11 +14,10 @@ import { BleCommandSender } from './bleCommands'
 import { enableWebBluetooth } from './bluetoothSwitches'
 import { loadOrCreateCid } from './cid'
 import type { DriverContext, DriverFactory } from './driver'
-import { openEnttec } from './enttec'
+import { listRealSerial, openEnttec } from './enttec'
 import { startFrameLoop } from './frameLoop'
 import { FrameSubscribers } from './frameSubscribers'
 import { OutputManager, realTimers } from './outputManager'
-import { listSerialPorts, type RawPortInfo } from './serialPorts'
 import { LightingService } from './service'
 import { listIpv4Interfaces, openArtNet, openSacn } from './udp'
 
@@ -60,11 +58,18 @@ export const register: SliceRegister = (ctx: MainContext) => {
   // ---- Bluetooth: commands to the control window, chooser on its webContents
   let control: WebContents | null = null
   let chooser: BleChooser | null = null
-  const ble = new BleCommandSender((cmd) => {
-    if (control === null || control.isDestroyed()) return false
-    ctx.ipc.send(control, 'ble.command', cmd)
-    return true
-  })
+  const ble = new BleCommandSender(
+    (cmd) => {
+      if (control === null || control.isDestroyed()) return false
+      ctx.ipc.send(control, 'ble.command', cmd)
+      return true
+    },
+    (roster) => {
+      if (control === null || control.isDestroyed()) return false
+      ctx.ipc.send(control, 'ble.fixtures', roster)
+      return true
+    },
+  )
   const onControlLoaded = () => ble.resetAll()
   /** The control window is created after slices register (and could be recreated): follow it. */
   const trackControlWindow = () => {
@@ -108,8 +113,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
   disposers.push(
     ctx.ipc.handle('system.serialPorts', async () => {
       try {
-        // serialport's list() is typed through a transitive package; RawPortInfo is the subset we read.
-        return await listSerialPorts(() => SerialPort.list() as Promise<RawPortInfo[]>)
+        return await listRealSerial()
       } catch (err) {
         log.error('could not list serial ports', err)
         throw new Error(errorMessage(err), { cause: err })
@@ -120,7 +124,9 @@ export const register: SliceRegister = (ctx: MainContext) => {
   disposers.push(ctx.ipc.handle('lighting.testOutput', ({ outputId }) => service.testOutput(outputId)))
   disposers.push(
     ctx.ipc.handle('lighting.identify', ({ fixtureId }) => {
-      if (!service.identify(fixtureId, ctx.clock())) log.warn(`identify: no fixture "${fixtureId}"`)
+      const result = service.identify(fixtureId, ctx.clock())
+      if (!result.ok) log.warn(`identify "${fixtureId}" not started: ${result.error}`)
+      return result
     }),
   )
   disposers.push(ctx.ipc.handle('lighting.subscribeFrames', ({ on }, sender) => subscribers.set(sender, on)))

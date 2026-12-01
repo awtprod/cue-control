@@ -33,12 +33,24 @@ export type MediaCommand =
   | { kind: 'stop-all' }
 
 export const MediaEventSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('started'), instanceId: z.string(), durationMs: z.number().nonnegative().nullable() }),
+  /**
+   * The cue is audible / its first frame is on screen. `positionMs` (video layers) is where in the
+   * file that first frame is: the engine counts a video's media-derived end from this event, over
+   * what is left of the cue's region after that position (DESIGN.md 4.3).
+   */
+  z.object({
+    kind: z.literal('started'),
+    instanceId: z.string(),
+    durationMs: z.number().nonnegative().nullable(),
+    positionMs: z.number().nonnegative().optional(),
+  }),
   /** The media reached its natural end. */
   z.object({ kind: z.literal('ended'), instanceId: z.string() }),
   /** After a fade-out or stop. */
   z.object({ kind: z.literal('stopped'), instanceId: z.string() }),
   z.object({ kind: z.literal('error'), instanceId: z.string(), message: z.string().max(2_000) }),
+  /** The instance keeps playing, but not as cued (e.g. a video whose sound has no working output). */
+  z.object({ kind: z.literal('warning'), instanceId: z.string(), message: z.string().max(2_000) }),
 ])
 export type MediaEvent = z.infer<typeof MediaEventSchema>
 
@@ -71,6 +83,8 @@ export interface EngineError {
   message: string
   /** Engine clock time of the failure. */
   atMs: number
+  /** True when the cue was not stopped: it plays on, but not as cued. */
+  warning?: boolean
 }
 
 export interface EngineStatus {

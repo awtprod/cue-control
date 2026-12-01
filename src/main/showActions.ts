@@ -25,13 +25,32 @@ export interface ShowDialogs {
    * Default and Escape: cancel.
    */
   confirmStopRunning(q: { nextName: string | null; unsavedName: string | null; closing?: boolean; note?: string }): Promise<StopRunningAnswer>
-  /** Closing a saved, idle show whose latest edits were refused: "Close without them?" Default: cancel. */
-  confirmDropUnapplied(note: string): Promise<boolean>
+  /**
+   * A saved, idle show whose latest edits were refused or never confirmed: "Close without them?", or
+   * with `opening` (the next show's name) "Open <name> without them?". Default: cancel.
+   */
+  confirmDropUnapplied(note: string, opening?: string): Promise<boolean>
 }
 
 /** Why some edits cannot be saved: the show refused them (the control window's red bar says why). */
 export const UNAPPLIED_NOTE =
   'Some of your latest changes were never applied to the running show (the red bar in the window says why); they cannot be saved.'
+
+/** The control window said it held edits, then did not confirm them in time (it was busy). */
+export const UNCONFIRMED_NOTE =
+  'The window was busy and did not confirm your latest changes in time, so they may be missing from the show. Cancel and try again to keep them.'
+
+/** What became of the control window's edits when main asked for them (see closeFlush.ts). */
+export interface EditsState {
+  /** The window holds edits the show refused. */
+  unapplied?: boolean
+  /** The window held edits and did not answer in time. */
+  unconfirmed?: boolean
+}
+
+function editsNote(q: EditsState): string | undefined {
+  return q.unapplied === true ? UNAPPLIED_NOTE : q.unconfirmed === true ? UNCONFIRMED_NOTE : undefined
+}
 
 export interface ShowActions {
   save(): Promise<SaveResult>
@@ -41,15 +60,19 @@ export interface ShowActions {
   /** Returns the (possibly unchanged, if cancelled) state. */
   newShow(): Promise<ShowState>
   open(): Promise<OpenResult>
-  /** Open a given show file (from the OS: a double-clicked show file), with the same guard and validation as open(). */
-  openPath(path: string): Promise<OpenResult>
+  /**
+   * Open a given show file (from the OS: a double-clicked show file), with the same guard and
+   * validation as open(). `edits`: what the control window still holds; the question then says so,
+   * and a clean, idle show is no longer replaced without asking.
+   */
+  openPath(path: string, edits?: EditsState): Promise<OpenResult>
   /** True while any cue is live (running, fading or held). */
   isRunning(): boolean
   /**
    * May the control window close? One question at most, covering whatever applies: a running show
-   * (stopped on yes), unsaved changes, and edits that were never applied (`unapplied`).
+   * (stopped on yes), unsaved changes, and edits that were never applied or never confirmed.
    */
-  confirmClose(q: { unapplied: boolean }): Promise<boolean>
+  confirmClose(q: EditsState): Promise<boolean>
 }
 
 function errorMessage(err: unknown): string {
@@ -97,10 +120,14 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
   // A running show (live cues) is never stopped without asking, even when it is saved; one question
   // covers both "running" and "unsaved". Idle shows keep the plain unsaved-changes guard.
   const isRunning = (): boolean => engine.status().instances.length > 0
-  const confirmReplace = async (nextName: string | null): Promise<boolean | string> => {
-    if (!isRunning()) return askDiscard()
+  const confirmReplace = async (nextName: string | null, note?: string): Promise<boolean | string> => {
+    if (!isRunning()) {
+      if (note === undefined) return askDiscard()
+      if (store.isDirty()) return askDiscard(`${note} Save the rest first?`)
+      return dialogs.confirmDropUnapplied(note, nextName ?? 'a new show')
+    }
     const unsavedName = store.isDirty() ? store.current().name || 'Untitled show' : null
-    const answer = await dialogs.confirmStopRunning({ nextName, unsavedName })
+    const answer = await dialogs.confirmStopRunning({ nextName, unsavedName, ...(note === undefined ? {} : { note }) })
     if (answer === 'cancel') return false
     if (answer === 'save-and-stop') {
       const saved = await save()
@@ -118,8 +145,8 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
     }
   }
 
-  const replace = async (loaded: LoadedShow, confirm: boolean): Promise<OpenResult> => {
-    const decision = confirm ? await confirmReplace(loaded.show.name) : true
+  const replace = async (loaded: LoadedShow, confirm: boolean, note?: string): Promise<OpenResult> => {
+    const decision = confirm ? await confirmReplace(loaded.show.name, note) : true
     if (!decision) return { ok: false, canceled: true }
     if (decision === loaded.filePath) {
       const saved = await load(loaded.filePath)
@@ -150,14 +177,14 @@ export function createShowActions(deps: { store: ShowStore; engine: ShowActionsE
       if (!result.ok) return result
       return replace(result.loaded, wasRunning || isRunning())
     },
-    async openPath(path) {
+    async openPath(path, edits = {}) {
       const result = await load(path)
       if (!result.ok) return result
-      return replace(result.loaded, true)
+      return replace(result.loaded, true, editsNote(edits))
     },
     isRunning,
-    async confirmClose({ unapplied }) {
-      const note = unapplied ? UNAPPLIED_NOTE : undefined
+    async confirmClose(edits) {
+      const note = editsNote(edits)
       if (isRunning()) {
         const unsavedName = store.isDirty() ? store.current().name || 'Untitled show' : null
         const answer = await dialogs.confirmStopRunning({ nextName: null, unsavedName, closing: true, ...(note ? { note } : {}) })
