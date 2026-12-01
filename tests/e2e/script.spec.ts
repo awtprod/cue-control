@@ -8,6 +8,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
+import { createLightCue, createShow } from '../../src/shared/defaults'
 import type { CueApi } from '../../src/shared/ipc'
 
 type CueWindow = Window & { cue: CueApi }
@@ -236,6 +237,44 @@ test('a text script: open it, mark cues by clicking, add one from the menu, drag
   await expect(again.getByTestId('script-mark')).toHaveCount(4)
 })
 
+test('a late Word image repositions the standby mark', async () => {
+  const show = createShow('Word with a late image')
+  show.script = { path: join(scripts, 'lighthouse-keeper.docx') }
+  show.scenes[0]!.cues.push(createLightCue({ script: { block: 20, y: 0.5 } }))
+  const file = join(dir, 'late-image.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+
+  const page = await launch(file)
+  await page.getByTestId('toggle-script').click()
+  const word = page.getByTestId('script-word')
+  const scroll = page.getByTestId('script-scroll')
+  const mark = page.locator('[data-testid="script-mark"][data-standby="true"]')
+  const markPosition = async () => {
+    const pane = await scroll.boundingBox()
+    const tag = await mark.boundingBox()
+    if (!pane || !tag) return -1
+    return (tag.y - pane.y) / pane.height
+  }
+  const nearTarget = async () => Math.abs(await markPosition() - 0.3)
+  await expect.poll(nearTarget).toBeLessThan(0.05)
+  await scroll.evaluate((el) => { el.style.overflowAnchor = 'none' })
+
+  const src = `data:image/png;base64,${readFileSync(join(root, 'examples/media/logo.png')).toString('base64')}`
+  // Delay an embedded raster image above the mark until after Follow has positioned the script.
+  await word.evaluate((el, data) => new Promise<void>((resolve, reject) => {
+    const block = el.querySelector('.script-para[data-block="0"] > div')
+    if (!block) throw new Error('First Word block is missing')
+    const image = document.createElement('img')
+    image.addEventListener('load', () => resolve(), { once: true })
+    image.addEventListener('error', () => reject(new Error('Embedded test image did not load')), { once: true })
+    block.append(image)
+    image.src = data
+  }), src)
+  await expect(word.locator('img')).toBeVisible()
+  await expect.poll(nearTarget).toBeLessThan(0.05)
+  await page.screenshot({ path: join(root, 'test-results/script-word-image-follow.png') })
+})
+
 test('Word scripts are converted and shown; unreadable files are refused with a reason', async () => {
   const page = await launch()
   await page.getByTestId('toggle-script').click()
@@ -263,6 +302,51 @@ test('Word scripts are converted and shown; unreadable files are refused with a 
   rmSync(gone)
   await page.getByTestId('script-reload').click()
   await expect(page.getByTestId('script-error')).toContainText('missing')
+})
+
+test('Save As during Word conversion keeps the originally picked script', async () => {
+  const originalDir = join(dir, 'original')
+  const movedDir = join(dir, 'moved')
+  mkdirSync(originalDir)
+  mkdirSync(movedDir)
+  const original = join(originalDir, 'original.cueshow')
+  const moved = join(movedDir, 'moved.cueshow')
+  const word = join(originalDir, 'script.docx')
+  cpSync(join(scripts, 'lighthouse-keeper.docx'), word)
+  writeFileSync(original, JSON.stringify(createShow('A show with a script')))
+  const page = await launch(original)
+  const a = app as ElectronApplication
+  await nextOpenDialog(word)
+  await a.evaluate(({ dialog, utilityProcess }, destination) => {
+    dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath: destination })
+    const fork = utilityProcess.fork.bind(utilityProcess)
+    utilityProcess.fork = (...args) => {
+      const child = fork(...args)
+      if (args[2]?.serviceName === 'Cue Control Word reader') {
+        utilityProcess.fork = fork
+        const post = child.postMessage.bind(child)
+        const state = globalThis as { deliverScriptBytes?: () => void }
+        child.postMessage = (bytes: unknown, transfer) => {
+          state.deliverScriptBytes = () => post(bytes, transfer)
+        }
+      }
+      return child
+    }
+  }, moved)
+
+  await page.getByTestId('toggle-script').click()
+  await page.getByTestId('script-open-empty').click()
+  await expect.poll(() => a.evaluate(() => typeof (globalThis as { deliverScriptBytes?: () => void }).deliverScriptBytes)).toBe('function')
+  await page.getByRole('button', { name: 'Save as…', exact: true }).click()
+  await expect.poll(() => page.evaluate(async () => (await (window as unknown as CueWindow).cue.invoke('show.get')).filePath)).toBe(moved)
+  await a.evaluate(() => (globalThis as { deliverScriptBytes?: () => void }).deliverScriptBytes?.())
+  await expect(page.getByTestId('script-word')).toContainText('Not while I keep the light.')
+
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const saved = () => JSON.parse(readFileSync(moved, 'utf8')) as { script: { path: string } | null }
+  await expect.poll(() => saved().script).toEqual({ path: word })
+  await page.getByTestId('script-reload').click()
+  await expect(page.getByTestId('script-word')).toContainText('Not while I keep the light.')
 })
 
 test('a scanned PDF (JPEG 2000 page image) is drawn', async () => {

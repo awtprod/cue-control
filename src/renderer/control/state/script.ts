@@ -158,12 +158,13 @@ export class ScriptController {
       this.c.toast('Show mode is on: switch to Edit to choose the script.')
       return
     }
-    // A picked path is stored relative to the show file as it is now: wait for a Save As re-pointing.
     const generation = this.c.session.generation
     if (!(await this.c.session.settled()) || this.c.session.generation !== generation) return
     let r: ScriptLoadResult | null
+    let path: string | null = null
     try {
       r = await this.api.invoke('script.pick')
+      if (r?.ok && this.c.session.generation === generation) path = await this.c.pathForPickedFile(r.path)
     } catch (err) {
       if (this.c.session.generation === generation) this.c.error(`The file picker failed: ${message(err)}`)
       return
@@ -173,7 +174,8 @@ export class ScriptController {
       this.c.error(`Could not open ${r.name}: ${r.error}.`)
       return
     }
-    const picked = r
+    if (path === null || !this.c.editable) return
+    const picked = { ...r, path }
     this.loadSeq++
     this.store.set((s) => ({ ...s, doc: { ...picked, status: 'ready' }, open: true, sideTab: 'script' }))
     savePrefs(this.store.get())

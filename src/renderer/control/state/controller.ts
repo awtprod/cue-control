@@ -740,19 +740,25 @@ export class Controller {
     this.ui.set((u) => ({ ...u, sceneId: scene.id, selection: [id], anchor: id, focus: id }))
   }
 
+  /** Store a picked absolute path relative to the current show when possible. */
+  async pathForPickedFile(path: string): Promise<string | null> {
+    if (!(await this.session.settled())) return null
+    const { filePath } = this.session.store.get()
+    if (filePath === null) return path
+    const paths = await this.api.invoke('show.mapMediaPaths', { paths: [path], from: null, to: filePath })
+    if (!(await this.session.settled())) return null
+    // The absolute path remains valid if another Save As moved the show during the mapping.
+    return this.session.store.get().filePath === filePath && Object.hasOwn(paths, path) ? paths[path] ?? path : path
+  }
+
   /** The native picker through main (media.pick), with its probe. Never throws. */
   private async pick(kind: MediaKind): Promise<{ ok: true; ref: MediaRef | null } | { ok: false }> {
     try {
       let ref = await this.api.invoke('media.pick', { kind })
       if (ref !== null) {
-        if (!(await this.session.settled())) return { ok: true, ref: null }
-        const { filePath } = this.session.store.get()
-        if (filePath !== null) {
-          const paths = await this.api.invoke('show.mapMediaPaths', { paths: [ref.path], from: null, to: filePath })
-          if (!(await this.session.settled())) return { ok: true, ref: null }
-          // Keep the picked absolute path if another Save As moved the show during the mapping.
-          if (this.session.store.get().filePath === filePath && Object.hasOwn(paths, ref.path)) ref = { ...ref, path: paths[ref.path] as string }
-        }
+        const path = await this.pathForPickedFile(ref.path)
+        if (path === null) return { ok: true, ref: null }
+        if (path !== ref.path) ref = { ...ref, path }
       }
       if (ref !== null && ref.kind !== 'image' && ref.durationMs === null) {
         this.toast(`Added ${ref.path.split(/[\\/]/).pop() ?? 'the file'}, but its length could not be read: the cue plays to the end of the file and then cuts.`)
