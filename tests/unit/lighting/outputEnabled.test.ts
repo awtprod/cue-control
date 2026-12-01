@@ -23,7 +23,7 @@ function harness(factory: DriverFactory, timers: Timers = new FakeTimers()) {
   const manager = new OutputManager({ factory, timers, log: testLogger() })
   const frames: LightingFrame[] = []
   const service = new LightingService({
-    engine: { lightFrame: () => new Map([['f', full]]) },
+    engine: { lightFrame: () => new Map([['f', full]]), status: () => ({ blackout: false }) },
     manager,
     ble: new BleCommandSender(() => true),
     log: testLogger(),
@@ -106,7 +106,7 @@ describe('DMX output enabled switch', () => {
       log: testLogger(),
     })
     const service = new LightingService({
-      engine: { lightFrame: () => new Map([['f', full], ['g', full]]) },
+      engine: { lightFrame: () => new Map([['f', full], ['g', full]]), status: () => ({ blackout: false }) },
       manager,
       ble: new BleCommandSender(() => true),
       log: testLogger(),

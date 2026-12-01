@@ -1,8 +1,10 @@
 import { SerialPortMock } from 'serialport'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DriverContext } from '../../../src/main/lighting/driver'
-import { ENTTEC_BAUD_RATE, openEnttec, type SerialLike } from '../../../src/main/lighting/enttec'
+import { ENTTEC_BAUD_RATE, openEnttec, portForSerial, type SerialLike } from '../../../src/main/lighting/enttec'
 import { encodeEnttecSendDmx } from '../../../src/main/lighting/packets'
+import type { SerialPortInfo } from '../../../src/shared/ipc'
+import { DmxOutputSchema } from '../../../src/shared/schema'
 import { testLogger } from './helpers'
 
 const PATH = '/dev/ttyACM-test'
@@ -65,7 +67,7 @@ function ctx(faults: Error[]): DriverContext {
   return { onFault: (e) => faults.push(e), onSendError: () => undefined, log: testLogger() }
 }
 
-const output = { id: 'usb', name: 'usb', kind: 'enttec-pro' as const, enabled: true, portPath: PATH }
+const output = { id: 'usb', name: 'usb', kind: 'enttec-pro' as const, enabled: true, portPath: PATH, serialNumber: null as string | null }
 const frame = (v: number) => new Uint8Array(512).fill(v)
 
 async function settle(): Promise<void> {
@@ -250,6 +252,107 @@ describe('lighting.testOutput proof (serial)', () => {
     const result = await manager.test('usb', frame(0x42))
     expect(result).toEqual({ ok: true, proof: 'port-accepting', message: `Port ${PATH} is open and accepting data. Nothing confirms that a DMX device is listening.` })
     expect([...recording().subarray(0, 6)]).toEqual([0x7e, 6, 0x01, 0x02, 0x00, 0x42]) // the frame really was written
+    await manager.dispose()
+  })
+})
+
+describe('which dongle: the saved serial number decides, not the port name (review finding 11)', () => {
+  const OTHER = '/dev/ttyACM-other'
+  const port = (path: string, serialNumber: string | null): SerialPortInfo => ({ path, serialNumber, manufacturer: null, vendorId: '303a', productId: '1001', label: `Dongle - ${path}` })
+  const saved = { ...output, serialNumber: 'DMX-A' }
+  const opened: string[] = []
+  const opener = (path: string): SerialLike => {
+    opened.push(path)
+    return recordingOpener([], ports)(path)
+  }
+  beforeEach(() => {
+    MockBinding.createPort(OTHER, { record: true, vendorId: '303a', productId: '1001' })
+    opened.length = 0
+  })
+
+  it('two adapters, enumeration reversed: the saved port name now belongs to the other adapter, and the frames follow the saved one', async () => {
+    // At pairing DMX-A was on PATH. After re-plugging, the system gave PATH to DMX-B.
+    const listPorts = () => Promise.resolve([port(PATH, 'DMX-B'), port(OTHER, 'DMX-A')])
+    const driver = await openEnttec(saved, ctx([]), { opener, listPorts })
+    expect(opened).toEqual([OTHER])
+    driver.send(frame(0x33))
+    await settle()
+    expect([...recording()]).toEqual([...encodeEnttecSendDmx(frame(0x33))])
+    await driver.close()
+    // The original order still opens the saved port.
+    opened.length = 0
+    const again = await openEnttec(saved, ctx([]), { opener, listPorts: () => Promise.resolve([port(OTHER, 'DMX-B'), port(PATH, 'DMX-A')]) })
+    expect(opened).toEqual([PATH])
+    await again.close()
+  })
+
+  it('the saved adapter is unplugged and another device took its port name: nothing is opened or written', async () => {
+    const listPorts = () => Promise.resolve([port(PATH, 'DMX-B')])
+    await expect(openEnttec(saved, ctx([]), { opener, listPorts })).rejects.toThrow(
+      `The USB interface saved for this output (serial number DMX-A) is not connected. ${PATH} is now a different device (Dongle - ${PATH}), so nothing is sent to it.`,
+    )
+    await expect(openEnttec(saved, ctx([]), { opener, listPorts: () => Promise.resolve([]) })).rejects.toThrow('The USB interface saved for this output (serial number DMX-A) is not connected.')
+    // A port that reports no serial number is not the saved interface either.
+    await expect(openEnttec(saved, ctx([]), { opener, listPorts: () => Promise.resolve([port(PATH, null)]) })).rejects.toThrow(/is not connected/)
+    expect(opened).toEqual([])
+  })
+
+  it('a port list that cannot be read is not a reason to open the saved port name unchecked', async () => {
+    await expect(openEnttec(saved, ctx([]), { opener, listPorts: () => Promise.reject(new Error('Listing serial ports took longer than 5000 ms')) })).rejects.toThrow(/took longer/)
+    expect(opened).toEqual([])
+  })
+
+  it('clones that share a serial number: even the saved port name cannot identify the unit', () => {
+    expect(() => portForSerial([port(OTHER, 'A50285BI'), port(PATH, 'A50285BI')], 'A50285BI', PATH)).toThrow(/cannot be distinguished/)
+    // Windows reports the same serial number in upper case: still the same interface.
+    expect(portForSerial([port(PATH, 'OTHER'), port(OTHER, 'AB12CD')], 'ab12cd', PATH)).toBe(OTHER)
+    expect(() => portForSerial([port(OTHER, 'A50285BI'), port('/dev/ttyACM-third', 'A50285BI')], 'A50285BI', PATH)).toThrow(/2 connected USB interfaces report serial number A50285BI/)
+  })
+
+  it('a show saved before serial numbers (or a typed port): the port name is used as before, without asking for the list', async () => {
+    let listed = 0
+    const listPorts = () => {
+      listed++
+      return Promise.resolve([port(PATH, 'DMX-B')])
+    }
+    const old = DmxOutputSchema.parse({ id: 'usb', kind: 'enttec-pro', portPath: PATH }) // as an older file has it
+    expect(old).toMatchObject({ serialNumber: null, enabled: true })
+    if (old.kind !== 'enttec-pro') throw new Error('unreachable')
+    const driver = await openEnttec(old, ctx([]), { opener, listPorts })
+    expect(opened).toEqual([PATH])
+    expect(listed).toBe(0)
+    await driver.close()
+  })
+
+  it('through the output manager: a reconnect is checked again, reports the reason while the adapter is away, and recovers on its new port', async () => {
+    const { OutputManager, realTimers } = await import('../../../src/main/lighting/outputManager')
+    let list = [port(PATH, 'DMX-A'), port(OTHER, 'DMX-B')]
+    const manager = new OutputManager({
+      factory: (o, c) => (o.kind === 'enttec-pro' ? openEnttec(o, c, { opener, listPorts: () => Promise.resolve(list) }) : Promise.reject(new Error('x'))),
+      timers: realTimers(() => performance.now()),
+      log: testLogger(),
+      initialBackoffMs: 20,
+      maxBackoffMs: 40,
+    })
+    manager.reconcile([saved])
+    await settle()
+    expect(manager.health()['usb']).toMatchObject({ state: 'ok' })
+    expect(opened).toEqual([PATH])
+    // USB is re-enumerated: the open port dies, and its name now belongs to the other adapter.
+    list = [port(PATH, 'DMX-B')]
+    const first = ports[0] as SerialPortMock
+    await new Promise<void>((resolve) => first.close(() => resolve(), new Error('device unplugged')))
+    await vi.waitFor(() => expect(manager.health()['usb']?.error).toMatch(/serial number DMX-A\) is not connected/), { timeout: 2_000, interval: 5 })
+    expect(opened).toEqual([PATH]) // the other adapter on the old name was never opened
+    expect(await manager.test('usb', frame(1))).toMatchObject({ ok: false })
+    // The saved adapter comes back under another name.
+    list = [port(PATH, 'DMX-B'), port(OTHER, 'DMX-A')]
+    await vi.waitFor(() => expect(manager.health()['usb']?.state).toBe('ok'), { timeout: 2_000, interval: 5 })
+    expect(opened.at(-1)).toBe(OTHER)
+    expect(opened.filter((p) => p === PATH)).toHaveLength(1)
+    const proof = await manager.test('usb', frame(0x42))
+    expect(proof).toMatchObject({ ok: true, proof: 'port-accepting' })
+    expect(proof.ok ? proof.message : '').toContain(`Port ${OTHER} is open and accepting data (the interface with serial number DMX-A)`)
     await manager.dispose()
   })
 })

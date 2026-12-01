@@ -110,6 +110,7 @@ export class AudioPlayer {
   constructor(private readonly opts: AudioPlayerOptions) {
     this.devices = new DeviceContexts<SinkContext>({
       create: () => new AudioContext({ latencyHint: 'interactive' }),
+      retryInitialResume: true,
       listOutputs: listAudioOutputs,
       log: opts.log,
       setTimeout: (fn, ms) => window.setTimeout(fn, ms),
@@ -169,14 +170,9 @@ export class AudioPlayer {
 
   /** A running context for the cue's device, else the default (logged); throws when nothing can play. */
   private async runningContext(deviceId: string | null): Promise<{ ctx: SinkContext; deviceKey: string; fallback: boolean }> {
-    const r = await this.devices.get(deviceId)
-    if (await this.devices.ensureRunning(r.ctx)) return r
-    if (r.deviceKey !== '') {
-      this.opts.log('warn', `audio output ${r.deviceKey} is not running; playing on the system default`)
-      const d = await this.devices.get(null)
-      if (await this.devices.ensureRunning(d.ctx)) return { ...d, fallback: true }
-    }
-    throw new Error('The audio output is not running')
+    const r = await this.devices.getRunning(deviceId)
+    if (!r.running) throw new Error('The audio output is not running')
+    return r
   }
 
   private async start(voice: Voice, url: string): Promise<void> {

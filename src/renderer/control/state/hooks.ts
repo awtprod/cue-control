@@ -2,6 +2,7 @@ import { createContext, useContext } from 'react'
 import type { Controller } from './controller'
 import type { SessionState } from './session'
 import { useStore } from './store'
+import type { ScriptState } from './script'
 import type { StatusState, UiState } from './ui'
 
 export const ControllerContext = createContext<Controller | null>(null)
@@ -22,4 +23,8 @@ export function useUi<S>(selector: (s: UiState) => S, equal?: (a: S, b: S) => bo
 
 export function useStatus<S>(selector: (s: StatusState) => S, equal?: (a: S, b: S) => boolean): S {
   return useStore(useController().status, selector, equal)
+}
+
+export function useScript<S>(selector: (s: ScriptState) => S, equal?: (a: S, b: S) => boolean): S {
+  return useStore(useController().scripts.store, selector, equal)
 }

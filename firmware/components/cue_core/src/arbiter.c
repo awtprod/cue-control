@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "cue/artnet.h"
 #include "cue/sacn.h"
 
 /* 64-bit milliseconds do not wrap (5.8e8 years). A timestamp in the future
@@ -49,15 +50,23 @@ static bool net_holder_fresh(const cue_arbiter_t *a, uint64_t now_ms)
     return a->net_held && fresh(a->net_last_ms, now_ms);
 }
 
+static bool seq_is_newer(cue_src_kind_t kind, uint8_t last, uint8_t seq)
+{
+    return kind == CUE_SRC_ARTNET ? artnet_sequence_is_newer(last, seq) : sacn_sequence_is_newer(last, seq);
+}
+
 bool cue_arb_net_frame(cue_arbiter_t *a, const cue_src_id_t *src, const uint8_t *slots, size_t n, int seq,
                        uint64_t now_ms)
 {
     if (src == NULL || src->kind == CUE_SRC_NONE || src->kind == CUE_SRC_USB) {
         return false;
     }
+    if (src->kind == CUE_SRC_ARTNET && seq == 0) {
+        seq = -1; /* ArtDmx Sequence 0: the sender does not sequence */
+    }
     bool holder = a->net_held && cue_src_equal(&a->net_id, src);
     if (holder && fresh(a->net_last_ms, now_ms)) {
-        if (seq >= 0 && a->net_seq_valid && !sacn_sequence_is_newer(a->net_seq, (uint8_t)seq)) {
+        if (seq >= 0 && a->net_seq_valid && !seq_is_newer(src->kind, a->net_seq, (uint8_t)seq)) {
             return false;
         }
     } else if (!holder && net_holder_fresh(a, now_ms)) {
@@ -70,9 +79,10 @@ bool cue_arb_net_frame(cue_arbiter_t *a, const cue_src_id_t *src, const uint8_t 
         a->net_held = true;
         a->net_seq_valid = false;
     }
+    /* An unsequenced frame leaves no history to compare the next one with. */
+    a->net_seq_valid = seq >= 0;
     if (seq >= 0) {
         a->net_seq = (uint8_t)seq;
-        a->net_seq_valid = true;
     }
     a->net_last_ms = now_ms;
     store(a->net, slots, n);

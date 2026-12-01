@@ -10,6 +10,7 @@
 // evaluated analytically so a second fade can start exactly where the first one is.
 
 import { applyCurve } from '../../shared/curves'
+import { LATE_START_THRESHOLD_MS, lateOffsetMs } from '../../shared/mediaTiming'
 import type { Curve } from '../../shared/schema'
 
 export type Segment =
@@ -20,8 +21,7 @@ export type Segment =
 /** Points per curved fade. Linear fades need two. 32 linear pieces keep an s-curve within 0.2 %. */
 export const CURVE_POINTS = 32
 
-/** Late starts up to this are played as if on time (DESIGN.md 5). */
-export const LATE_START_THRESHOLD_MS = 50
+export { LATE_START_THRESHOLD_MS, lateOffsetMs }
 
 export function fadeIn(curve: Curve, fullMs: number, offsetMs = 0): Segment {
   if (fullMs <= 0 || offsetMs >= fullMs) return { kind: 'hold', level: 1 }
@@ -95,7 +95,7 @@ export function clamp01(v: number): number {
 
 /** Where a late start begins inside the media, honouring trim and loop. Seconds. */
 export function startOffsetSec(opts: { inMs: number; outMs: number | null; loop: boolean; lateMs: number; mediaMs: number | null }): number {
-  const late = opts.lateMs > LATE_START_THRESHOLD_MS ? opts.lateMs : 0
+  const late = lateOffsetMs(opts.lateMs)
   const end = regionEndMs(opts.inMs, opts.outMs, opts.mediaMs)
   let pos = opts.inMs + late
   if (opts.loop && end !== null && end > opts.inMs && pos >= end) pos = opts.inMs + ((pos - opts.inMs) % (end - opts.inMs))
@@ -106,9 +106,4 @@ export function startOffsetSec(opts: { inMs: number; outMs: number | null; loop:
 export function regionEndMs(inMs: number, outMs: number | null, mediaMs: number | null): number | null {
   const end = outMs !== null && mediaMs !== null ? Math.min(outMs, mediaMs) : (outMs ?? mediaMs)
   return end === null ? null : Math.max(inMs, end)
-}
-
-/** The fade-in offset a late start skips (0 when within the threshold). */
-export function lateOffsetMs(lateByMs: number): number {
-  return lateByMs > LATE_START_THRESHOLD_MS ? lateByMs : 0
 }

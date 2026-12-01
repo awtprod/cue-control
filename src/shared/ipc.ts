@@ -6,6 +6,7 @@ import type { EngineStatus, FixtureState, MediaCommand } from './engine'
 import { MediaEventSchema } from './engine'
 import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
 import type { ShowProblem } from './problems'
+import type { ScriptLoadResult } from './script'
 import { MediaKindSchema, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
 
 export * from './ipcChannels'
@@ -79,6 +80,14 @@ export type TestOutputProof = 'sending' | 'port-accepting'
 
 export type TestOutputResult = { ok: true; proof: TestOutputProof; message: string } | { ok: false; error: string }
 
+/**
+ * lighting.identify. `ok: true` only says the flash was requested: nothing confirms that the light
+ * showed it. `ok: false`: something known here stops it (blackout, an output that is off or not
+ * working, a fixture that is not patched, a Bluetooth light that is not connected) and nothing was
+ * requested.
+ */
+export type IdentifyResult = { ok: true; message: string } | { ok: false; error: string }
+
 // ---------- invoke: request schemas ----------
 
 const none = z.undefined()
@@ -128,6 +137,10 @@ export const invokeRequestSchemas = {
   }),
   /** Which media files of the loaded show cannot be read right now (main resolves the paths itself). */
   'media.check': none,
+  /** Shows a file dialog for the show's script and reads the picked file. */
+  'script.pick': none,
+  /** Reads the loaded show's script again (the path comes from main's copy of the show). */
+  'script.load': none,
 } as const satisfies Record<InvokeChannel, z.ZodType>
 
 export interface InvokeResults {
@@ -155,11 +168,15 @@ export interface InvokeResults {
   'system.serialPorts': SerialPortInfo[]
   'system.networkInterfaces': NetworkInterfaceInfo[]
   'lighting.testOutput': TestOutputResult
-  'lighting.identify': void
+  'lighting.identify': IdentifyResult
   'lighting.subscribeFrames': void
   /** stored path -> stored path relative to `to` (unchanged when it cannot be resolved). */
   'show.mapMediaPaths': Record<string, string>
   'media.check': MediaCheckResult
+  /** null when cancelled. Otherwise includes the absolute picked path and its content or read error. */
+  'script.pick': ScriptLoadResult | null
+  /** null when the loaded show has no script. */
+  'script.load': ScriptLoadResult | null
 }
 
 /** Cues of the loaded show whose media file cannot be read (missing, unreadable, or unresolvable). */
@@ -198,7 +215,8 @@ export const sendPayloadSchemas = {
   }),
   /**
    * Control window -> main: the answer to `show.flushRequest`. `unapplied` is true when the working
-   * copy holds edits main rejected (they cannot be saved).
+   * copy holds edits main rejected (they cannot be saved). Also the answer to a `show.changed` that
+   * carries `replaced` (its value as `requestId`, `unapplied` false).
    */
   'show.flushed': z.object({ requestId: z.number().int().nonnegative(), unapplied: z.boolean() }),
   /** Control window -> main: outstanding edits and whether native Edit commands belong to a text field. */
@@ -274,10 +292,20 @@ export interface BleCommand {
   fixtureId: string
   driver: 'neewer'
   deviceName: string | null
+  /** The saved Bluetooth id of the unit (see FixtureSchema), null when only the name is known. */
+  deviceId: string | null
   variant: string | null
   state: FixtureState
-  /** Power off and release the device because the fixture left the show. */
-  retired?: boolean
+  /** The engine's blackout is on: the bridge must not light this fixture for a test flash either. */
+  blackout: boolean
+}
+
+/**
+ * Main -> control: the ids of every Bluetooth fixture in the loaded show, sent whenever that set
+ * changes (and after the window loads). The bridge disconnects and forgets every other light.
+ */
+export interface BleFixtureRoster {
+  fixtureIds: string[]
 }
 
 /** Main -> control: devices found by a pending `navigator.bluetooth.requestDevice()` scan. */
@@ -316,8 +344,13 @@ export interface MediaProbeRequest {
 }
 
 export interface EventPayloads {
-  /** `moved` is set for `saveAs`: the show file path before and after (to re-point relative media paths). */
-  'show.changed': ShowState & { cause: ShowChangeCause; moved?: { from: string | null; to: string } }
+  /**
+   * `moved` is set for `saveAs`: the show file path before and after (to re-point relative media paths).
+   * `replaced` is set when main replaced the show without the control window asking (a show opened
+   * from the OS): the control window answers `show.flushed` with it as `requestId` in the same step
+   * in which it takes the show, and main drops the edits that reach it before that answer.
+   */
+  'show.changed': ShowState & { cause: ShowChangeCause; moved?: { from: string | null; to: string }; replaced?: number }
   /** The application menu (main) asks the control window to run one of its actions. */
   'menu.command': { command: MenuCommand }
   /** Main is about to decide whether closing needs Save / Don't Save / Cancel: send pending edits, then answer `show.flushed`. */
@@ -326,6 +359,7 @@ export interface EventPayloads {
   'engine.status': EngineStatus
   'lighting.frame': LightingFrame
   'ble.command': BleCommand
+  'ble.fixtures': BleFixtureRoster
   'ble.devices': BleDeviceList
   'media.command': RendererMediaCommand
   'media.probe': MediaProbeRequest

@@ -2,24 +2,26 @@
 // Components call these; they never talk to window.cue or the session directly for actions.
 
 import type { EngineStatus } from '../../../shared/engine'
-import { errorMessage } from '../../../shared/errorMessage'
-import type { CueApi, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
+import { invokeErrorMessage as message } from './invokeError'
+import type { CueApi, EventPayloads, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
-import type { Cue, CueType, MediaKind, MediaRef, Scene, Show } from '../../../shared/schema'
+import type { Cue, CueType, MediaKind, MediaRef, Scene, ScriptAnchor, Show } from '../../../shared/schema'
 import { copyCues, pasteCues, readClipboard } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
 import { firstEnabledStepIndex, goPlan, nextGoReleaseLabels, type GoPlan } from '../model/steps'
 import * as E from '../model/edits'
+import { placementFor } from '../model/script'
 import { createFrameFeed, type FrameFeed } from './frames'
+import { ScriptController } from './script'
 import { ShowSession } from './session'
 import type { Store } from './store'
 import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type MediaAction, type Mode, type StatusState, type UiState } from './ui'
 
-/** A failed invoke in plain words: Electron's "Error invoking remote method" wrapper removed, then the shared helper. */
-function message(err: unknown): string {
-  const m = err instanceof Error ? err.message : String(err)
-  return errorMessage(m.replace(/^Error invoking remote method '[^']+':\s*/, ''))
+
+/** A cue added at a point of the script: it goes in the cue list in script order (placementFor). */
+export interface CuePlacement {
+  script: ScriptAnchor
 }
 
 export class Controller {
@@ -33,6 +35,8 @@ export class Controller {
   private masterPending: number | null = null
 
   readonly frames: FrameFeed
+  /** The script pane: its document, preferences and cue marks. */
+  readonly scripts: ScriptController
 
   constructor(
     readonly api: CueApi,
@@ -46,16 +50,13 @@ export class Controller {
       }),
     })
     this.ui.set((u) => ({ ...u, sceneId: initial.show.scenes[0]?.id ?? null }))
+    this.scripts = new ScriptController(this, api)
   }
 
   /** Wire main's events. Returns an unsubscribe. */
   connect(): () => void {
     const offs = [
-      this.api.on('show.changed', (state) => {
-        const generation = this.session.generation
-        this.session.onShowChanged(state)
-        if (this.session.generation !== generation) this.afterReset()
-      }),
+      this.api.on('show.changed', (state) => this.showChanged(state)),
       this.api.on('show.dirty', ({ dirty }) => this.session.onDirty(dirty)),
       // Main is deciding whether closing needs Save / Don't Save: send pending edits first.
       this.api.on('show.flushRequest', ({ requestId }) => {
@@ -69,6 +70,7 @@ export class Controller {
       this.api.on('engine.status', (s) => this.onStatus(s)),
       this.api.on('menu.command', ({ command }) => this.runMenu(command)),
       this.reportPending(),
+      this.scripts.connect(),
     ]
     void this.checkMedia()
     this.api.invoke('transport.status').then(
@@ -76,6 +78,17 @@ export class Controller {
       (err: unknown) => this.error(`Could not read the engine status: ${message(err)}`),
     )
     return () => offs.forEach((off) => off())
+  }
+
+  /** Main's `show.changed`. */
+  showChanged(state: EventPayloads['show.changed']): void {
+    const generation = this.session.generation
+    this.session.onShowChanged(state)
+    if (this.session.generation !== generation) this.afterReset()
+    // Main replaced the show without this window asking and drops this window's edits until it hears
+    // that the new show was taken. Answered here, in the same step: every edit sent before was for
+    // the previous show, every edit sent after is for this one.
+    if (state.replaced !== undefined) this.api.send('show.flushed', { requestId: state.replaced, unapplied: false })
   }
 
   /** Tell main whether this window holds unsent or rejected edits, so a clean close needs no round trip. */
@@ -191,6 +204,8 @@ export class Controller {
 
   private afterReset(): void {
     void this.checkMedia()
+    // Another show (or the same file opened again): read its script afresh.
+    void this.scripts.load()
     const show = this.session.show
     const playScene = this.status.get().status?.playhead?.sceneId ?? null
     const sceneId = show.scenes.some((s) => s.id === playScene) ? playScene : (show.scenes[0]?.id ?? null)
@@ -223,6 +238,7 @@ export class Controller {
       const key = `${e.instanceId}@${e.atMs}`
       if (this.seenErrors.has(key)) continue
       this.seenErrors.add(key)
+      if (e.warning === true) continue // the cue is playing: nothing is wrong with its file
       const cue = E.findCue(show, e.cueId)
       if (!cue || cue.type === 'light' || !cue.media) continue
       next ??= { ...current }
@@ -654,7 +670,7 @@ export class Controller {
    * is created with the picked file (its probed length and size, named after the file), and
    * cancelling the picker adds nothing.
    */
-  addCue(type: CueType, mediaKind?: MediaKind): void {
+  addCue(type: CueType, mediaKind?: MediaKind, at?: CuePlacement): void {
     if (!this.editable) {
       this.toast('Show mode is on: switch to Edit to change the show.')
       return
@@ -668,7 +684,7 @@ export class Controller {
     const afterCueId = scene.cues.some((cue) => cue.id === lastSelected) ? lastSelected : undefined
     const target = { sceneId: scene.id, afterCueId }
     if (type === 'light') {
-      this.insertCue('light', null, target)
+      this.insertCue('light', null, target, at)
       return
     }
     const generation = this.session.generation
@@ -676,9 +692,9 @@ export class Controller {
       const r = await this.pick(mediaKind ?? type)
       if (this.session.generation !== generation) return
       if (r.ok && r.ref !== null) {
-        this.insertCue(type, r.ref, target)
+        this.insertCue(type, r.ref, target, at)
         void this.checkMedia()
-      } else if (!r.ok) this.insertCue(type, null, target) // the picker failed: still add the cue, the message says why
+      } else if (!r.ok) this.insertCue(type, null, target, at) // the picker failed: still add the cue, the message says why
     })
   }
 
@@ -705,21 +721,39 @@ export class Controller {
     }
   }
 
-  private insertCue(type: CueType, media: MediaRef | null, target: { sceneId: string; afterCueId?: string | undefined }): void {
-    const scene = this.session.show.scenes.find((scene) => scene.id === target.sceneId)
+  private insertCue(type: CueType, media: MediaRef | null, target: { sceneId: string; afterCueId?: string | undefined }, placement?: CuePlacement): void {
+    // Script placements use the current script order, with the originating scene as a fallback.
+    const origin = this.session.show.scenes.find((scene) => scene.id === target.sceneId)
+    if (!origin) return
+    const spot = placement === undefined ? null : placementFor(this.session.show, placement.script, origin.id)
+    const scene = spot === null ? origin : this.session.show.scenes.find((s) => s.id === spot.sceneId)
     if (!scene) return
     const at = scene.cues.findIndex((cue) => cue.id === target.afterCueId)
-    if (target.afterCueId !== undefined && at < 0) return
+    if (spot === null && target.afterCueId !== undefined && at < 0) return
+    const index = spot !== null ? spot.index : at >= 0 ? at + 1 : scene.cues.length
     let cue: Cue | null = null
     const ok = this.edit((s) => {
-      const r = E.addCue(s, type, { sceneId: scene.id, index: at >= 0 ? at + 1 : scene.cues.length }, media)
+      const r = E.addCue(s, type, { sceneId: scene.id, index }, media)
       cue = r.cue
-      return r.show
+      if (placement === undefined) return r.show
+      const placed = placement.script
+      return E.updateCue(r.show, r.cue.id, (q) => ({ ...q, script: placed }))
     })
     const added = cue as Cue | null
-    if (!ok || added === null || this.scene?.id !== scene.id) return
+    if (!ok || added === null || this.scene?.id !== target.sceneId) return
     const id = added.id
-    this.ui.set((u) => ({ ...u, selection: [id], anchor: id, focus: id }))
+    this.ui.set((u) => ({ ...u, sceneId: scene.id, selection: [id], anchor: id, focus: id }))
+  }
+
+  /** Store a picked absolute path relative to the current show when possible. */
+  async pathForPickedFile(path: string): Promise<string | null> {
+    if (!(await this.session.settled())) return null
+    const { filePath } = this.session.store.get()
+    if (filePath === null) return path
+    const paths = await this.api.invoke('show.mapMediaPaths', { paths: [path], from: null, to: filePath })
+    if (!(await this.session.settled())) return null
+    // The absolute path remains valid if another Save As moved the show during the mapping.
+    return this.session.store.get().filePath === filePath && Object.hasOwn(paths, path) ? paths[path] ?? path : path
   }
 
   /** The native picker through main (media.pick), with its probe. Never throws. */
@@ -727,14 +761,9 @@ export class Controller {
     try {
       let ref = await this.api.invoke('media.pick', { kind })
       if (ref !== null) {
-        if (!(await this.session.settled())) return { ok: true, ref: null }
-        const { filePath } = this.session.store.get()
-        if (filePath !== null) {
-          const paths = await this.api.invoke('show.mapMediaPaths', { paths: [ref.path], from: null, to: filePath })
-          if (!(await this.session.settled())) return { ok: true, ref: null }
-          // Keep the picked absolute path if another Save As moved the show during the mapping.
-          if (this.session.store.get().filePath === filePath && Object.hasOwn(paths, ref.path)) ref = { ...ref, path: paths[ref.path] as string }
-        }
+        const path = await this.pathForPickedFile(ref.path)
+        if (path === null) return { ok: true, ref: null }
+        if (path !== ref.path) ref = { ...ref, path }
       }
       if (ref !== null && ref.kind !== 'image' && ref.durationMs === null) {
         this.toast(`Added ${ref.path.split(/[\\/]/).pop() ?? 'the file'}, but its length could not be read: the cue plays to the end of the file and then cuts.`)
@@ -871,15 +900,23 @@ export class Controller {
   }
 
   async paste(): Promise<void> {
+    const generation = this.session.generation
+    const origin = this.scene
+    const sceneId = origin?.id
+    const afterCueId = this.selectedIds().at(-1)
+    const afterIndex = origin?.cues.findIndex((cue) => cue.id === afterCueId) ?? -1
+    // The next cue preserves the insertion point if a pending Cut removes the selection.
+    const beforeCueId = afterIndex < 0 ? undefined : origin?.cues[afterIndex + 1]?.id
+    // A preceding Copy or Cut waits for the same Save As rebase before publishing its payload.
+    if (!(await this.session.settled())) return
+    if (this.session.generation !== generation || this.scene?.id !== sceneId) return
     const clipboard = this.clipboard
     if (clipboard === null) {
       this.toast('Nothing to paste: copy cues first.')
       return
     }
-    if (!(await this.session.settled())) return
-    const { show, filePath } = this.session.store.get()
-    const sceneId = this.scene?.id
     if (sceneId === undefined) return
+    const { filePath } = this.session.store.get()
 
     let paths: Record<string, string> = {}
     if (clipboard.filePath !== filePath) {
@@ -896,10 +933,12 @@ export class Controller {
     }
     const scene = this.scene
     const current = this.session.store.get()
-    if (scene?.id !== sceneId || current.show.id !== show.id || current.filePath !== filePath) return
-    const sel = this.selectedIds()
-    const lastSel = sel[sel.length - 1]
-    const at = lastSel !== undefined ? scene.cues.findIndex((c) => c.id === lastSel) + 1 : scene.cues.length
+    if (scene?.id !== sceneId || this.session.generation !== generation || current.filePath !== filePath) return
+    const after = scene.cues.findIndex((cue) => cue.id === afterCueId)
+    let at = scene.cues.length
+    if (after >= 0) at = after + 1
+    else if (beforeCueId !== undefined) at = scene.cues.findIndex((cue) => cue.id === beforeCueId)
+    if (at < 0) return
     let ids: string[] = []
     if (
       this.edit((s) => {

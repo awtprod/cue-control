@@ -14,6 +14,28 @@ describe('errors never wedge the cue list (section 5)', () => {
     expect(status.errors).toEqual([expect.objectContaining({ instanceId: id, cueId: 'broken', message: 'decode failed' })])
   })
 
+  it('a media warning surfaces in status once and leaves the instance running (audit finding 9)', () => {
+    const show = makeShow([{ id: 's1', cues: [video('picture'), audio('next', { start: afterPrev })] }])
+    const r = rig(show)
+    r.engine.go()
+    const id = r.instance('picture')?.instanceId as string
+    const before = r.changes
+    r.engine.handleMediaEvent({ kind: 'warning', instanceId: id, message: 'No working audio output' })
+    r.engine.handleMediaEvent({ kind: 'warning', instanceId: id, message: 'No working audio output' })
+    const status = r.engine.status()
+    expect(status.instances.map((i) => i.cueId)).toEqual(['picture'])
+    expect(status.errors).toEqual([expect.objectContaining({ instanceId: id, cueId: 'picture', message: 'No working audio output', warning: true })])
+    expect(r.changes).toBeGreaterThan(before)
+    expect(r.commandsFor(id)).toEqual(['play'])
+    // A real failure afterwards is still a failure, and is not marked as a warning.
+    r.engine.handleMediaEvent({ kind: 'error', instanceId: id, message: 'decode failed' })
+    expect(r.engine.status().errors.map((e) => e.warning ?? false)).toEqual([true, false])
+    expect(r.live()).toEqual(['next'])
+    // Warnings for instances that are gone are ignored like any stale event.
+    r.engine.handleMediaEvent({ kind: 'warning', instanceId: id, message: 'late' })
+    expect(r.engine.status().errors).toHaveLength(2)
+  })
+
   it('a cue with no media file fails instead of hanging, and the chain carries on', () => {
     const show = makeShow([{ id: 's1', cues: [audio('empty', { media: null }), audio('next', { start: afterPrev })] }])
     const r = rig(show)

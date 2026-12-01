@@ -43,6 +43,30 @@ async function readShowFileText(filePath: string): Promise<string> {
   }
 }
 
+/**
+ * The text to write for a show: the usual indented JSON, or compact JSON when the indented form would
+ * be larger than Open accepts. Throws, before anything is written, when even that is too large: a
+ * save must never replace a good file with one the app refuses to reopen.
+ */
+function showFileText(show: Show, json: string): string {
+  if (Buffer.byteLength(json, 'utf8') <= MAX_SHOW_FILE_BYTES) return json
+  const compact = JSON.stringify(show)
+  const bytes = Buffer.byteLength(compact, 'utf8')
+  if (bytes > MAX_SHOW_FILE_BYTES) throw new ShowTooLargeError(bytes)
+  return bytes === MAX_SHOW_FILE_BYTES ? compact : compact + '\n'
+}
+
+/** The show is too large to save as a file the app could open again; nothing was written. */
+export class ShowTooLargeError extends Error {
+  override readonly name = 'ShowTooLargeError'
+  constructor(readonly bytes: number) {
+    super(
+      `Not saved: the show would be ${(bytes / 1024 / 1024).toFixed(1)} MB on disk, and show files are at most ${MAX_SHOW_FILE_BYTES / 1024 / 1024} MB. ` +
+        'The file on disk was left as it was. Remove some cues or scenes, then save again.',
+    )
+  }
+}
+
 /** A save was queued for a show that New or Open has since replaced; nothing was written. */
 export class SaveSupersededError extends Error {
   override readonly name = 'SaveSupersededError'
@@ -185,7 +209,7 @@ export class ShowStore {
       if (generation !== this.generation) throw new SaveSupersededError()
       const written = rebase ? rebaseMediaPaths(before, fromPath, target) : before
       const json = serializeShow(written)
-      await this.writeFile(target, json)
+      await this.writeFile(target, showFileText(written, json))
       // New or Open happened while writing: the file holds the old show. Do not give the new
       // document its path or mark it saved.
       if (generation !== this.generation) return target

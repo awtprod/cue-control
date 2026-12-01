@@ -57,8 +57,8 @@ class FakeView implements LayerView {
     this.disposed = true
   }
   /** The browser presented the first frame. */
-  present(durationMs: number | null = 4_000) {
-    this.hooks.presented(durationMs)
+  present(durationMs: number | null = 4_000, positionMs?: number) {
+    this.hooks.presented(durationMs, positionMs)
   }
 }
 
@@ -86,6 +86,20 @@ beforeEach(() => {
 })
 
 describe('output stack: one layer', () => {
+  it('started carries where in the file the first frame is, when the layer knows (the engine times the end from it)', () => {
+    play('A')
+    view('A').present(4_000, 512.5)
+    play('B')
+    view('B').present(4_000, Number.NaN) // never a value the event schema would refuse
+    play('C')
+    view('C').present(null, -1)
+    expect(events).toEqual([
+      { kind: 'started', instanceId: 'A', durationMs: 4_000, positionMs: 512.5 },
+      { kind: 'started', instanceId: 'B', durationMs: 4_000 },
+      { kind: 'started', instanceId: 'C', durationMs: null },
+    ])
+  })
+
   it('is invisible until its first frame is presented, then fades in and reports started once', () => {
     play('A', { fadeInMs: 1_000 })
     expect(view('A').started).toBe(true)
@@ -145,6 +159,20 @@ describe('output stack: one layer', () => {
     stack.handle({ kind: 'stop', instanceId: 'A' })
     expect(events).toEqual([{ kind: 'error', instanceId: 'A', message: 'Media file not found' }])
     expect(view('A').disposed).toBe(true)
+  })
+
+  it('a warning is passed on while the layer is live and does not end it (audit finding 9)', () => {
+    play('A')
+    view('A').hooks.warning('No working audio output')
+    view('A').present()
+    expect(events).toEqual([
+      { kind: 'warning', instanceId: 'A', message: 'No working audio output' },
+      { kind: 'started', instanceId: 'A', durationMs: 4_000 },
+    ])
+    expect(alive()).toEqual(['A'])
+    stack.handle({ kind: 'stop', instanceId: 'A' })
+    view('A').hooks.warning('late')
+    expect(ev()).toEqual(['warning:A', 'started:A', 'stopped:A'])
   })
 
   it('stop or fade-out before the first frame stops at once', () => {

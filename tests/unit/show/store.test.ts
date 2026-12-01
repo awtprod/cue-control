@@ -1,10 +1,10 @@
-import { mkdtemp, readdir, readFile, rm, writeFile, chmod } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, stat, writeFile, chmod } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAudioCue, createShow } from '../../../src/shared/defaults'
 import { parseShowJson, serializeShow } from '../../../src/shared/load'
-import { SaveSupersededError, ShowStore } from '../../../src/main/show'
+import { MAX_SHOW_FILE_BYTES, SaveSupersededError, ShowStore, ShowTooLargeError } from '../../../src/main/show'
 
 let dir: string
 beforeEach(async () => {
@@ -240,4 +240,107 @@ describe('ShowStore', () => {
     expect(mediaOf(store.current())).toBe(join(dir, 'sub', 'm.wav'))
     expect(store.isDirty()).toBe(false)
   })
+})
+
+describe('a save never writes a file Open would refuse (16 MB)', () => {
+  /** A valid show whose indented JSON is over the limit while its compact JSON is `compactBytes` or so. */
+  function bigShow(noteBytes: number, cues = 4) {
+    const show = createShow('Big show')
+    for (let i = 0; i < cues; i++) show.scenes[0]!.cues.push(createAudioCue({ notes: 'n'.repeat(Math.ceil(noteBytes / cues)) }))
+    return show
+  }
+  /** Many small cues: indentation makes the indented form much larger than the compact one. */
+  function wideShow(cues: number) {
+    const show = createShow('Wide show')
+    for (let i = 0; i < cues; i++) show.scenes[0]!.cues.push(createAudioCue())
+    return show
+  }
+
+  it('falls back to compact JSON when the indented form is too large, and the file opens again', async () => {
+    const target = join(dir, 'wide.cueshow')
+    let cues = 9_000
+    let show = wideShow(cues)
+    // Grow until indentation alone pushes the file past the limit.
+    while (Buffer.byteLength(serializeShow(show)) <= MAX_SHOW_FILE_BYTES) show = wideShow((cues *= 2))
+    expect(Buffer.byteLength(JSON.stringify(show))).toBeLessThan(MAX_SHOW_FILE_BYTES)
+
+    const store = new ShowStore(show)
+    await store.saveAs(target)
+    expect((await stat(target)).size).toBeLessThanOrEqual(MAX_SHOW_FILE_BYTES)
+    expect(store.isDirty()).toBe(false)
+    const reopened = new ShowStore()
+    await reopened.open(target)
+    expect(reopened.current()).toEqual(store.current())
+    expect(reopened.isDirty()).toBe(false)
+  }, 60_000)
+
+  it('re-saves a compact show exactly at the UTF-8 byte limit and refuses one extra byte', async () => {
+    const target = join(dir, 'boundary.cueshow')
+    const show = createShow('Café')
+    show.name += 'x'.repeat(MAX_SHOW_FILE_BYTES - Buffer.byteLength(JSON.stringify(show)))
+    await writeFile(target, JSON.stringify(show))
+    const store = new ShowStore()
+    await store.open(target)
+    await store.save()
+    expect((await stat(target)).size).toBe(MAX_SHOW_FILE_BYTES)
+    await store.open(target)
+    expect(store.current().name === show.name).toBe(true)
+    expect(store.replace({ ...show, name: show.name + 'x' }).ok).toBe(true)
+    await expect(store.save()).rejects.toBeInstanceOf(ShowTooLargeError)
+    expect(store.isDirty()).toBe(true)
+    expect((await stat(target)).size).toBe(MAX_SHOW_FILE_BYTES)
+  })
+
+  it('refuses a show that is too large even compact: nothing is written, the old file and the dirty flag stay', async () => {
+    const target = join(dir, 'show.cueshow')
+    const store = new ShowStore(createShow('Small show'))
+    await store.saveAs(target)
+    const onDisk = await readFile(target, 'utf8')
+
+    expect(store.replace(bigShow(MAX_SHOW_FILE_BYTES)).ok).toBe(true)
+    expect(store.isDirty()).toBe(true)
+    await expect(store.save()).rejects.toThrow(/Not saved: the show would be 16\.\d MB on disk, and show files are at most 16 MB/)
+    await expect(store.save()).rejects.toBeInstanceOf(ShowTooLargeError)
+    expect(await readFile(target, 'utf8')).toBe(onDisk)
+    expect(await readdir(dir)).toEqual(['show.cueshow']) // no temp file left either
+    expect(store.isDirty()).toBe(true)
+    expect(store.path()).toBe(target)
+
+    // Save As is refused the same way and does not move the show to the new path.
+    const other = join(dir, 'other.cueshow')
+    await expect(store.saveAs(other)).rejects.toBeInstanceOf(ShowTooLargeError)
+    expect(await readdir(dir)).toEqual(['show.cueshow'])
+    expect(store.path()).toBe(target)
+
+    // Made smaller again, it saves; the save queue was not poisoned by the refusals.
+    expect(store.replace(createShow('Small again')).ok).toBe(true)
+    await store.save()
+    expect(store.isDirty()).toBe(false)
+    expect(parseShowJson(await readFile(target, 'utf8')).name).toBe('Small again')
+  }, 60_000)
+
+  it('the size is checked before the writer is called', async () => {
+    const writes: string[] = []
+    const store = new ShowStore(bigShow(MAX_SHOW_FILE_BYTES), { writeFile: (path) => (writes.push(path), Promise.resolve()) })
+    await expect(store.saveAs(join(dir, 'never.cueshow'))).rejects.toBeInstanceOf(ShowTooLargeError)
+    expect(writes).toEqual([])
+    expect(store.path()).toBeNull()
+  }, 60_000)
+
+  it('an existing compact file under the limit that an older version could only re-save too large still saves and reopens', async () => {
+    // Persisted old data: written compact (by hand or another tool), opened, edited, saved.
+    const target = join(dir, 'old.cueshow')
+    let cues = 9_000
+    let show = wideShow(cues)
+    while (Buffer.byteLength(serializeShow(show)) <= MAX_SHOW_FILE_BYTES) show = wideShow((cues *= 2))
+    await writeFile(target, JSON.stringify(show))
+    const store = new ShowStore()
+    await store.open(target)
+    expect(store.replace({ ...store.current(), name: 'Edited old show' }).ok).toBe(true)
+    await store.save()
+    expect(store.isDirty()).toBe(false)
+    const reopened = new ShowStore()
+    await reopened.open(target)
+    expect(reopened.current().name).toBe('Edited old show')
+  }, 60_000)
 })

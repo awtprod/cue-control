@@ -23,6 +23,8 @@ export interface ContextLike {
 
 export interface DeviceDeps<C extends ContextLike> {
   create(): C
+  /** Retry a newly opened context in the background if its first resume leaves it suspended. */
+  retryInitialResume?: boolean
   /** The ids of the audio outputs present now, or null when they cannot be listed. */
   listOutputs(): Promise<string[] | null>
   log(level: 'info' | 'warn' | 'error', message: string, err?: unknown): void
@@ -84,12 +86,29 @@ export class DeviceContexts<C extends ContextLike> {
     }
   }
 
+  /**
+   * A context that is running: the one for `deviceId`, else (logged) the system default's. Used by
+   * audio cues; video soundtracks follow the same rule with their own timing (output/soundRoute.ts).
+   * `running: false` when neither runs: `ctx` is then the requested device's, which is still being
+   * resumed in the background. Each resume waits at most `resumeTimeoutMs`.
+   */
+  async getRunning(deviceId: string | null, resumeTimeoutMs = RESUME_TIMEOUT_MS): Promise<Resolved<C> & { running: boolean }> {
+    const r = await this.get(deviceId)
+    if (await this.ensureRunning(r.ctx, resumeTimeoutMs)) return { ...r, running: true }
+    if (r.deviceKey !== '') {
+      this.deps.log('warn', `audio output ${r.deviceKey} is not running; playing on the system default`)
+      const d = await this.get(null)
+      if (await this.ensureRunning(d.ctx, resumeTimeoutMs)) return { ...d, fallback: true, running: true }
+    }
+    return { ...r, running: false }
+  }
+
   /** Make sure `ctx` is running (bounded). False when it cannot run (closed, or would not resume). */
-  async ensureRunning(ctx: C): Promise<boolean> {
+  async ensureRunning(ctx: C, timeoutMs = RESUME_TIMEOUT_MS): Promise<boolean> {
     if (ctx.state === 'running') return true
     if (ctx.state === 'closed') return false
     try {
-      await this.bounded(ctx.resume(), RESUME_TIMEOUT_MS, 'Resuming audio')
+      await this.bounded(ctx.resume(), timeoutMs, 'Resuming audio')
     } catch (err) {
       this.deps.log('warn', 'an AudioContext would not resume', err)
     }
@@ -180,7 +199,7 @@ export class DeviceContexts<C extends ContextLike> {
       }
       if (ctx.state !== 'running') {
         this.deps.log('warn', `the AudioContext for ${o.key || 'the default device'} is not running yet`)
-        this.onState(o)
+        if (this.deps.retryInitialResume) this.onState(o)
       }
       return ctx
     } catch (err) {

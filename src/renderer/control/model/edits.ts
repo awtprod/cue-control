@@ -284,10 +284,12 @@ export function updateList<T extends { id: string }>(list: readonly T[], id: str
 
 // ---------- media paths ----------
 
-/** Re-point media paths through a map; untouched scenes and cues keep their identity. */
+/** Re-point media paths (and the script's) through a map; untouched scenes and cues keep their identity. */
 export function remapMediaPaths(show: Show, map: ReadonlyMap<string, string>): Show {
   if (map.size === 0) return show
-  return mapScenes(show, (scene) => {
+  const script = show.script === null ? undefined : map.get(show.script.path)
+  const withScript = script === undefined ? show : { ...show, script: { ...show.script, path: script } }
+  return mapScenes(withScript, (scene) => {
     let changed = false
     const cues = scene.cues.map((c) => {
       if (c.type === 'light' || !c.media) return c
