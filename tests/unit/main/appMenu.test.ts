@@ -23,14 +23,13 @@ describe('application menu (item 7)', () => {
   it('File and Edit run in the window through the app’s own handlers, without double-handled shortcuts', () => {
     const ran: MenuCommand[] = []
     const items = flat(appMenuTemplate({ platform: 'linux', development: false, run: (c) => ran.push(c) }) as Item[])
-    for (const label of ['New Show', 'Open…', 'Save', 'Save As…', 'Undo', 'Redo']) {
+    for (const label of ['New Show', 'Open…', 'Save', 'Save As…', 'Undo', 'Redo', 'Cut', 'Copy', 'Paste', 'Select All']) {
       const item = items.find((i) => i.label === label)
       expect(item, label).toBeTruthy()
       expect(item?.registerAccelerator).toBe(false)
       item?.click?.()
     }
-    expect(ran).toEqual(['new', 'open', 'save', 'saveAs', 'undo', 'redo'])
-    for (const role of ['cut', 'copy', 'paste', 'selectAll']) expect(items.find((i) => i.role === role)?.registerAccelerator).toBe(false)
+    expect(ran).toEqual(['new', 'open', 'save', 'saveAs', 'undo', 'redo', 'cut', 'copy', 'paste', 'selectAll'])
     expect(items.some((i) => i.role === 'quit')).toBe(true)
   })
 

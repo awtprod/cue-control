@@ -347,6 +347,7 @@ async function main(): Promise<void> {
   const control = windows.create('control', 'control', {
     window: { width: 1280, height: 800, minWidth: 800, minHeight: 500, title: 'Cue Control', backgroundColor: '#15171a' },
   })
+  let editingText = false
   // The application menu: no Reload / DevTools outside development; File and Edit run in the window.
   Menu.setApplicationMenu(
     Menu.buildFromTemplate(
@@ -354,7 +355,10 @@ async function main(): Promise<void> {
         platform: process.platform,
         development: process.env['ELECTRON_RENDERER_URL'] !== undefined,
         run: (command) => {
-          if (!control.isDestroyed()) ipc.send(control.webContents, 'menu.command', { command })
+          if (control.isDestroyed()) return
+          if (editingText && (command === 'cut' || command === 'copy' || command === 'paste' || command === 'selectAll')) {
+            if (control.isFocused()) control.webContents[command]()
+          } else ipc.send(control.webContents, 'menu.command', { command })
         },
       }),
     ),
@@ -407,7 +411,9 @@ async function main(): Promise<void> {
   // What the control window last reported: nothing pending lets a clean close skip the round trip.
   let rendererState: RendererEdits = null
   ipc.on('show.pending', (state, sender) => {
-    if (windows.roleOf(sender) === 'control') rendererState = state
+    if (windows.roleOf(sender) !== 'control') return
+    rendererState = state
+    editingText = state.editingText
   })
   // Closing and a show opened from the OS both drop the current show from outside the control
   // window: its pending edits (a half-typed field included) are asked for first. Edits it reported

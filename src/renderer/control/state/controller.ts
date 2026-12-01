@@ -97,8 +97,8 @@ export class Controller {
     const send = () => {
       const st = this.session.store.get()
       // A text field being typed in holds an edit too: closing must ask this window first.
-      const state = { pending: st.pending || this.typing, unapplied: st.blocked }
-      const key = `${state.pending}:${state.unapplied}`
+      const state = { pending: st.pending || this.typing, unapplied: st.blocked, editingText: this.typing }
+      const key = `${state.pending}:${state.unapplied}:${state.editingText}`
       if (key === last) return
       last = key
       this.api.send('show.pending', state)
@@ -148,6 +148,17 @@ export class Controller {
         else if (command === 'undo') this.undo()
         else this.redo()
         return
+      case 'cut':
+      case 'copy':
+      case 'paste':
+      case 'selectAll': {
+        const { dialog, confirm } = this.ui.get()
+        if (typing || confirm !== null || (dialog !== null && dialog !== 'monitor')) return
+        if (command === 'paste') void this.paste()
+        else if (command === 'selectAll') this.selectAll()
+        else void this.copySelection(command === 'cut')
+        return
+      }
       case 'shortcuts':
         this.openDialog('shortcuts')
         return
