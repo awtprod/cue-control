@@ -28,6 +28,7 @@ function setup(answers: { unsaved?: UnsavedAnswer; open?: string | null; save?: 
       return Promise.resolve(answers.unsaved ?? 'cancel')
     },
     confirmStopRunning: () => Promise.reject(new Error('nothing is running in these tests')),
+    confirmDropUnapplied: () => Promise.reject(new Error('not closing in these tests')),
   }
   return { store, log, asked, dialogs, engine, actions: createShowActions({ store, engine, dialogs }) }
 }

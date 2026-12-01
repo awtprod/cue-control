@@ -13,7 +13,7 @@
 //   e2e-no-length.webm color=0x50B050 160x90 + sine=330 Hz, 2.5 s, VP8 + Opus, written to a pipe
 //                      (`-f webm pipe:1`), so its header carries no duration
 
-import { spawn, type ChildProcess } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { cpus, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,14 +38,22 @@ let tmp: string | undefined
 test.afterEach(async () => {
   if (app) {
     const proc = app.process()
+    // Closing while cues run asks "A show is running. Stop it and close?" (DESIGN.md 6): stop them first.
+    const control = app.windows().find((w) => !w.isClosed() && w.url().includes('/renderer/control/'))
+    await control?.evaluate(() => window.cue.invoke('transport.stopAll')).catch(() => undefined)
     const closed = app.close()
     // A native dialog (e.g. unsaved changes) must never hang the suite.
     const done = await Promise.race([closed.then(() => true), sleep(10_000).then(() => false)])
-    if (!done && proc.exitCode === null) proc.kill('SIGKILL')
+    if (!done && proc.exitCode === null) {
+      // The whole tree: on Windows the renderer and GPU processes outlive the main one and keep the
+      // temp folder locked.
+      if (process.platform === 'win32' && proc.pid !== undefined) spawnSync('taskkill', ['/pid', String(proc.pid), '/T', '/F'], { windowsHide: true })
+      else proc.kill('SIGKILL')
+    }
     if (!done) closed.catch(() => undefined)
   }
   app = undefined
-  if (tmp) rmSync(tmp, { recursive: true, force: true })
+  if (tmp) rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) // Windows releases files just after the processes exit
   tmp = undefined
 })
 
@@ -666,8 +674,11 @@ test('video: a trimmed clip plays only its region, and a trimmed loop wraps insi
     const out: number[] = []
     const t0 = Date.now()
     while (Date.now() - t0 < ms) {
-      const p = (await hooks(output, (h) => h.positions()))[id]
+      // Presented first, then the position: a layer is presented only after its start seek, so a
+      // position read after that is the seeked one (read the other way round, a slow machine can
+      // pair the position from before the seek with a later "presented").
       const l = await layerOf(output, id)
+      const p = (await hooks(output, (h) => h.positions()))[id]
       if (p !== null && p !== undefined && l?.presented) out.push(p)
       await sleep(25)
     }
@@ -930,7 +941,7 @@ test('a cancelled Quit leaves the media windows recoverable: a closed output or 
   })
   expect(edited.ok).toBe(true)
 
-  // The operator asks to quit and cancels the unsaved-changes confirmation.
+  // The operator cancels the combined running-show and unsaved-changes confirmation.
   await a.evaluate(({ app: electronApp, dialog }) => {
     const g = globalThis as { __quitAsked?: string[] }
     g.__quitAsked = []
@@ -941,7 +952,7 @@ test('a cancelled Quit leaves the media windows recoverable: a closed output or 
     })
     electronApp.quit()
   })
-  await expect.poll(() => a.evaluate(() => (globalThis as { __quitAsked?: string[] }).__quitAsked ?? []), { timeout: 5_000 }).toEqual(['Save changes to "Unsaved media show"?'])
+  await expect.poll(() => a.evaluate(() => (globalThis as { __quitAsked?: string[] }).__quitAsked ?? []), { timeout: 5_000 }).toEqual(['A show is running. Stop it and close Cue Control?'])
   expect(a.windows().some((w) => !w.isClosed() && w.url().includes('/renderer/control/'))).toBe(true)
 
   // The quit attempt asked every window to close before the answer: the players must still be

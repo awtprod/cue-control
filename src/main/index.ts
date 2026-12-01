@@ -2,9 +2,9 @@
 
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { app, dialog, protocol, screen, type BrowserWindow } from 'electron'
+import { app, dialog, Menu, protocol, screen, type BrowserWindow } from 'electron'
 import type { EngineStatus, MediaCommand } from '../shared/engine'
-import type { ShowState } from '../shared/ipc'
+import type { OpenResult, ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
 import { absoluteShowPath, isRemotePath, isShowFileName, showPathFromArgs } from './args'
 import { Emitter, type MainContext, type SliceRegister } from './context'
@@ -15,6 +15,9 @@ import { createLogger } from './logger'
 import { register as registerMedia } from './media'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
+import { appMenuTemplate } from './appMenu'
+import { createFlushRequester, needsFlushBeforeClose } from './closeFlush'
+import { checkMedia } from './mediaCheck'
 import { createShowActions, type ShowDialogs } from './showActions'
 import { runDisposers, shutdownExitCode, type NamedDisposer } from './shutdown'
 import { createWindowRegistry } from './windows'
@@ -118,10 +121,10 @@ async function main(): Promise<void> {
   }
 
   // ---- show store -> engine, protocol allowlist, renderers
-  store.on('changed', (state: ShowState) => {
+  store.on('changed', (state: ShowState, cause, moved) => {
     engine.setShow(state.show)
     refreshMediaAllowlist()
-    ipc.broadcast('show.changed', state)
+    ipc.broadcast('show.changed', moved ? { ...state, cause, moved } : { ...state, cause })
   })
   store.on('dirty', (dirty) => ipc.broadcast('show.dirty', { dirty }))
 
@@ -144,13 +147,13 @@ async function main(): Promise<void> {
       const picked = win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)
       return picked.canceled ? null : (picked.filePath ?? null)
     },
-    async confirmUnsaved(name) {
+    async confirmUnsaved(name, detail) {
       const win = controlWindow()
       const opts = {
         type: 'warning' as const,
         title: 'Cue Control',
         message: `Save changes to "${name}"?`,
-        detail: "Your changes will be lost if you don't save them.",
+        detail: detail ?? "Your changes will be lost if you don't save them.",
         buttons: ['Save', "Don't Save", 'Cancel'],
         defaultId: 0,
         cancelId: 2,
@@ -159,20 +162,20 @@ async function main(): Promise<void> {
       const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
       return response === 0 ? 'save' : response === 1 ? 'discard' : 'cancel'
     },
-    async confirmStopRunning({ nextName, unsavedName }) {
+    async confirmStopRunning({ nextName, unsavedName, closing, note }) {
       const win = controlWindow()
-      const next = nextName === null ? 'a new show' : `"${nextName}"`
+      const verb = closing === true ? 'Close' : 'Open'
+      const what = closing === true ? 'close Cue Control' : `open ${nextName === null ? 'a new show' : `"${nextName}"`}`
       // Cancel is the default and the Escape answer: a stray Enter must not stop a performance.
-      const buttons = unsavedName === null ? ['Stop and Open', 'Cancel'] : ['Save, Stop and Open', 'Stop and Open Without Saving', 'Cancel']
+      const buttons =
+        unsavedName === null ? [`Stop and ${verb}`, 'Cancel'] : [`Save, Stop and ${verb}`, `Stop and ${verb} Without Saving`, 'Cancel']
       const cancelId = buttons.length - 1
+      const unsaved = unsavedName === null ? '' : ` "${unsavedName}" has unsaved changes; they will be lost if you don't save them.`
       const opts = {
         type: 'warning' as const,
         title: 'Cue Control',
-        message: `A show is running. Stop it and open ${next}?`,
-        detail:
-          unsavedName === null
-            ? 'Every running cue stops.'
-            : `Every running cue stops. "${unsavedName}" has unsaved changes; they will be lost if you don't save them.`,
+        message: `A show is running. Stop it and ${what}?`,
+        detail: `Every running cue stops.${unsaved}${note === undefined ? '' : ` ${note}`}`,
         buttons,
         defaultId: cancelId,
         cancelId,
@@ -182,12 +185,39 @@ async function main(): Promise<void> {
       if (response === cancelId) return 'cancel'
       return unsavedName !== null && response === 0 ? 'save-and-stop' : 'stop'
     },
+    async confirmDropUnapplied(note) {
+      const win = controlWindow()
+      const opts = {
+        type: 'warning' as const,
+        title: 'Cue Control',
+        message: 'Close without the changes that were never applied?',
+        detail: note,
+        buttons: ['Close Without Them', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      }
+      const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts)
+      return response === 0
+    },
   }
   const actions = createShowActions({ store, engine, dialogs })
   ipc.handle('show.new', () => actions.newShow())
   ipc.handle('show.open', () => actions.open())
   ipc.handle('show.save', () => actions.save())
   ipc.handle('show.saveAs', () => actions.saveAs())
+  // Save As moved the show file: the control window re-points every media path in its undo history
+  // with main's own rule (pure path arithmetic, no file access).
+  ipc.handle('show.mapMediaPaths', ({ paths, from, to }) =>
+    Object.fromEntries(
+      paths.map((p) => {
+        const abs = resolveMediaPath(p, from)
+        return [p, abs === null ? p : toStoredMediaPath(abs, to)]
+      }),
+    ),
+  )
+  // Which media files of the loaded show cannot be read (paths from the show, resolved here).
+  ipc.handle('media.check', () => checkMedia(store.current(), { resolve: (stored) => resolveMediaPath(stored, store.path()) }))
 
   // ---- transport.*
   ipc.handle('transport.go', () => engine.go())
@@ -243,7 +273,7 @@ async function main(): Promise<void> {
     log.error(startupError)
   } else if (startupPath !== null) {
     try {
-      await store.open(resolve(startupPath))
+      await store.open(resolve(startupPath), 'launch')
       log.info(`opened show "${store.current().name}"`)
     } catch (err) {
       startupError = `Could not open the show given on the command line.\n\n${errorMessage(err)}`
@@ -262,6 +292,22 @@ async function main(): Promise<void> {
   const control = windows.create('control', 'control', {
     window: { width: 1280, height: 800, minWidth: 800, minHeight: 500, title: 'Cue Control', backgroundColor: '#15171a' },
   })
+  let editingText = false
+  // The application menu: no Reload / DevTools outside development; File and Edit run in the window.
+  Menu.setApplicationMenu(
+    Menu.buildFromTemplate(
+      appMenuTemplate({
+        platform: process.platform,
+        development: process.env['ELECTRON_RENDERER_URL'] !== undefined,
+        run: (command) => {
+          if (control.isDestroyed()) return
+          if (editingText && (command === 'cut' || command === 'copy' || command === 'paste' || command === 'selectAll')) {
+            if (control.isFocused()) control.webContents[command]()
+          } else ipc.send(control.webContents, 'menu.command', { command })
+        },
+      }),
+    ),
+  )
   control.once('ready-to-show', () => {
     control.show()
     if (startupError !== null) {
@@ -270,15 +316,47 @@ async function main(): Promise<void> {
         .catch((err: unknown) => log.error('could not show the startup error', err))
     }
   })
-  // Unsaved changes: Save / Don't Save / Cancel before the control window (and so the app) closes.
+  // Closing or opening a show from the OS: ask the control window to send any pending edits first,
+  // so the unsaved-changes prompt includes edits in the window as well as those main already has.
+  const flusher = createFlushRequester({
+    send: (requestId) => {
+      if (control.isDestroyed() || control.webContents.isDestroyed()) return false
+      ipc.send(control.webContents, 'show.flushRequest', { requestId })
+      return true
+    },
+  })
+  ipc.on('show.flushed', ({ requestId, unapplied }, sender) => {
+    if (windows.roleOf(sender) === 'control') flusher.answer(requestId, unapplied)
+  })
+  // What the control window last reported: nothing pending lets a clean close skip the round trip.
+  let rendererState: { pending: boolean; unapplied: boolean } | null = null
+  ipc.on('show.pending', (state, sender) => {
+    if (windows.roleOf(sender) !== 'control') return
+    rendererState = state
+    editingText = state.editingText
+  })
   let closeConfirmed = false
   let asking = false
+  // One decision at most (see actions.confirmClose): a running show is never stopped by closing
+  // without asking, even when it is saved.
+  const confirmClose = async (): Promise<boolean> => {
+    const flush = needsFlushBeforeClose({ dirty: store.isDirty(), renderer: rendererState })
+    if (!flush && !actions.isRunning()) return true
+    let unapplied = false
+    if (flush) {
+      const answer = await flusher.request()
+      if (answer.timedOut) log.warn('the control window did not confirm its pending edits before closing')
+      unapplied = answer.unapplied
+    }
+    if (control.isDestroyed()) return true
+    return actions.confirmClose({ unapplied })
+  }
   control.on('close', (event) => {
-    if (closeConfirmed || !store.isDirty()) return
+    if (closeConfirmed) return
     event.preventDefault()
     if (asking) return
     asking = true
-    actions.confirmDiscard().then(
+    confirmClose().then(
       (ok) => {
         asking = false
         if (!ok || control.isDestroyed()) return
@@ -287,7 +365,7 @@ async function main(): Promise<void> {
       },
       (err: unknown) => {
         asking = false
-        log.error('could not confirm closing with unsaved changes', err)
+        log.error('could not confirm closing', err)
       },
     )
   })
@@ -301,6 +379,15 @@ async function main(): Promise<void> {
   }
   // A show file opened from the OS while running: through the same guarded, validated path as
   // File > Open (unsaved-changes prompt, parse and validate before anything is replaced). One at a time.
+  const openPathFromOs = async (path: string): Promise<OpenResult> => {
+    if (needsFlushBeforeClose({ dirty: store.isDirty(), renderer: rendererState })) {
+      const answer = await flusher.request()
+      if (answer.unapplied || (answer.timedOut && (rendererState?.pending || rendererState?.unapplied))) {
+        return { ok: false, canceled: false, error: 'The control window could not apply its pending edits. Return to Cue Control and use File > Open.' }
+      }
+    }
+    return actions.openPath(path)
+  }
   let osOpenChain: Promise<void> = Promise.resolve()
   openFromOs = (path: string) => {
     osOpenChain = osOpenChain.then(async () => {
@@ -309,7 +396,7 @@ async function main(): Promise<void> {
         ? { ok: false as const, canceled: false as const, error: `Not a Cue Control show file (${SHOW_FILE_EXTENSION}).` }
         : isRemotePath(path)
           ? { ok: false as const, canceled: false as const, error: 'Shows on network locations are not opened this way. Use File > Open.' }
-          : await actions.openPath(path)
+          : await openPathFromOs(path)
       if (result.ok) {
         log.info(`opened show "${result.state.show.name}" from the OS`)
         return

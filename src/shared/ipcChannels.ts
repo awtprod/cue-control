@@ -27,15 +27,19 @@ export const INVOKE_CHANNELS = [
   'lighting.testOutput',
   'lighting.identify',
   'lighting.subscribeFrames',
+  'show.mapMediaPaths',
+  'media.check',
 ] as const
 
 /** Renderer -> main, fire and forget (ipcRenderer.send). */
-export const SEND_CHANNELS = ['ble.state', 'ble.chooseDevice', 'media.event', 'media.probeResult'] as const
+export const SEND_CHANNELS = ['ble.state', 'ble.chooseDevice', 'media.event', 'media.probeResult', 'show.flushed', 'show.pending'] as const
 
 /** Main -> renderer events (webContents.send). */
 export const EVENT_CHANNELS = [
   'show.changed',
   'show.dirty',
+  'show.flushRequest',
+  'menu.command',
   'engine.status',
   'lighting.frame',
   'ble.command',

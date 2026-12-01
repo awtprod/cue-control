@@ -3,7 +3,7 @@
 import { open, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createShow } from '../../shared/defaults'
-import type { ShowState } from '../../shared/ipc'
+import type { ShowChangeCause, ShowState } from '../../shared/ipc'
 import { parseShow, parseShowJson, serializeShow, ShowFormatError } from '../../shared/load'
 import { findProblems } from '../../shared/problems'
 import type { Show } from '../../shared/schema'
@@ -55,7 +55,8 @@ export type ReplaceOutcome = { ok: true } | { ok: false; error: string }
 
 export interface ShowStoreEvents {
   /** The show object, its file path or its problems changed. */
-  changed: (state: ShowState) => void
+  /** `moved` (saveAs only): the show file path before and after, so a window can re-point relative media paths. */
+  changed: (state: ShowState, cause: ShowChangeCause, moved?: { from: string | null; to: string }) => void
   /** Only the dirty flag changed (e.g. after a save). Also emitted alongside `changed` when it flips. */
   dirty: (dirty: boolean) => void
 }
@@ -121,7 +122,7 @@ export class ShowStore {
   newShow(name?: string): ShowState {
     const show = createShow(name)
     this.generation++
-    this.set(show, null, serializeShow(show))
+    this.set(show, null, serializeShow(show), undefined, 'new')
     return this.get()
   }
 
@@ -133,16 +134,16 @@ export class ShowStore {
     return { show, filePath, json: serializeShow(show) }
   }
 
-  /** Make a loaded show the current one. */
-  adopt(loaded: LoadedShow): ShowState {
+  /** Make a loaded show the current one. `cause` is 'launch' for the show given on the command line. */
+  adopt(loaded: LoadedShow, cause: 'open' | 'launch' = 'open'): ShowState {
     this.generation++
-    this.set(loaded.show, loaded.filePath, loaded.json)
+    this.set(loaded.show, loaded.filePath, loaded.json, undefined, cause)
     return this.get()
   }
 
   /** Load a show file and adopt it. On any failure the current show is left untouched and the error is thrown. */
-  async open(path: string): Promise<ShowState> {
-    return this.adopt(await this.load(path))
+  async open(path: string, cause: 'open' | 'launch' = 'open'): Promise<ShowState> {
+    return this.adopt(await this.load(path), cause)
   }
 
   /**
@@ -159,7 +160,7 @@ export class ShowStore {
     }
     const json = serializeShow(show)
     if (json === this.currentJson) return { ok: true }
-    this.set(show, this.filePath, this.savedJson, json)
+    this.set(show, this.filePath, this.savedJson, json, 'replace')
     return { ok: true }
   }
 
@@ -201,10 +202,14 @@ export class ShowStore {
         this.show = rebaseMediaPaths(this.show, this.filePath, target)
         this.currentJson = serializeShow(this.show)
       }
+      const previousPath = this.filePath
       this.filePath = target
       this.savedJson = json
       this.problems = findProblems(this.show)
-      if (pathChanged || written !== before) this.emit('changed', this.get())
+      if (pathChanged || written !== before) {
+        if (rebase) this.emit('changed', this.get(), 'saveAs', { from: previousPath, to: target })
+        else this.emit('changed', this.get(), 'save')
+      }
       if (wasDirty !== this.isDirty()) this.emit('dirty', this.isDirty())
       return target
     }
@@ -214,14 +219,14 @@ export class ShowStore {
     return next
   }
 
-  private set(show: Show, filePath: string | null, savedJson: string, currentJson = savedJson): void {
+  private set(show: Show, filePath: string | null, savedJson: string, currentJson = savedJson, cause: ShowChangeCause): void {
     const wasDirty = this.isDirty()
     this.show = show
     this.filePath = filePath
     this.savedJson = savedJson
     this.currentJson = currentJson
     this.problems = findProblems(show)
-    this.emit('changed', this.get())
+    this.emit('changed', this.get(), cause)
     if (wasDirty !== this.isDirty()) this.emit('dirty', this.isDirty())
   }
 

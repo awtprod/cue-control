@@ -63,6 +63,7 @@ describe('openPath', () => {
           return Promise.resolve(unsaved)
         },
         confirmStopRunning: () => Promise.reject(new Error('nothing is running in these tests')),
+        confirmDropUnapplied: () => Promise.reject(new Error('not closing in these tests')),
       },
     })
     return { store, log, actions }

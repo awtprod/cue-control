@@ -57,6 +57,7 @@ async function setup(o: Setup) {
         events.push(`stop running? next=${nextName ?? '(new)'} unsaved=${unsavedName ?? '-'}`)
         return Promise.resolve(o.stop ?? 'cancel')
       },
+      confirmDropUnapplied: () => Promise.reject(new Error('not closing in these tests')),
     },
   })
   return { store, events, actions, current, live: () => instances }
