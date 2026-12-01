@@ -6,12 +6,12 @@ import { BUFFER_FILE_MAX_BYTES, BUFFER_TOTAL_MAX_BYTES, BufferBudget, decodedByt
 const MiB = 1_048_576
 
 describe('decoded-audio budget', () => {
-  it('documents its numbers: 32 MiB per file (~87 s of 48 kHz stereo), 256 MiB in total', () => {
+  it('documents its numbers: 32 MiB per file, 256 MiB in total', () => {
     expect(BUFFER_FILE_MAX_BYTES).toBe(32 * MiB)
     expect(BUFFER_TOTAL_MAX_BYTES).toBe(256 * MiB)
-    expect(decodedBytes(60_000, 48_000)).toBe(60 * 48_000 * 2 * 4)
-    expect(fitsPerFile(87_000, 48_000)).toBe(true)
-    expect(fitsPerFile(88_000, 48_000)).toBe(false)
+    expect(decodedBytes(60_000, 48_000, 2)).toBe(60 * 48_000 * 2 * 4)
+    expect(fitsPerFile(5_000, 48_000)).toBe(true)
+    expect(fitsPerFile(6_000, 48_000)).toBe(false)
     expect(fitsPerFile(null, 48_000)).toBe(false) // unknown length: stream
   })
 

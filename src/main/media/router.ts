@@ -176,6 +176,7 @@ export class MediaRouter {
         this.deps.log.info(`recreating ${e.label} for its new placement`)
         const win = e.win
         e.win = null
+        this.clearTimers(e)
         win.close()
         this.create(e, { key, kind: 'output', output, placement, index })
       } else {
@@ -334,6 +335,7 @@ export class MediaRouter {
       } catch (err) {
         this.deps.log.error(`could not send ${cmd.kind} to ${e.label}`, err)
         if (cmd.kind === 'play') this.failInstance(e, cmd.instanceId, `Could not reach the ${e.label}`)
+        else if (cmd.kind === 'stop' || cmd.kind === 'fade-out' || cmd.kind === 'stop-all') this.onGone(e, `could not receive ${cmd.kind}`)
       }
       return
     }
@@ -434,6 +436,7 @@ export class MediaRouter {
       const win = e.win
       e.win = null
       e.state = 'down'
+      this.clearTimers(e)
       win.close()
       this.failAll(e, `The ${e.label} did not load`)
       this.scheduleRecreate(e)
@@ -454,6 +457,7 @@ export class MediaRouter {
     for (const q of queued) {
       const cmd = q.cmd.kind === 'play' ? { ...q.cmd, lateByMs: q.cmd.lateByMs + Math.max(0, now - q.at) } : q.cmd
       this.deliver(e, cmd)
+      if (e.win !== win) return
     }
     if (e.key === AUDIO_KEY) this.probeQueue.ready((req) => win.probe(req))
   }
@@ -472,10 +476,7 @@ export class MediaRouter {
     const win = e.win
     e.win = null
     e.state = 'down'
-    if (e.loadTimer !== null) this.deps.clock.clearTimeout(e.loadTimer)
-    e.loadTimer = null
-    if (e.hangTimer !== null) this.deps.clock.clearTimeout(e.hangTimer)
-    e.hangTimer = null
+    this.clearTimers(e)
     this.failAll(e, `The ${e.label} ${reason}`)
     if (e.readyAt !== null && this.deps.clock.now() - e.readyAt >= STABLE_AFTER_MS) e.failures = 0
     // A crashed renderer leaves its BrowserWindow behind: close it before opening the new one.

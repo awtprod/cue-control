@@ -7,7 +7,7 @@
 // are loading or playing is streamed instead. Without the reservation the budget only counted
 // finished files, and everything in flight came on top of it.
 
-import { BufferBudget, COMPRESSED_FILE_MAX_BYTES, decodedBytes, fitsPerFile, TooBigToBuffer } from './bufferBudget'
+import { BufferBudget, COMPRESSED_FILE_MAX_BYTES, estimateDecodedBytes, TooBigToBuffer } from './bufferBudget'
 
 /** URLs remembered as too big to decode (so they are streamed straight away next time). */
 const MAX_STREAM_ONLY = 512
@@ -156,12 +156,12 @@ export class AudioBufferCache<B extends DecodedAudio> {
     // 1. The file's real length (the stored probe may be stale).
     const probed = await this.deps.probe(url)
     checkHolders()
-    const known = probed.error === null && probed.durationMs !== null ? probed.durationMs : null
-    if (known !== null && !fitsPerFile(known, sampleRate)) {
-      throw new TooBigToBuffer(`${Math.round(known / 1000)} s of audio would decode past the per-file budget`)
+    const known = probed.durationMs
+    if (probed.error !== null || known === null || !Number.isFinite(known) || known <= 0) {
+      throw new TooBigToBuffer('the audio duration could not be measured', false)
     }
-    // 2. Room for it, before any of it is in memory. Unknown length: the most one file may take.
-    const estimate = known === null ? this.budget.fileMax : decodedBytes(known, sampleRate)
+    // 2. Reserve room before download or decode.
+    const estimate = estimateDecodedBytes(known, sampleRate)
     if (!this.admit(url, estimate)) {
       throw new TooBigToBuffer(`${Math.round(estimate / 1_048_576)} MiB decoded does not fit the decoded-audio budget next to what is playing and loading`, estimate > this.budget.fileMax)
     }

@@ -1,28 +1,34 @@
 // How much decoded audio the audio window may hold, in bytes (decoded PCM is 32-bit float per
 // sample per channel, whatever the file's format).
 //
-// - One file decodes to at most BUFFER_FILE_MAX_BYTES (32 MiB: ~87 s of 48 kHz stereo, ~3 min mono).
+// - One file may reserve at most BUFFER_FILE_MAX_BYTES (32 MiB).
 // - All decoded files together stay under BUFFER_TOTAL_MAX_BYTES (256 MiB). When a new file would
 //   not fit, files that only the standby preload holds are evicted, least recently used first;
 //   files playing right now are never evicted.
 // - A file is not even downloaded into memory when its compressed size exceeds
 //   COMPRESSED_FILE_MAX_BYTES (16 MiB) or its real length (read from the file, not the stored
-//   probe, which may be stale) would decode past the per-file budget.
+//   probe, which may be stale) could decode past the per-file budget. Before decode, use
+//   Chromium's maximum channel count because the metadata probe only reports duration.
 // Anything that does not fit is streamed instead (an <audio> element; a few MB whatever its length).
 
 export const BUFFER_FILE_MAX_BYTES = 32 * 1024 * 1024
 export const BUFFER_TOTAL_MAX_BYTES = 256 * 1024 * 1024
 export const COMPRESSED_FILE_MAX_BYTES = 16 * 1024 * 1024
-/** Channels assumed when estimating before decoding (the decoded size is checked exactly after). */
-export const ASSUMED_CHANNELS = 2
+/** Chromium's Web Audio decoder supports no more than 32 channels. */
+const MAX_DECODE_CHANNELS = 32
 
-export function decodedBytes(durationMs: number, sampleRate: number, channels = ASSUMED_CHANNELS): number {
+export function decodedBytes(durationMs: number, sampleRate: number, channels: number): number {
   return Math.ceil((Math.max(0, durationMs) / 1000) * sampleRate) * channels * 4
+}
+
+/** Conservative pre-decode estimate, including the metadata probe's rounding to milliseconds. */
+export function estimateDecodedBytes(durationMs: number, sampleRate: number): number {
+  return decodedBytes(durationMs + 1, sampleRate, MAX_DECODE_CHANNELS)
 }
 
 /** Whether a file of (estimated) `durationMs` may be decoded at all. Unknown length: stream. */
 export function fitsPerFile(durationMs: number | null, sampleRate: number): boolean {
-  return durationMs !== null && Number.isFinite(durationMs) && decodedBytes(durationMs, sampleRate) <= BUFFER_FILE_MAX_BYTES
+  return durationMs !== null && Number.isFinite(durationMs) && durationMs > 0 && estimateDecodedBytes(durationMs, sampleRate) <= BUFFER_FILE_MAX_BYTES
 }
 
 /** Thrown when a file must be streamed rather than decoded. */
