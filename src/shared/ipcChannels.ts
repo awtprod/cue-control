@@ -10,6 +10,7 @@ export const INVOKE_CHANNELS = [
   'show.save',
   'show.saveAs',
   'media.pick',
+  'media.reprobe',
   'transport.go',
   'transport.fire',
   'transport.setPlayhead',
@@ -22,22 +23,29 @@ export const INVOKE_CHANNELS = [
   'transport.status',
   'system.displays',
   'system.serialPorts',
+  'system.networkInterfaces',
   'lighting.testOutput',
   'lighting.identify',
   'lighting.subscribeFrames',
+  'show.mapMediaPaths',
+  'media.check',
 ] as const
 
 /** Renderer -> main, fire and forget (ipcRenderer.send). */
-export const SEND_CHANNELS = ['ble.state', 'media.event'] as const
+export const SEND_CHANNELS = ['ble.state', 'ble.chooseDevice', 'media.event', 'media.probeResult', 'show.flushed', 'show.pending'] as const
 
 /** Main -> renderer events (webContents.send). */
 export const EVENT_CHANNELS = [
   'show.changed',
   'show.dirty',
+  'show.flushRequest',
+  'menu.command',
   'engine.status',
   'lighting.frame',
   'ble.command',
+  'ble.devices',
   'media.command',
+  'media.probe',
 ] as const
 
 export type InvokeChannel = (typeof INVOKE_CHANNELS)[number]

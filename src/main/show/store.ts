@@ -1,14 +1,47 @@
 // The show store: the single source of truth for the loaded show in main.
 
-import { readFile } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createShow } from '../../shared/defaults'
-import type { ShowState } from '../../shared/ipc'
+import type { ShowChangeCause, ShowState } from '../../shared/ipc'
 import { parseShow, parseShowJson, serializeShow, ShowFormatError } from '../../shared/load'
 import { findProblems } from '../../shared/problems'
 import type { Show } from '../../shared/schema'
 import { writeFileAtomic } from './atomicWrite'
 import { rebaseMediaPaths } from './paths'
+
+/** Show files are small JSON; anything larger is refused before it is read. */
+export const MAX_SHOW_FILE_BYTES = 16 * 1024 * 1024
+
+/**
+ * Read a show file's text, refusing anything that is not a regular file (a FIFO or device would block
+ * or never end) or is larger than MAX_SHOW_FILE_BYTES, checked before reading and again on the open file.
+ */
+async function readShowFileText(filePath: string): Promise<string> {
+  const check = (info: { isFile(): boolean; size: number }): void => {
+    if (!info.isFile()) throw new Error(`Not a show file: "${filePath}" is not a regular file.`)
+    if (info.size > MAX_SHOW_FILE_BYTES) {
+      throw new Error(`Not a show file: "${filePath}" is ${(info.size / 1024 / 1024).toFixed(1)} MB; show files are at most ${MAX_SHOW_FILE_BYTES / 1024 / 1024} MB.`)
+    }
+  }
+  check(await stat(filePath))
+  const handle = await open(filePath, 'r')
+  try {
+    check(await handle.stat())
+    // Bounded even if the file grows after the check.
+    const buf = Buffer.alloc(MAX_SHOW_FILE_BYTES + 1)
+    let length = 0
+    for (;;) {
+      const { bytesRead } = await handle.read(buf, length, buf.length - length, null)
+      if (bytesRead === 0) break
+      length += bytesRead
+      if (length > MAX_SHOW_FILE_BYTES) throw new Error(`Not a show file: "${filePath}" is larger than ${MAX_SHOW_FILE_BYTES / 1024 / 1024} MB.`)
+    }
+    return buf.toString('utf8', 0, length)
+  } finally {
+    await handle.close()
+  }
+}
 
 /** A save was queued for a show that New or Open has since replaced; nothing was written. */
 export class SaveSupersededError extends Error {
@@ -22,7 +55,8 @@ export type ReplaceOutcome = { ok: true } | { ok: false; error: string }
 
 export interface ShowStoreEvents {
   /** The show object, its file path or its problems changed. */
-  changed: (state: ShowState) => void
+  /** `moved` (saveAs only): the show file path before and after, so a window can re-point relative media paths. */
+  changed: (state: ShowState, cause: ShowChangeCause, moved?: { from: string | null; to: string }) => void
   /** Only the dirty flag changed (e.g. after a save). Also emitted alongside `changed` when it flips. */
   dirty: (dirty: boolean) => void
 }
@@ -88,28 +122,28 @@ export class ShowStore {
   newShow(name?: string): ShowState {
     const show = createShow(name)
     this.generation++
-    this.set(show, null, serializeShow(show))
+    this.set(show, null, serializeShow(show), undefined, 'new')
     return this.get()
   }
 
   /** Read and validate a show file without touching the current show. Throws on any failure. */
   async load(path: string): Promise<LoadedShow> {
     const filePath = resolve(path)
-    const text = await readFile(filePath, 'utf8')
+    const text = await readShowFileText(filePath)
     const show = parseShowJson(text)
     return { show, filePath, json: serializeShow(show) }
   }
 
-  /** Make a loaded show the current one. */
-  adopt(loaded: LoadedShow): ShowState {
+  /** Make a loaded show the current one. `cause` is 'launch' for the show given on the command line. */
+  adopt(loaded: LoadedShow, cause: 'open' | 'launch' = 'open'): ShowState {
     this.generation++
-    this.set(loaded.show, loaded.filePath, loaded.json)
+    this.set(loaded.show, loaded.filePath, loaded.json, undefined, cause)
     return this.get()
   }
 
   /** Load a show file and adopt it. On any failure the current show is left untouched and the error is thrown. */
-  async open(path: string): Promise<ShowState> {
-    return this.adopt(await this.load(path))
+  async open(path: string, cause: 'open' | 'launch' = 'open'): Promise<ShowState> {
+    return this.adopt(await this.load(path), cause)
   }
 
   /**
@@ -126,7 +160,7 @@ export class ShowStore {
     }
     const json = serializeShow(show)
     if (json === this.currentJson) return { ok: true }
-    this.set(show, this.filePath, this.savedJson, json)
+    this.set(show, this.filePath, this.savedJson, json, 'replace')
     return { ok: true }
   }
 
@@ -168,10 +202,14 @@ export class ShowStore {
         this.show = rebaseMediaPaths(this.show, this.filePath, target)
         this.currentJson = serializeShow(this.show)
       }
+      const previousPath = this.filePath
       this.filePath = target
       this.savedJson = json
       this.problems = findProblems(this.show)
-      if (pathChanged || written !== before) this.emit('changed', this.get())
+      if (pathChanged || written !== before) {
+        if (rebase) this.emit('changed', this.get(), 'saveAs', { from: previousPath, to: target })
+        else this.emit('changed', this.get(), 'save')
+      }
       if (wasDirty !== this.isDirty()) this.emit('dirty', this.isDirty())
       return target
     }
@@ -181,14 +219,14 @@ export class ShowStore {
     return next
   }
 
-  private set(show: Show, filePath: string | null, savedJson: string, currentJson = savedJson): void {
+  private set(show: Show, filePath: string | null, savedJson: string, currentJson = savedJson, cause: ShowChangeCause): void {
     const wasDirty = this.isDirty()
     this.show = show
     this.filePath = filePath
     this.savedJson = savedJson
     this.currentJson = currentJson
     this.problems = findProblems(show)
-    this.emit('changed', this.get())
+    this.emit('changed', this.get(), cause)
     if (wasDirty !== this.isDirty()) this.emit('dirty', this.isDirty())
   }
 

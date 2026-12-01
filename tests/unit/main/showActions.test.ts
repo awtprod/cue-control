@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { createShowActions, type ShowDialogs, type UnsavedAnswer } from '../../../src/main/showActions'
+import { createShowActions, type ShowActionsEngine, type ShowDialogs, type UnsavedAnswer } from '../../../src/main/showActions'
 import { ShowStore } from '../../../src/main/show'
 import { createShow } from '../../../src/shared/defaults'
 import { serializeShow } from '../../../src/shared/load'
@@ -19,7 +19,7 @@ function setup(answers: { unsaved?: UnsavedAnswer; open?: string | null; save?: 
   const store = new ShowStore(createShow('Running show'))
   const log: string[] = []
   const asked: string[] = []
-  const engine = { stopAll: () => log.push(`stopAll while "${store.current().name}" is current`) }
+  const engine: ShowActionsEngine = { stopAll: () => log.push(`stopAll while "${store.current().name}" is current`), status: () => ({ instances: [] }) }
   const dialogs: ShowDialogs = {
     pickOpenPath: () => Promise.resolve(answers.open ?? null),
     pickSavePath: () => Promise.resolve(answers.save ?? null),
@@ -27,11 +27,28 @@ function setup(answers: { unsaved?: UnsavedAnswer; open?: string | null; save?: 
       asked.push(name)
       return Promise.resolve(answers.unsaved ?? 'cancel')
     },
+    confirmStopRunning: () => Promise.reject(new Error('nothing is running in these tests')),
+    confirmDropUnapplied: () => Promise.reject(new Error('not closing in these tests')),
   }
-  return { store, log, asked, actions: createShowActions({ store, engine, dialogs }) }
+  return { store, log, asked, dialogs, engine, actions: createShowActions({ store, engine, dialogs }) }
 }
 
 describe('show actions', () => {
+  it.each(['dialog', 'OS'] as const)('keeps the edits just saved when opening the same file from %s', async (source) => {
+    const path = join(dir, 'running.cueshow')
+    await writeFile(path, serializeShow(createShow('On disk')))
+    const { store, dialogs, engine, actions } = setup({ open: path })
+    await store.open(path)
+    store.replace({ ...store.current(), name: 'Edited' })
+    dialogs.confirmStopRunning = () => Promise.resolve('save-and-stop')
+    engine.status = () => ({ instances: [{}] })
+
+    const result = await (source === 'dialog' ? actions.open() : actions.openPath(path))
+    expect(result.ok).toBe(true)
+    expect(store.current().name).toBe('Edited')
+    expect(store.isDirty()).toBe(false)
+  })
+
   it('open: a file that fails to parse leaves the running show untouched and stops nothing', async () => {
     const bad = join(dir, 'bad.cueshow')
     await writeFile(bad, '{"version": 3}')
@@ -51,6 +68,25 @@ describe('show actions', () => {
     expect(result.ok).toBe(true)
     expect(log).toEqual(['stopAll while "Running show" is current'])
     expect(store.current().name).toBe('Next show')
+  })
+
+  it('asks before dropping unsaved changes when playback ends in the Open dialog', async () => {
+    const good = join(dir, 'good.cueshow')
+    await writeFile(good, serializeShow(createShow('Next show')))
+    const { store, log, asked, dialogs, engine, actions } = setup({ unsaved: 'cancel' })
+    store.replace({ ...store.current(), name: 'Edited' })
+    let running = true
+    engine.status = () => ({ instances: running ? [{}] : [] })
+    dialogs.pickOpenPath = () => {
+      running = false
+      return Promise.resolve(good)
+    }
+
+    expect(await actions.open()).toEqual({ ok: false, canceled: true })
+    expect(asked).toEqual(['Edited'])
+    expect(store.current().name).toBe('Edited')
+    expect(store.isDirty()).toBe(true)
+    expect(log).toEqual([])
   })
 
   it('a clean show is replaced without asking', async () => {

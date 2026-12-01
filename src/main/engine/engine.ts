@@ -4,6 +4,7 @@
 // the tick rate.
 
 import { fadeInLevel, fadeOutLevel } from '../../shared/curves'
+import { HANDOFF_SAFETY_MS } from '../../shared/mediaTiming'
 import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent } from '../../shared/engine'
 import { own } from '../../shared/own'
 import type { Cue, Curve, Scene, Show } from '../../shared/schema'
@@ -15,8 +16,11 @@ const WHOLE = '*'
 const MAX_ERRORS = 20
 /** Safety valve for the event loop. A real show never gets near this in one call. */
 const MAX_STEPS_PER_CALL = 100_000
-/** How long the engine waits for the output window to finish a layer-0 handoff before cutting. */
-export const HANDOFF_SAFETY_MS = 5_000
+/**
+ * How long the engine waits for the output window to finish a layer-0 handoff before cutting. One
+ * constant shared with the output windows (their first-frame timeout is derived from it).
+ */
+export { HANDOFF_SAFETY_MS }
 
 /**
  * Layer-0 video only (4.5): the instance no longer follows its own envelope.
@@ -1015,7 +1019,7 @@ class CueEngine implements Engine {
   }
 
   private instanceStatus(i: Instance, t: number): InstanceStatus {
-    const base = { instanceId: i.id, cueId: i.cue.id, sceneId: i.sceneId, type: i.cue.type, name: i.cue.name, error: null }
+    const base = { instanceId: i.id, cueId: i.cue.id, sceneId: i.sceneId, type: i.cue.type, name: i.cue.name, number: i.cue.number, releaseOnNextGo: i.cue.release.on === 'next-go', error: null }
     if (i.startAt === null) {
       const startsAt = i.triggerAt + i.cue.timing.preWaitMs
       return { ...base, state: 'prewait', level: 0, elapsedMs: Math.max(0, t - i.triggerAt), remainingMs: Math.max(0, startsAt - t) }

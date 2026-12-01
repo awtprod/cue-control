@@ -135,13 +135,26 @@ interface LookEntry {
 type Cue = AudioCue | VideoCue | LightCue
 
 interface VideoOutput { id: string; name: string; displayId: number | null; fullscreen: boolean }
-// displayId null = a windowed preview on the primary display
+// displayId: null = the primary display; set = that display. fullscreen: true = frameless
+// fullscreen on that display; false = a normal resizable 16:9 window on it. A set displayId that is
+// not connected = a normal resizable 16:9 window on the primary display, even when fullscreen is
+// true (never fullscreen over the operator's screen by surprise), with a logged warning; when the
+// display appears, the output moves to it as configured.
 
 type DmxOutput =
-  | { id: string; name: string; kind: 'artnet'; host: string; universe: number }       // port-address 0..32767, host may be broadcast
-  | { id: string; name: string; kind: 'sacn'; universe: number; host: string | null; priority: number } // null host = multicast
+  | { id: string; name: string; kind: 'artnet'; host: string; universe: number       // port-address 0..32767, host may be broadcast
+      interfaceAddress: string | null }
+  | { id: string; name: string; kind: 'sacn'; universe: number; host: string | null; priority: number // null host = multicast
+      interfaceAddress: string | null }
   | { id: string; name: string; kind: 'enttec-pro'; portPath: string }
 // one output = one DMX universe
+// Every DMX output also has `enabled: boolean`. Off = no socket or port is opened and nothing is
+// sent. Files without it load as on (shows written before it existed keep working); outputs made by
+// the factories in src/shared/defaults.ts (createArtNetOutput / createSacnOutput / createEnttecOutput)
+// start off, and examples/demo.cueshow ships with its Art-Net output off, so adding an output or
+// opening the demo never transmits on a shared venue network by itself.
+// interfaceAddress: IPv4 address of the local network interface to send from (see system.networkInterfaces).
+// null = the OS default route. Defaulted to null on load, so files written before it existed still load.
 
 type Fixture =
   | { id: string; name: string; kind: 'dmx'; outputId: string; address: number /* 1..512 */; profileId: string }
@@ -417,13 +430,36 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 `window.cue`. `contextIsolation` on, `nodeIntegration` off, no remote module.
 
 - control -> main (invoke): `show.get`, `show.replace(show)`, `show.new`, `show.open`, `show.save`,
-  `show.saveAs`, `media.pick(kind)`, `transport.*` (the Engine verbs above plus `transport.status`),
-  `system.displays`, `system.serialPorts`, `lighting.testOutput(outputId)`,
+  `show.saveAs`, `media.pick(kind)`, `media.reprobe({ cueId })`, `transport.*` (the Engine verbs above plus `transport.status`),
+  `system.displays`, `system.serialPorts`, `system.networkInterfaces` (IPv4 interfaces: name,
+  address, netmask, broadcast, internal; for an output's interface picker), `lighting.testOutput(outputId)`
+  (opens a failed output now and sends the current frame; on success `{ ok: true, proof, message }`
+  where `proof` says what was shown: `'sending'` for Art-Net/sACN, the OS took the packet and nothing
+  confirms a receiver; `'port-accepting'` for Enttec, the port is open and a frame was written),
   `lighting.identify(fixtureId)`, `lighting.subscribeFrames({ on })`.
-- main -> control (events): `show.changed`, `show.dirty`, `engine.status`, `lighting.frame`
+- main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
+  `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
+  `engine.status`, `lighting.frame`
   (fixture states + per-output universe bytes + output health, 10 Hz, only while subscribed),
-  `ble.command`.
-- control -> main (BLE bridge): `ble.state` (connection status per fixture).
+  `ble.command`, `ble.devices` (the Web Bluetooth device chooser's scan results).
+- control -> main: `show.flushed { requestId, unapplied }`, the answer to `show.flushRequest`;
+  `show.pending { pending, unapplied }` whenever the control window starts or stops holding edits
+  main has not accepted (or a text field is being typed in), so a clean close needs no round trip.
+- `show.changed` with `cause: 'saveAs'` also carries `moved { from, to }` (the show file before and
+  after). The control window then re-points relative media paths in its whole undo history with
+  main's own rule through `show.mapMediaPaths({ paths, from, to })` (pure path arithmetic in
+  `src/main/show/paths.ts`, no file access).
+- `media.check` returns the loaded show's cues whose media file cannot be read (paths resolved in
+  main from the show; bounded, `src/main/mediaCheck.ts`). The control window calls it when a show
+  loads, after media edits and when it regains focus, and flags those cues before the show.
+- main -> control: `menu.command { command }` from the application menu (`src/main/appMenu.ts`):
+  File (New, Open, Save, Save As) and Edit (Undo, Redo) run through the control window's own
+  handlers and rules; Cut/Copy/Paste/Select All are the standard roles for text fields. The menu
+  shows the shortcuts but does not register them (the page handles them). Reload, Force Reload and
+  DevTools exist only in development builds, so a production window cannot be reloaded from the
+  keyboard.
+- control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
+  (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
 
 Exact payloads and results are in `src/shared/ipc.ts` (`invokeRequestSchemas`, `InvokeResults`,
@@ -438,6 +474,18 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - Unsaved changes: `show.new`, `show.open` and closing the control window (which quits the app)
   first ask Save / Don't Save / Cancel in a native dialog. Save on an untitled show asks where;
   cancelling that cancels the whole action.
+- Closing: before deciding, main sends `show.flushRequest` and waits for `show.flushed` (at most
+  `CLOSE_FLUSH_TIMEOUT_MS`, 1 s, `src/main/closeFlush.ts`), so the control window's pending edits
+  are applied first and an edit made just before closing still counts as unsaved. With no answer
+  in time, main decides on what it has.
+- A running show (any live cue instance) is never stopped by New, Open, an open from the OS or
+  closing without asking, even when it is saved: "A show is running. Stop it and open <name>?" (or
+  "... and close Cue Control?"), Cancel by default. Every guard asks **one** question
+  (`src/main/showActions.ts`): running wins and also names unsaved changes (Save, Stop and ... /
+  Stop and ... Without Saving / Cancel); otherwise Save / Don't Save / Cancel; otherwise, when the
+  only problem is edits main rejected (`unapplied`), "Close without the changes that were never
+  applied?". Rejected edits are mentioned in whichever question is asked; they are never a second
+  dialog. The application menu's New and Open go through the same `show.new` / `show.open` paths.
 - `show.open` reads and validates the new file first. Only if that succeeds does main `stopAll()`
   the old show and then swap; a file that fails leaves the running show untouched. `show.new`
   likewise stops the old show just before swapping.
@@ -451,13 +499,60 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 - One instance only: a second launch exits and focuses the running control window.
 - `media.command` to renderers is the engine's `MediaCommand` except that `play` also carries
   `url: string | null` (the `cue-media://` URL of the file).
-- `system.displays` is implemented by the foundation; `system.serialPorts` by lighting-io (it needs
-  `serialport`); `media.pick` by the media slice. `media.event` is wired to the engine by the
-  bootstrap.
+  `preload` also carries `items: { cueId, cue, url }[]`, the standby cues of the receiving window
+  resolved by main (a renderer cannot map cue ids to files).
+- main -> audio window: `media.probe { requestId, url, kind }`, answered with `media.probeResult
+  { requestId, durationMs, width, height, error }` (used by `media.pick` and `media.reprobe`; the
+  file is served through a temporary `cue-media://` entry until the probe, retries included, is
+  over). A probe asked for before the audio window is ready (at launch, while it is recreated) is
+  queued, never dropped; one that window never answered because it died is sent to its
+  replacement; each attempt is bounded at 8 s and a timed-out attempt is retried once (16 s at
+  most). In the audio window a length the container header does not carry (Ogg, some MP3/WebM:
+  `Infinity`/`NaN` at `loadedmetadata`) is read by seeking past the end and reading `duration` on
+  `durationchange`/`seeked`, within a 7 s bound. A length that still cannot be read is null, never
+  guessed.
+- `media.reprobe({ cueId })` reads the length and size of a cue's media again. The file is the
+  cue's stored ref in the **loaded show** (resolved by main, never a path from a renderer). Result:
+  `{ ok: true, ref, error }` with the same path and kind (`ref` has nulls and `error` says why
+  when it still cannot be read), or `{ ok: false, error }` when the cue has no media in the loaded
+  show or its relative path cannot be resolved (an untitled show).
+  The control window offers it as "Read length again" on a cue whose length is unknown and adopts
+  a changed ref as one undo step (a result for a file the cue no longer has is dropped). While a
+  `media.pick` or `media.reprobe` is out, the button that started it is disabled and reads
+  "Reading the file…"; a second press of that control is ignored until it settles, and nothing
+  else waits for it (GO, Fade all and other edits go on).
+- `system.displays` is implemented by the foundation; `system.serialPorts` (it needs `serialport`)
+  and `system.networkInterfaces` by lighting-io; `media.pick` by the media slice. `media.event` reaches the engine only through
+  the media slice's router, which forwards an event only when it comes from the window the
+  instance was routed to and the instance is still live there (anything else is dropped).
+- A player window that crashes, is closed, reloads, or stays unresponsive for 4 s reports `error`
+  for what it was playing and is recreated. A video or image that has not shown its first frame
+  `FIRST_FRAME_TIMEOUT_MS` (3 s, `src/shared/mediaTiming.ts`) after `play` fails with `error`:
+  shorter than the engine's handoff safety window (`HANDOFF_SAFETY_MS`, 5 s, same file, which the
+  engine imports), so a B
+  that never appears lets A fade by its own rule instead of being cut under it.
+
+Permissions (one policy, installed on every session): only the **main frame** of one of our own
+registered windows, showing its own page, may use `speaker-selection` (choosing an audio output
+with `setSinkId`) and pass the `media` permission *check* for audio (so `enumerateDevices()`
+returns device labels; ids are hashed per origin and match between the control and audio pages).
+Everything else is denied for every page and frame: camera/microphone capture, clipboard (the
+operator UI keeps its own in-app clipboard), notifications, page-requested fullscreen (main puts
+output windows in fullscreen itself), geolocation, MIDI, and WebHID/Web Serial/WebUSB (main opens
+serial ports natively). The policy lives in `src/main/media/permissions.ts`; a slice that needs
+another permission adds it there, scoped the same way, and documents it here.
+Web Bluetooth is not gated by these handlers in Electron 45 (no permission request, check or
+device-permission call is made for it; verified from the control window's main frame): device
+selection is the lighting slice's `select-bluetooth-device` chooser, attached to the control
+window only, and pairing prompts go through its `setBluetoothPairingHandler`. Note that on Linux
+Chromium exposes `navigator.bluetooth` only with `--enable-experimental-web-platform-features`.
 
 Editing model: the control window keeps a working copy of the show, edits it locally (with
 undo/redo), and sends `show.replace` debounced. Main validates and rejects a bad payload without
-touching the current show.
+touching the current show. Main echoes an accepted replace as `show.changed` with `cause:
+'replace'`, which the control window uses to keep its working copy and history; `new`, `open`
+and `launch` replace both; `save` / `saveAs` with re-pointed media paths are adopted into the
+working copy and its history.
 
 Media reaches renderers through a custom `cue-media://` protocol that serves only files referenced
 by the loaded show (looked up by an opaque token, never by a path taken from the URL), with HTTP
@@ -467,7 +562,9 @@ edit removes their cue, so a playing video can keep seeking. Only files whose ex
 media type consistent with the ref's `kind` are ever served: audio (`.mp3 .wav .wave .m4a .aac .ogg
 .oga .opus .flac .aif .aiff`, plus the video containers for their soundtrack), video (`.mp4 .m4v
 .mov .webm .mkv .ogv`), image (`.png .jpg .jpeg .gif .webp .bmp .avif`). Anything else is 404,
-even when a show references it.
+even when a show references it. Responses carry `Access-Control-Allow-Origin: *` (the scheme is
+`corsEnabled`), because players decode audio with `fetch` and route `<audio>`/`<video>` through Web
+Audio, which needs CORS.
 
 Every renderer page carries a strict Content-Security-Policy in its HTML: `default-src 'self';
 script-src 'self'; style-src 'self'; img-src 'self' cue-media: data:; media-src cue-media:;
@@ -482,14 +579,70 @@ output -> send. Drivers:
 
 - **Art-Net** (ArtDmx over UDP 6454), broadcast or unicast.
 - **sACN / E1.31** (UDP 5568), multicast or unicast, stable CID, sequence numbers, priority.
+- Both bind to the output's `interfaceAddress` when set (and sACN multicast sends on it). An
+  address that is not on this machine fails the open with a clear health error and is retried, so
+  an adapter plugged in later is picked up.
 - **Enttec DMX USB Pro** over `serialport` (label 6 frames). FTDI "Open DMX" dongles are not
-  supported: they need break timing a serial API cannot give reliably.
+  supported: they need break timing a serial API cannot give reliably. The baud rate is not used
+  for timing: the Pro's FTDI FIFO interface and native-USB CDC devices (e.g. an ESP32-S3 dongle)
+  are baud-independent. Interfaces built on a plain USB-UART bridge (CP210x, CH340 and similar),
+  whose line actually runs at the configured baud rate, are **not supported** by the `enttec-pro`
+  output.
 - **Bluetooth (Neewer)**: main sends changed fixture states to the control window's BLE bridge,
   which writes GATT over Web Bluetooth. Rate-limited per light with newest-wins coalescing.
   Unverified against real hardware so far.
 
-A driver failure (port unplugged, socket error) is reported in status and retried with backoff. It
-never throws into the loop and never stops the other outputs.
+A switched-off output (`enabled: false`) has no driver and sends nothing, panic blackouts included;
+its health state is `off`. Switching it off closes the driver cleanly (sACN sends its
+Stream_Terminated packets); switching it on opens it through the normal path. Fixtures patched to
+it are not a patch problem, and `lighting.frame` still carries its encoded universe, so the monitor
+shows what it would send. `lighting.testOutput` on it fails with "This output is switched off" and
+does not open it.
+
+A driver failure (port unplugged, socket error, a serial write still pending after 400 ms) is
+reported in status and retried with backoff. It never throws into the loop and never stops the
+other outputs. A UDP **send** error (ENETUNREACH, EHOSTUNREACH, EPERM, ENOBUFS) is soft: the
+socket is kept, every frame is still sent, health is `failing` with the error (logged once, then at
+most every 10 s), and it is `ok` again on the first send that succeeds. Only a socket-level error
+closes and reopens a UDP driver.
+
+Bluetooth delivery: main sends a fixture's state only when it changes, so the bridge owns
+convergence. A failed write drops what the bridge believes the light has and re-applies the latest
+state after 250 ms, doubling to 4 s, at most 6 times per link; past that, or after a write timeout
+(when no further GATT write is started on that link), the link is restarted and the reconnect
+re-applies the state.
+
+Web Bluetooth switches: the lighting slice's `preReady()` (called by the bootstrap before 'ready')
+adds `--enable-features=WebBluetooth` (without it `navigator.bluetooth` is undefined on Linux;
+Chromium ships the API enabled on Windows and macOS) and `--enable-blink-features=WebBluetoothGetDevices`
+(`navigator.bluetooth.getDevices()`), merged into any existing values. It must **not** enable
+`WebBluetoothNewPermissionsBackend`: Electron 45's Bluetooth delegate does not implement the
+permission methods that backend calls, so every GATT call would be refused and the renderer
+killed. On Linux the OS needs BlueZ. On macOS the system asks the operator for Bluetooth access on
+first use; Electron's default Info.plist already declares `NSBluetoothAlwaysUsageDescription`
+(generic wording), which a packaged build should keep, ideally with app-specific text. The bridge asks `getAvailability()` (bounded to 3 s) at start and before each
+choose, follows `availabilitychanged`, and bounds `requestDevice()` to 70 s; without an adapter
+the panel says "No Bluetooth adapter available on this computer." and does not open a chooser.
+
+Bluetooth after a reload or restart: a fixture with a saved `deviceName` reports "Needs
+re-selecting" (`LightView.needsReselect`). Re-select scans for that name and asks the operator to
+choose the unit. Lights with identical names show an identifier suffix in the chooser.
+
+Encoding (`src/main/lighting/patch.ts`): values are `round(v * 255)`. A profile without an
+`intensity` channel multiplies intensity into red/green/blue/white/amber. `white` takes
+min(r, g, b) out of the RGB channels; `amber` then takes min(r, g) of what is left. `cct` maps
+2700..6500 K linearly onto 0..255 and sits at 5600 K when the topmost entry is not a CCT entry; it is
+never scaled by intensity. Fixtures past channel 512 or with a missing output/profile are skipped;
+on overlapping addresses the later fixture in the show wins. Both are reported in `lighting.frame`
+(`patch`) as structured `PatchProblem`s: `kind` (`overlap | overflow | missing-output |
+missing-profile | empty-profile`), `fixtureId`, `otherFixtureId`, `outputId`, `profileId`,
+`firstChannel`/`lastChannel` (1-based) and, for overlaps, `overlapRole` (`wins` for the later
+fixture, `loses` for the earlier; an overlap is reported once on each of the two). `message` is for
+people and uses fixture and output names. Error texts in `OutputHealth.error`,
+`TestOutputResult.error` and Bluetooth messages are plain messages (`src/shared/errorMessage.ts`:
+no "Error:" prefixes). Health per output is `off | opening | ok | failing | retrying` with the next retry time; the backoff
+doubles from 0.5 s to 10 s and resets after 5 s without a fault. sACN uses a CID stored once per
+install in the app's userData folder and sends three Stream_Terminated packets on close.
 
 ## 8. Repository layout and slice ownership
 
@@ -504,7 +657,7 @@ src/preload/**                contextBridge                                     
 src/main/lighting/**          output loop, DMX encode, drivers                          lighting-io
 src/renderer/control/ble/**   Web Bluetooth bridge                                      lighting-io
 src/main/media/**             window management, command routing, probing               media
-                              (holds a simulated player until the media slice replaces it)
+                              (CUE_MEDIA=simulated swaps in a simulated player, no windows)
 src/renderer/audio/**         audio player window                                       media
 src/renderer/output/**        video output window                                       media
 src/renderer/control/**       operator UI (everything but ble/)                         control-ui
@@ -521,7 +674,7 @@ bootstrap. A slice that needs a contract change edits `src/shared` and says so i
 `register(ctx: MainContext)` (types in `src/main/context.ts`) may return a disposer, awaited for at
 most 3 s on quit. `ctx` holds `engine`, `show` (the store), `ipc` (`handle` / `on` with Zod
 validation, `send`, `broadcast`), `windows` (`create(role, page, opts)` with the secure defaults,
-`get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `onCommand(listener)`), `engineEvents`
+`get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `temporaryUrl(absPath, kind)`, `onCommand(listener)`), `engineEvents`
 (`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`) and `log`. Renderer pages are
 `src/renderer/{control,audio,output}/index.html`; they are already in the build config.
 
