@@ -302,6 +302,8 @@ export class Controller {
 
   // ---------- transport ----------
 
+  private launchEpoch = 0
+
   /**
    * Send pending edits and confirm main runs exactly the show on screen. When main rejected the
    * working copy, refuse: acting would run (or save) a show the operator is not looking at.
@@ -320,12 +322,16 @@ export class Controller {
 
   async go(): Promise<void> {
     if (!this.goPlan().enabled) return
+    const epoch = this.launchEpoch
     if (!(await this.ready('GO'))) return
+    if (epoch !== this.launchEpoch) return
     await this.run(this.api.invoke('transport.go'), 'GO failed')
   }
 
   async fire(cueId: string): Promise<void> {
+    const epoch = this.launchEpoch
     if (!(await this.ready('Fire'))) return
+    if (epoch !== this.launchEpoch) return
     await this.run(this.api.invoke('transport.fire', { cueId }), 'Could not fire the cue')
   }
 
@@ -335,10 +341,12 @@ export class Controller {
   }
 
   fadeAll(): Promise<void> {
+    this.launchEpoch++
     return this.run(this.api.invoke('transport.stopAll'), 'Fade all out failed')
   }
 
   panic(): Promise<void> {
+    this.launchEpoch++
     return this.run(this.api.invoke('transport.panic'), 'Panic cut failed')
   }
 
