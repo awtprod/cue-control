@@ -1103,14 +1103,14 @@ test('every fire button fires once per press and gives the keyboard back (item 2
   // A cue whose file is missing fails at once with one error per fire: errors count fires.
   await stubPicker(join(dir as string, 'media', 'absent.ogg'))
   await page.getByTestId('add-audio').click()
-  await expect(page.getByTestId('inspector-fire')).toHaveText('Fire alone')
+  await expect(page.getByTestId('inspector-fire')).toHaveText('Fire + followers')
   await page.getByTestId('inspector-fire').dblclick()
   await expect(page.getByTestId('engine-error')).toHaveCount(1)
   expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true)
   await page.keyboard.press('Enter') // focus was given back: Enter fires nothing
   await page.waitForTimeout(400)
   await expect(page.getByTestId('engine-error')).toHaveCount(1)
-  // The look editor's "Try it" is the same button.
+  // The look editor's Fire button uses the same activation guard.
   await row(page, 'Warm special').click()
   await page.getByTestId('look-try').dblclick()
   await expect(instance(page, 'cue-warm-special')).toHaveCount(1)
