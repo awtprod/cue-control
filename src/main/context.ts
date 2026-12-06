@@ -1,7 +1,7 @@
 // The context object every slice's register(ctx) receives. Slices use it instead of editing index.ts.
 
 import type { BrowserWindow, BrowserWindowConstructorOptions, WebContents } from 'electron'
-import type { EngineStatus, MediaCommand } from '../shared/engine'
+import type { EngineStatus, MediaCommand, MidiCommand } from '../shared/engine'
 import type {
   EventChannel,
   EventPayload,
@@ -82,6 +82,8 @@ export interface EngineEvents {
   onStatus(listener: (status: EngineStatus) => void): () => void
   /** Fires right after panic(), so the lighting loop can send a blackout frame immediately. */
   onPanic(listener: () => void): () => void
+  /** The engine's MIDI messages, in order (4.7). */
+  onMidi(listener: (cmd: MidiCommand) => void): () => void
 }
 
 export interface MediaPaths {

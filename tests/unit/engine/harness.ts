@@ -1,7 +1,7 @@
 import { createEngine, type Engine } from '../../../src/main/engine'
-import { createAudioCue, createLightCue, createShow, createVideoCue } from '../../../src/shared/defaults'
-import type { FixtureState, MediaCommand } from '../../../src/shared/engine'
-import type { AudioCue, Cue, Fixture, LightCue, LookEntry, Scene, Show, VideoCue } from '../../../src/shared/schema'
+import { createAudioCue, createLightCue, createMidiCue, createShow, createVideoCue } from '../../../src/shared/defaults'
+import type { FixtureState, MediaCommand, MidiCommand } from '../../../src/shared/engine'
+import type { AudioCue, Cue, Fixture, LightCue, LookEntry, MidiCue, Scene, Show, VideoCue } from '../../../src/shared/schema'
 
 export const OUT = 'out-1'
 
@@ -42,6 +42,11 @@ export function video(id: string, o: Over<VideoCue> = {}): VideoCue {
   })
 }
 
+export function midi(id: string, o: Over<MidiCue> = {}): MidiCue {
+  const base = createMidiCue()
+  return createMidiCue({ ...o, id, name: o.name ?? id, timing: { ...base.timing, ...o.timing } })
+}
+
 export const go = { trigger: 'go' } as const
 export const withPrev = { trigger: 'with-previous' } as const
 export const afterPrev = { trigger: 'after-previous' } as const
@@ -63,6 +68,8 @@ export function makeShow(scenes: Array<{ id: string; cues: Cue[] }>, fixtures: s
 export interface Rig {
   engine: Engine
   commands: MediaCommand[]
+  /** Every MIDI message the engine sent, in order. */
+  midi: MidiCommand[]
   changes: number
   panics: number
   logs: string[]
@@ -81,10 +88,12 @@ export interface Rig {
 export function rig(show: Show, start = 1_000): Rig {
   let now = start
   const commands: MediaCommand[] = []
+  const midiSent: MidiCommand[] = []
   const logs: string[] = []
   const r: Rig = {
     engine: undefined as unknown as Engine,
     commands,
+    midi: midiSent,
     changes: 0,
     panics: 0,
     logs,
@@ -124,6 +133,7 @@ export function rig(show: Show, start = 1_000): Rig {
   r.engine = createEngine(show, {
     clock: () => now,
     onMediaCommand: (c) => commands.push(c),
+    onMidiCommand: (c) => midiSent.push(c),
     onChange: () => {
       r.changes++
     },

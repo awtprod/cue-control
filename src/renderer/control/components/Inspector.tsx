@@ -5,6 +5,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { FireButton } from './FireButton'
 import { Section } from './Section'
+import { holdsNote } from '../../../shared/midi'
 import type { Cue, CueRelease, CueTiming, CueTrigger, Scene, Show } from '../../../shared/schema'
 import { cueLabel, describeEnding, describeStart, releaseOptions, TRIGGER_OPTIONS, TYPE_LABEL, type ReleaseKind } from '../model/describe'
 import * as E from '../model/edits'
@@ -18,6 +19,7 @@ import { DraftInput, Select, TimeField, Toggle } from './fields'
 import { TypeIcon } from './icons'
 import { LookEditor } from './LookEditor'
 import { AudioFields, VideoFields } from './MediaFields'
+import { MidiFields } from './MidiFields'
 import { SCENE_COLORS } from './SceneSidebar'
 
 function ColorSwatches({ value, onChange, label }: { value: string | null; onChange: (v: string | null) => void; label: string }) {
@@ -71,7 +73,11 @@ function LengthControl({ cue, onTiming }: { cue: Cue; onTiming: (p: Partial<CueT
   const naturalText =
     cue.type === 'light'
       ? 'Until it is ended'
-      : cue.media === null
+      : cue.type === 'midi'
+        ? holdsNote(cue)
+          ? 'Until it is ended'
+          : 'Sends once and finishes'
+        : cue.media === null
         ? 'Length of the file'
         : natural === null
           ? cue.media.kind === 'image'
@@ -174,8 +180,17 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
       </Section>
 
       <Section title="Its life" className="life" testId="life-section">
-        <EnvelopeEditor cue={cue} onTiming={onTiming} />
-        <TimingFields cue={cue} onTiming={onTiming} />
+        {cue.type === 'midi' ? (
+          // MIDI has no fades (DESIGN.md 4.7): only the pre-wait and how long it lives.
+          <div className="timing-grid">
+            <TimeField label="Pre-wait" valueMs={cue.timing.preWaitMs} onCommit={(ms) => onTiming({ preWaitMs: ms ?? 0 })} testId="timing-prewait" />
+          </div>
+        ) : (
+          <>
+            <EnvelopeEditor cue={cue} onTiming={onTiming} />
+            <TimingFields cue={cue} onTiming={onTiming} />
+          </>
+        )}
         <LengthControl cue={cue} onTiming={onTiming} />
       </Section>
 
@@ -189,6 +204,7 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
       {cue.type === 'audio' && <AudioFields cue={cue} />}
       {cue.type === 'video' && <VideoFields cue={cue} />}
       {cue.type === 'light' && <LookEditor cue={cue} />}
+      {cue.type === 'midi' && <MidiFields cue={cue} />}
 
       <ScriptSection cue={cue} />
 

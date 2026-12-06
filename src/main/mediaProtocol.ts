@@ -6,7 +6,7 @@ import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { extname } from 'node:path'
 import { Readable } from 'node:stream'
-import type { Cue, MediaKind, MediaRef, Show } from '../shared/schema'
+import { isMediaCue, type Cue, type MediaKind, type MediaRef, type Show } from '../shared/schema'
 import { resolveMediaPath } from './show/paths'
 
 export const MEDIA_SCHEME = 'cue-media'
@@ -93,8 +93,8 @@ export class MediaRegistry {
       const abs = resolveMediaPath(ref.path, showFilePath)
       if (abs !== null && isServable(abs, ref.kind) && this.allow(abs, showFilePath)) next.set(this.tokenForPath(abs), { absPath: abs, kind: ref.kind })
     }
-    for (const scene of show.scenes) for (const cue of scene.cues) if (cue.type !== 'light') add(cue.media)
-    for (const cue of extraCues) if (cue.type !== 'light') add(cue.media)
+    for (const scene of show.scenes) for (const cue of scene.cues) if (isMediaCue(cue)) add(cue.media)
+    for (const cue of extraCues) if (isMediaCue(cue)) add(cue.media)
     this.entries = next
   }
 

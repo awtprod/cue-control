@@ -1,7 +1,7 @@
 # Cue Control — design contract (v1)
 
-A cross-platform show controller for live video and stage: audio, video and lighting cues fired from
-one cue list, in the spirit of QLab but with two deliberate differences.
+A cross-platform show controller for live video and stage: audio, video, lighting and MIDI cues fired
+from one cue list, in the spirit of QLab but with two deliberate differences.
 
 1. **One cue is one thing.** A cue carries its own complete life: pre-wait, fade in, how long it
    lives, fade out, and what ends it. There are no separate Fade or Stop cues. "Bring the music in
@@ -17,7 +17,8 @@ them in the same change; do not let them drift.
 - npm (not pnpm). Vitest for unit tests. Playwright (`_electron`) for end-to-end tests, run under
   `xvfb-run` on the Linux build host with `--no-sandbox`.
 - Zod validates every show file and every IPC payload that crosses into the main process.
-- Native modules: only `serialport` (N-API prebuilds for all three platforms). Nothing else native.
+- Native modules: only `serialport` (N-API prebuilds for all three platforms). Nothing else native:
+  MIDI output uses Chromium's Web MIDI (4.7), so it needs no native prebuilds.
 - Targets: Windows, macOS, Linux. No platform-specific code paths without a fallback.
 - Pinned (foundation): electron 45.5.0 (Node 24), electron-vite 6.0.0, vite 8.4.0, react 19.3.1,
   typescript 6.0.3 (typescript-eslint does not support 7.x yet), zod 4.6.7, vitest 5.1.2,
@@ -29,7 +30,7 @@ them in the same change; do not let them drift.
 |---|---|
 | **main** | Source of truth. Owns the show (load/save/validate), the cue engine, the lighting mixer and DMX output loop, window management, the media file protocol. The show must keep running if any window reloads. |
 | **control** window | The operator UI (React). Sends intents, renders status. Also hosts the Bluetooth bridge, because Web Bluetooth pairing needs a user gesture in a visible window. |
-| **audio** window | Hidden. Plays audio cues with Web Audio. Fades are scheduled on the audio thread, never in a JS loop. |
+| **audio** window | Hidden. Plays audio cues with Web Audio. Fades are scheduled on the audio thread, never in a JS loop. Also hosts the MIDI output (Web MIDI, 4.7). |
 | **output** windows | One per video output, fullscreen on its display (or windowed for preview). Plays video and image cues as stacked layers. Fades run on the compositor (Web Animations), never in a JS loop. |
 
 Rule: the main process never blocks on a renderer, and a slow or reloading UI must not stall a fade.
@@ -54,6 +55,7 @@ interface Show {
     panicFadeMs: number             // "stop all" fade time. default 1500
     audioOutputDeviceId: string | null   // null = system default
     autoAdvanceScenes: boolean      // GO past a scene's last step moves standby to the next scene. default true
+    midiOutputName: string | null   // the MIDI output port MIDI cues use by default, matched by name. default null = none chosen
   }
   videoOutputs: VideoOutput[]
   lighting: {
@@ -140,7 +142,17 @@ interface LookEntry {
   cctK: number | null               // white colour temperature. when set it wins over `color`
 }
 
-type Cue = AudioCue | VideoCue | LightCue
+interface MidiCue extends CueBase {
+  type: 'midi'
+  message:                          // channels 1..16 as people count them
+    | { kind: 'note'; channel: number; note: number /* 0..127 */; velocity: number /* 1..127, default 127 */ }
+    | { kind: 'control-change'; channel: number; controller: number /* 0..127 */; value: number /* 0..127 */ }
+    | { kind: 'program-change'; channel: number; program: number /* 0..127 */ }
+  offAtEnd: boolean                 // note only: when the cue ends, send the same note with velocity 0. default true
+  outputName: string | null         // output port name. null = settings.midiOutputName. default null
+}
+
+type Cue = AudioCue | VideoCue | LightCue | MidiCue
 
 interface VideoOutput { id: string; name: string; displayId: number | null; fullscreen: boolean }
 // displayId: null = the primary display; set = that display. fullscreen: true = frameless
@@ -178,7 +190,10 @@ channel multiplies intensity into its colour channels. A profile with no colour 
 colour. Custom profiles use the same channel-role list.
 
 Defaults for a new cue: audio `release none`, fades 0/0. Video `release replaced`, fades 0/0,
-layer 0, fit contain. Light `release replaced`, fades 2000/2000 s-curve, duration null.
+layer 0, fit contain. Light `release replaced`, fades 2000/2000 s-curve, duration null. MIDI
+`release replaced`, fades 0/0, duration null, a note on channel 1, note 1, velocity 127 (note 0 on
+channel 1 is avoided: ShowXpress is reported to treat it as "toggle many buttons"), `offAtEnd` true,
+the show's output.
 
 Validation rules beyond types: ids unique across the show; `cue-start` and `outputId` and
 `fixtureId` references may dangle (the file must still load) but are reported as cue problems;
@@ -194,12 +209,19 @@ Load details (`src/shared/load.ts`, `src/shared/problems.ts`):
 - Ranges (clamped, integers rounded): times 0..86 400 000 ms; `goDebounceMs` 0..5000; `panicFadeMs`
   0..60 000; `volumeDb` -60..12; `pan` -1..1; `opacity`, intensities and colour components 0..1;
   `cctK` 1000..20 000; `layer` 0..99; DMX `address` 1..512; Art-Net universe 0..32 767; sACN
-  universe 1..63 999, priority 0..200 (default 100); `{ fixed }` 0..255.
+  universe 1..63 999, priority 0..200 (default 100); `{ fixed }` 0..255; MIDI channel 1..16, note,
+  controller, value and program 0..127, velocity 1..127. `midiOutputName` and a MIDI cue's
+  `outputName` default to null (files written before MIDI cues existed load unchanged); an empty
+  port name, or a message kind other than the three above, is refused like any other bad field.
 - `findProblems(show)` is pure and returns `{ severity, cueId, sceneId, fixtureId, message }[]`:
   dangling `cue-start`, `outputId` and look fixture ids, audio/video cues with no media or the wrong
-  media kind, empty trims, light cues with an empty look (they finish as soon as they start), and
-  (with `cueId: null`) fixtures patched to a missing output, with an unknown profile, or running
-  past channel 512.
+  media kind, empty trims, light cues with an empty look (they finish as soon as they start), MIDI
+  cues with no output at all (neither their own nor the show's: an error, the cue fails when it
+  starts), and (with `cueId: null`) fixtures patched to a missing output, with an unknown profile,
+  or running past channel 512. `findProblems(show, { midiOutputs })` also warns about a MIDI cue
+  whose port is not connected, but only when it is given the connected port names: the control
+  window passes them once the MIDI host has reported (4.7); main's copy of the problems, which has
+  no such knowledge, leaves that check out, and the MIDI status badge shows it instead.
 - Id-keyed records (`look`, and any other record keyed by an id) are only ever read by own
   property (`Object.hasOwn`), so ids such as `constructor` or `toString` are ordinary ids.
 - `VideoOutput.fullscreen` defaults to false. Audio and video fades default to `linear`.
@@ -219,7 +241,7 @@ cue's colour (else blue) otherwise. Marks within a tag's height of each other sh
   way down. Not while cues are being marked. *Go to standby* does it on demand.
 - **Marking (Edit mode).** *Mark cues*, then each click on the script marks the selected cue there
   and selects the next cue in its scene. A mark can be dragged to move it (with every cue on its
-  tag). Right-click offers "Mark <selected cue> here" and "Add a light / audio / video cue here",
+  tag). Right-click offers "Mark <selected cue> here" and "Add a light / audio / video / MIDI cue here",
   which inserts the new cue in script order: after the latest cue marked at or before that point
   (in its scene), else before the first marked cue after it, else at the end of the current scene.
   The inspector shows where a cue is marked, with Show, Move and Unmark. A cue marked earlier in
@@ -345,6 +367,7 @@ the natural end or the release.
 - `scene-change`: a cue from a different scene than this instance's scene starts.
 - `cue-start`: the named cue starts.
 - Manual, from the active-cues panel: `release(instanceId)` (fade out) and `stop(instanceId)` (cut).
+- MIDI cues have no fades (4.7): every release ends one at once, `stopAll()` included.
 - `stopAll()` fades every instance over `panicFadeMs` (with each cue's own fade-out curve; a fade
   already due to end sooner is left alone). `panic()` cuts everything at once and sends a blackout
   frame (the engine emits `stop-all` and calls `onPanic`; with no instances the mixer outputs
@@ -365,7 +388,8 @@ A crossfade between two looks, or two full-screen videos, must not dip through b
 cue B starts and replaces cue A:
 
 - **Slots.** Audio: one slot for all audio cues with `release: replaced`. Video: one slot per
-  `outputId + layer`. Light: per fixture.
+  `outputId + layer`. Light: per fixture. MIDI: one slot per output port + channel, whatever the
+  message (4.7).
 - **Light: per-fixture takeover with a floor (tracking).** When light cue C starts, for each
   fixture f that C sets, C takes f over from every older live light instance it replaces there:
   those with `release: replaced` whose own envelope is not already fading out, and any earlier
@@ -400,7 +424,7 @@ cue B starts and replaces cue A:
   followed by `stop A` in the same flush.
 - **Video overlays (layer >= 1) and audio.** A fades out over its own `fadeOutMs` from the moment B
   starts. These are true crossfades and may overlap freely.
-- Audio and video instances of the same launch (4.1) never replace each other.
+- Audio, video and MIDI instances of the same launch (4.1) never replace each other.
 - Only started instances whose own envelope is not already fading out are replaced. The one
   exception is a restart (4.1): a re-fired light cue takes over its earlier instance's fixtures even
   while that instance is fading out. A held video
@@ -426,6 +450,116 @@ to `nowMs` exactly like `tick(nowMs)`, then mixes, so a 40 Hz loop that stalled 
 frame. Time never goes backwards: a `nowMs` behind the engine's time is evaluated at the engine's
 time. For a given engine state and time the result is deterministic.
 
+### 4.7 MIDI cues
+
+A MIDI cue sends one MIDI message to an output port, named in the cue (`outputName`) or the show
+(`settings.midiOutputName`). It exists to fire looks in lighting software that cannot be reached
+over DMX from here (ShowXpress buttons learn a note: note-on turns a button on, the same note with
+velocity 0 turns it off), over a USB MIDI interface or a virtual loopback port on the same computer
+(Windows MIDI Services loopback, loopMIDI).
+
+- **Timing.** Triggers, `preWaitMs`, `durationMs` and the release rules apply as for any cue. Fades
+  do not: the fade-in and fade-out times are ignored (no level ramps exist in MIDI), a cue starts at
+  full and every ending is immediate, including `stopAll()`'s panic fade. The Inspector shows no
+  fade fields for a MIDI cue.
+- **Start.** The port is resolved when the cue leaves its pre-wait and kept for the instance (a
+  later change of the show's port does not move its note-off). With no port at all the cue fails
+  ("No MIDI output chosen") and finishes at once, so its followers chain, like an audio cue with
+  no file. Otherwise it first applies the start release rules (4.4, 4.5), then sends its message.
+- **Held notes.** A note with `offAtEnd` lives until something ends it (its duration, a release
+  rule, a manual release or stop, `stopAll()`, `panic()`, a restart) and then sends the same note
+  with velocity 0. A control change, a program change and a note with `offAtEnd` false send once
+  and finish at once (with `durationMs` set they live that long and send nothing at the end), so an
+  `after-previous` follower starts right after them.
+- **Replacement.** A starting MIDI cue ends every started MIDI cue with `release: replaced` in its
+  slot (same port, same channel), except those of its own launch. The replaced cue ends first, so
+  its note-off goes out **before** the new cue's message: a new wash ends the previous one cleanly.
+  A control change on the slot ends a held note there too.
+- **The same note twice.** Two live cues may hold the same note on the same port and channel
+  (neither replacing the other). Both note-ons are sent; the note-off goes out only when the last
+  of them ends, so ending one does not turn off a button the other still holds.
+- **Panic and stop all.** `panic()` and `stopAll()` turn every held note off at once (each held
+  note once, oldest cue first). New and Open stop the old show first (6), which turns its notes off.
+- **Bytes.** Channel voice messages only, never SysEx: note-on `0x9n note velocity` (off:
+  velocity 0), control change `0xBn controller value`, program change `0xCn program`, n = channel
+  − 1 (`src/shared/midi.ts`).
+
+The engine emits `MidiCommand { kind: 'send', instanceId, port, bytes }` through `onMidiCommand`,
+in the order it made them, after its state has settled (like media commands).
+
+**Transport: Web MIDI in the hidden audio window** (`src/renderer/audio/midi.ts`; main side
+`src/main/midi`). Web MIDI (`navigator.requestMIDIAccess({ sysex: false })`) needs no native
+module. It lives in the audio window rather than beside the Bluetooth bridge in the control window:
+Web MIDI needs no user gesture (the reason Bluetooth is in the visible window), the audio window is
+our own hidden renderer that only does output, so a busy operator UI (a large script being drawn)
+cannot delay a cue's message, and at quit it is still open after the control window has closed, so
+main can have it turn the last notes off before the app exits. The cost: with `CUE_MEDIA=simulated`
+(no player windows) there is no MIDI either, and MIDI status says so.
+
+- Main forwards each message to the host as `midi.command { kind: 'send', instanceId, port, bytes }`.
+  Until the host window has reported (at launch, while it is being recreated after a crash or
+  reload) messages are queued in order, at most 1024, and sent when it reports.
+- **Only channel messages, never SysEx.** Main refuses anything that is not one complete channel
+  voice message (status 0x80..0xEF with its 7-bit data bytes, `isChannelMessage` in
+  `src/shared/midi.ts`) before it reaches the host, and the host refuses the same again. The host
+  asks with `sysex: false` and treats a MIDIAccess that has `sysexEnabled` set as unavailable.
+  This, not the permission policy, is what keeps SysEx out (6).
+- **Failures show on the cue.** A message that cannot be delivered is reported for its cue
+  instance through the engine's `midiProblem(instanceId, message, severity)`, which works like a
+  media error: in `status.errors`, and a cue that is still live fails (finishes at once, its
+  followers chain), so it never looks live with nothing sent. Main reports what it drops itself
+  (Web MIDI unavailable, refused bytes, the oldest queued message when the queue overflows); the
+  host reports what it could not deliver with `midi.failed { instanceId, port, message }` (port
+  not connected, `send` threw). Inspector test sends (no instance) are logged only. The engine
+  names a failure reported after its cue finished from the 256 most recently started MIDI
+  instances that have finished, plus every one still live, however long it is held.
+- **Ports by name.** The host sends to the first connected output whose name matches. It reports
+  `midi.state { available, error, outputs, refreshId, waitingOffs }` (the names of the connected
+  output ports) when it starts, on every
+  MIDIAccess `statechange`, and in answer to `refresh` (Setup's Refresh: Web MIDI is requested
+  again, so a system that does not report hot-plugging still finds a new port). Main tells it which
+  names the show uses (`want`); it opens those ports as soon as they are there and again whenever
+  one reappears, so a re-plugged interface or a loopback port created later is picked up.
+- **Note-offs wait for their port.** A note-off whose port has gone (unplugged, or `send` threw)
+  is kept by the host, per port, if that note had been turned on there (an off for a note that
+  never went on has nothing to undo), reported for its cue, and counted in `waitingOffs`. It is
+  sent as soon as that port is back (the `statechange` that re-opens it). A newer note-on for the
+  same note drops the kept off. The MIDI badges say "N note-offs will be sent when it is back".
+- **A host that is replaced.** Main keeps a ledger of the notes it has turned on per port. A hung
+  host still "accepts" messages until it is recreated (`UNRESPONSIVE_LIMIT_MS`, 4 s, of no
+  answer), and a recreated one knows nothing, so when a new host comes up after one went away main
+  first sends again the note-offs it had handed the lost host in the time it could have swallowed
+  them (`LOST_HOST_WINDOW_MS`, 6 s, before it went away), then the queue. Older offs, and any
+  handed before a flush the host confirmed (`midi.ack`), had gone out and are never repeated, so a
+  replacement cannot turn off looks someone turned on since by hand or from another sender. An off
+  turned on again since is skipped; an extra off changes nothing. A replayed off is marked
+  (`replay`): the new host keeps it for its port if the port is missing, even though it never
+  turned that note on itself, so it counts in `waitingOffs` and goes out when the port is back.
+  Notes still meant to be on are **not** sent again: some lighting software toggles a button on
+  every note-on, so a doubled note-on could turn the look off. Only cues whose note-on the lost
+  host was handed in that same window get a warning ("if its look is not on, fire the cue
+  again"); a note-on still queued goes to the new host and needs none.
+- **State in the UI.** Main keeps the host's last report and pushes it to the control window as
+  `midi.status { host: 'starting' | 'ready' | 'unavailable', error, outputs, waitingOffs }`. A port is shown as
+  connected, not connected, or not chosen: in Setup > Show (with the picker and Refresh), on the
+  MIDI cue in the Inspector, and as a "MIDI" badge in the file bar whenever the show uses MIDI.
+- **Test sends.** `midi.test { message, outputName, off }` (the Inspector's Send and, for a note,
+  Send off) sends the cue's message, or its note's off, at once without firing the cue (for
+  "Learn" in lighting software). It is refused, with the reason shown, when no port is chosen, MIDI
+  is not up, or the port is not connected. Only the control window may ask. Its message is checked
+  exactly at the IPC boundary (integers in range, `MidiMessageExactSchema`): an out-of-range value
+  is refused rather than clamped, so the port never gets a different note from the one asked for
+  (show files still clamp on load, section 3).
+- **No stuck notes.** On quit, once the control window has closed (before that the quit is still a
+  question the operator may cancel, and live cues keep their notes), main delays `before-quit`
+  whenever anything was sent since the last flush or is queued: it sends a note-off for every note
+  its ledger has on (a test Send included, and notes an earlier, replaced host turned on), then
+  `flush { allOff: true }`, answered by `midi.ack`, at most 1 s in all. A host that is being
+  recreated is waited for within that second, so queued offs are not thrown away. The host also
+  remembers the notes it turned on itself and turns them off on `flush` and when its page goes
+  away (`pagehide`). Closing a running show asks first and stops it (6), which
+  turns its cue notes off through the engine.
+
 ## 5. Ports between engine and the rest of main
 
 ```ts
@@ -444,10 +578,11 @@ interface Engine {
   lightFrame(nowMs: number): Map<string, FixtureState>   // advances to nowMs first (4.6)
   status(): EngineStatus
   handleMediaEvent(e: MediaEvent): void
+  midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void  // 4.7
   activeCues(): readonly Cue[]                    // frozen cues of live instances (media allowlist)
 }
 
-// createEngine(show, { clock, onMediaCommand?, onChange?, onPanic?, log? }).
+// createEngine(show, { clock, onMediaCommand?, onMidiCommand?, onChange?, onPanic?, log? }).
 // Callbacks run after the engine state has settled, never mid-update; a callback may call back
 // into the engine. A throwing callback is logged and does not stop the engine.
 
@@ -461,6 +596,9 @@ type MediaCommand =
   | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve } // then stop and report 'stopped'
   | { kind: 'stop'; instanceId: string }                                    // cut now
   | { kind: 'stop-all' }
+
+// engine -> MIDI output (4.7), in order. bytes: one complete channel voice message
+interface MidiCommand { kind: 'send'; instanceId: string | null; port: string; bytes: number[] }
 
 type MediaEvent =
   | { kind: 'started'; instanceId: string; durationMs: number | null    // if the cue's media was never
@@ -557,6 +695,12 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   shows the shortcuts but does not register them (the page handles them). Reload, Force Reload and
   DevTools exist only in development builds, so a production window cannot be reloaded from the
   keyboard.
+- control -> main (MIDI, 4.7): `midi.status`, `midi.refresh` (ask the host for its ports again;
+  answers the new state, at most 3 s), `midi.test({ message, outputName, off })`. main -> control:
+  `midi.status` whenever it changes. main -> audio window: `midi.command` (`send`, `want`,
+  `refresh`, `flush`); audio window -> main: `midi.state`, `midi.ack`, `midi.failed`. Main takes
+  `midi.state` only from the audio window, and `midi.ack` / `midi.failed` only from the host it
+  adopted.
 - control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
   (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
@@ -635,10 +779,20 @@ Permissions (one policy, installed on every session): only the **main frame** of
 registered windows, showing its own page, may use `speaker-selection` (choosing an audio output
 with `setSinkId`) and pass the `media` permission *check* for audio (so `enumerateDevices()`
 returns device labels; ids are hashed per origin and match between the control and audio pages).
-Everything else is denied for every page and frame: camera/microphone capture, clipboard (the
-operator UI keeps its own in-app clipboard), notifications, page-requested fullscreen (main puts
-output windows in fullscreen itself), geolocation, MIDI, and WebHID/Web Serial/WebUSB (main opens
-serial ports natively). The policy lives in `src/main/media/permissions.ts`; a slice that needs
+Web MIDI (4.7) is granted only to the main frame of the window with role `audio` (the hidden
+audio window, which hosts MIDI output), identified by its registered role, and to no other window:
+`midi` and `midiSysex`, request and check. Both, because in Electron 45 a real
+`requestMIDIAccess({ sysex: false })` reaches the request handler as `midiSysex` (its details
+carry only `isMainFrame` and `requestingUrl`), so granting `midi` alone leaves Web MIDI refused.
+Once `midiSysex` is granted Chromium also grants `{ sysex: true }`, and denying it in the check
+handler does not stop that: the permission policy cannot keep SysEx out. What does is code (4.7):
+the audio page loads only our own bundled scripts (CSP `script-src 'self'`, no navigation), its
+host asks with `sysex: false` and refuses a MIDIAccess with `sysexEnabled` set, it sends only
+complete channel voice messages (no status byte >= 0xF0), and main refuses anything else before
+it reaches the host. Everything else is denied for every page and frame: camera/microphone
+capture, clipboard (the operator UI keeps its own in-app clipboard), notifications,
+page-requested fullscreen (main puts output windows in fullscreen itself), geolocation, Web MIDI
+anywhere but the audio window, and WebHID/Web Serial/WebUSB (main opens serial ports natively). The policy lives in `src/main/media/permissions.ts`; a slice that needs
 another permission adds it there, scoped the same way, and documents it here.
 Web Bluetooth is not gated by these handlers in Electron 45 (no permission request, check or
 device-permission call is made for it; verified from the control window's main frame): device
@@ -786,9 +940,10 @@ src/preload/**                contextBridge                                     
 src/main/lighting/**          output loop, DMX encode, drivers                          lighting-io
 src/renderer/control/ble/**   Web Bluetooth bridge                                      lighting-io
 src/main/media/**             window management, command routing, probing               media
+src/main/midi/**              MIDI output: engine messages to the host, status, quit flush  midi
 src/main/script/**            script.pick / script.load, Word conversion process        script
                               (CUE_MEDIA=simulated swaps in a simulated player, no windows)
-src/renderer/audio/**         audio player window                                       media
+src/renderer/audio/**         audio player window (and the Web MIDI host, midi.ts)      media (midi.ts: midi)
 src/renderer/output/**        video output window                                       media
 src/renderer/control/**       operator UI (everything but ble/), script pane in script/ control-ui
 src/renderer/global.d.ts      types window.cue for every renderer                       foundation
@@ -806,13 +961,14 @@ bootstrap. A slice that needs a contract change edits `src/shared` and says so i
 most 3 s on quit. `ctx` holds `engine`, `show` (the store), `ipc` (`handle` / `on` with Zod
 validation, `send`, `broadcast`), `windows` (`create(role, page, opts)` with the secure defaults,
 `get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `temporaryUrl(absPath, kind)`, `onCommand(listener)`), `engineEvents`
-(`onStatus`, `onPanic`), `mediaPaths` (`resolve`, `toStored`, `settled()`: resolves once a pending
+(`onStatus`, `onPanic`, `onMidi`), `mediaPaths` (`resolve`, `toStored`, `settled()`: resolves once a pending
 network-computer question has been answered) and `log`. Renderer pages are
 `src/renderer/{control,audio,output}/index.html`; they are already in the build config.
 
 ## 9. Not in v1
 
-Pause/resume, timecode/MIDI/OSC triggers, a remote control page, moving-light attributes beyond
+Pause/resume, timecode/MIDI-input/OSC triggers (MIDI cues send; nothing listens to MIDI input), MIDI
+SysEx and MIDI clock, a remote control page, moving-light attributes beyond
 intensity and colour, effects (chases, strobes), projection mapping, collecting media into the show
 folder, signed installers. Keep the model open to them, build none of them. Script pane: text
 search, a separate script window, PDF annotations or text selection, CJK PDFs whose fonts are not

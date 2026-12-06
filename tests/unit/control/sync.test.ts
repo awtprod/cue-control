@@ -13,7 +13,7 @@ import type { EngineStatus } from '../../../src/shared/engine'
 import type { CueApi, ReplaceResult, ShowState } from '../../../src/shared/ipc'
 import { parseShowJson } from '../../../src/shared/load'
 import { findProblems } from '../../../src/shared/problems'
-import type { Show } from '../../../src/shared/schema'
+import { isMediaCue, type Show } from '../../../src/shared/schema'
 
 const demo = (): Show => parseShowJson(readFileSync(join(__dirname, '../../../examples/demo.cueshow'), 'utf8'))
 const stateOf = (show: Show, filePath: string | null = '/shows/demo.cueshow'): ShowState => ({ show, filePath, dirty: false, problems: findProblems(show) })
@@ -298,7 +298,7 @@ describe('Save As re-points every undo entry with main’s own rule (blocker 1, 
 
   const logo = (s: Show) => {
     const c = E.findCue(s, 'cue-logo')
-    return c && c.type !== 'light' ? (c.media?.path ?? null) : null
+    return c && isMediaCue(c) ? (c.media?.path ?? null) : null
   }
 
   it('Undo after a rejected edit restores the accepted paths in the newly saved show', async () => {

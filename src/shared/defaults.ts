@@ -1,6 +1,8 @@
 // Factories for new shows, scenes and cues. Defaults follow DESIGN.md section 3:
 // audio: release none, fades 0/0. video: release replaced, fades 0/0, layer 0, fit contain.
 // light: release replaced, fades 2000/2000 s-curve, duration null.
+// midi: release replaced, fades 0/0 (MIDI has no fades), a note on channel 1 (note 0 on channel 1
+// is avoided: some lighting software reads it as "toggle many buttons"), off at end, show's output.
 
 import { newId } from './ids'
 import {
@@ -9,6 +11,7 @@ import {
   type CueTiming,
   type DmxOutput,
   type LightCue,
+  type MidiCue,
   type Scene,
   type Show,
   type ShowSettings,
@@ -21,6 +24,7 @@ export const DEFAULT_SETTINGS: Readonly<ShowSettings> = Object.freeze({
   panicFadeMs: 1_500,
   audioOutputDeviceId: null,
   autoAdvanceScenes: true,
+  midiOutputName: null,
 })
 
 function timing(overrides: Partial<CueTiming> = {}): CueTiming {
@@ -141,5 +145,25 @@ export function createLightCue(overrides: Partial<Omit<LightCue, 'type'>> = {}):
     look: {},
     ...overrides,
     type: 'light',
+  }
+}
+
+export function createMidiCue(overrides: Partial<Omit<MidiCue, 'type'>> = {}): MidiCue {
+  return {
+    id: newId(),
+    number: '',
+    name: 'MIDI cue',
+    notes: '',
+    color: null,
+    enabled: true,
+    start: { trigger: 'go' },
+    timing: timing(),
+    release: { on: 'replaced' },
+    script: null,
+    message: { kind: 'note', channel: 1, note: 1, velocity: 127 },
+    offAtEnd: true,
+    outputName: null,
+    ...overrides,
+    type: 'midi',
   }
 }
