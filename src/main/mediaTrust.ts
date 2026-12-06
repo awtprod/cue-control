@@ -8,7 +8,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { win32 } from 'node:path'
 import { z } from 'zod'
-import type { Show } from '../shared/schema'
+import { isMediaCue, type Show } from '../shared/schema'
 import { writeFileAtomic } from './show/atomicWrite'
 import { resolveMediaPath } from './show/paths'
 
@@ -110,7 +110,7 @@ export class MediaTrust {
     }
     for (const scene of show.scenes) {
       for (const cue of scene.cues) {
-        if (cue.type === 'light' || cue.media === null) continue
+        if (!isMediaCue(cue) || cue.media === null) continue
         check(cue.media.path)
       }
     }

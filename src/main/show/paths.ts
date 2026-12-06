@@ -1,5 +1,5 @@
 import { dirname, isAbsolute, relative, resolve, sep, type PlatformPath } from 'node:path'
-import type { Show } from '../../shared/schema'
+import { isMediaCue, type Show } from '../../shared/schema'
 
 const native = { dirname, isAbsolute, resolve }
 
@@ -26,7 +26,7 @@ export function rebaseMediaPaths(show: Show, fromFile: string | null, toFile: st
   const next = structuredClone(show)
   for (const scene of next.scenes) {
     for (const cue of scene.cues) {
-      if (cue.type === 'light' || cue.media === null) continue
+      if (!isMediaCue(cue) || cue.media === null) continue
       const abs = resolveMediaPath(cue.media.path, fromFile)
       if (abs !== null) cue.media.path = toStoredMediaPath(abs, toFile)
     }

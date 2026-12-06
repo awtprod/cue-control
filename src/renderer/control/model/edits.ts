@@ -1,9 +1,9 @@
 // Pure, immutable edits of a show. Every function returns a new show (or the same object when
 // nothing changed) and never mutates its input. New cues and scenes come from shared/defaults.
 
-import { createAudioCue, createLightCue, createScene, createVideoCue, createVideoOutput } from '../../../shared/defaults'
+import { createAudioCue, createLightCue, createMidiCue, createScene, createVideoCue, createVideoOutput } from '../../../shared/defaults'
 import { newId } from '../../../shared/ids'
-import type { Cue, CueRelease, CueTiming, CueTrigger, CueType, MediaRef, Scene, Show } from '../../../shared/schema'
+import { isMediaCue, type Cue, type CueRelease, type CueTiming, type CueTrigger, type CueType, type MediaRef, type Scene, type Show } from '../../../shared/schema'
 
 export interface CueLocation {
   scene: Scene
@@ -213,6 +213,8 @@ export function makeCue(show: Show, type: CueType): Cue {
       return createVideoCue(show.videoOutputs[0]?.id ?? '')
     case 'light':
       return createLightCue()
+    case 'midi':
+      return createMidiCue()
   }
 }
 
@@ -226,7 +228,7 @@ const DEFAULT_NAMES = new Set(['Audio cue', 'Video cue', ''])
 
 /** Give an audio or video cue a file; a cue still carrying its default name takes the file's name. */
 export function withMedia(cue: Cue, media: MediaRef): Cue {
-  if (cue.type === 'light') return cue
+  if (!isMediaCue(cue)) return cue
   const name = DEFAULT_NAMES.has(cue.name) ? nameFromPath(media.path) || cue.name : cue.name
   return { ...cue, media, name }
 }
@@ -292,7 +294,7 @@ export function remapMediaPaths(show: Show, map: ReadonlyMap<string, string>): S
   return mapScenes(withScript, (scene) => {
     let changed = false
     const cues = scene.cues.map((c) => {
-      if (c.type === 'light' || !c.media) return c
+      if (!isMediaCue(c) || !c.media) return c
       const to = map.get(c.media.path)
       if (to === undefined) return c
       changed = true

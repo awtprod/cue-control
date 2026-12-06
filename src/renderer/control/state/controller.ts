@@ -3,9 +3,9 @@
 
 import type { EngineStatus } from '../../../shared/engine'
 import { invokeErrorMessage as message } from './invokeError'
-import type { CueApi, EventPayloads, MenuCommand, ReprobeResult, ShowState } from '../../../shared/ipc'
+import type { CueApi, EventPayloads, MenuCommand, MidiStatus, MidiTestResult, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
-import type { Cue, CueType, MediaKind, MediaRef, Scene, ScriptAnchor, Show } from '../../../shared/schema'
+import { isMediaCue, type Cue, type CueType, type MediaKind, type MediaRef, type MidiCue, type Scene, type ScriptAnchor, type Show } from '../../../shared/schema'
 import { copyCues, pasteCues, readClipboard } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
@@ -15,7 +15,7 @@ import { placementFor } from '../model/script'
 import { createFrameFeed, type FrameFeed } from './frames'
 import { ScriptController } from './script'
 import { ShowSession } from './session'
-import type { Store } from './store'
+import { createStore, type Store } from './store'
 import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type MediaAction, type Mode, type StatusState, type UiState } from './ui'
 
 
@@ -28,6 +28,8 @@ export class Controller {
   readonly session: ShowSession
   readonly ui: Store<UiState> = createUiStore()
   readonly status: Store<StatusState> = createStatusStore()
+  /** The MIDI output as main last reported it; null until the first report. */
+  readonly midi: Store<MidiStatus | null> = createStore<MidiStatus | null>(null)
   private toastSeq = 0
   private clipboard: { text: string; filePath: string | null } | null = null
   private lastPlayheadScene: string | null = null
@@ -69,10 +71,18 @@ export class Controller {
       }),
       this.api.on('engine.status', (s) => this.onStatus(s)),
       this.api.on('menu.command', ({ command }) => this.runMenu(command)),
+      this.api.on('midi.status', (s) => this.onMidiStatus(s)),
       this.reportPending(),
       this.scripts.connect(),
     ]
     void this.checkMedia()
+    this.api.invoke('midi.status').then(
+      (s) => {
+        // A main without the MIDI slice (older test doubles) answers nothing.
+        if (s !== undefined) this.onMidiStatus(s)
+      },
+      (err: unknown) => this.error(`Could not read the MIDI output's state: ${message(err)}`),
+    )
     this.api.invoke('transport.status').then(
       (s) => this.onStatus(s),
       (err: unknown) => this.error(`Could not read the engine status: ${message(err)}`),
@@ -212,6 +222,33 @@ export class Controller {
     this.ui.set((u) => ({ ...u, sceneId, selection: [], anchor: null, focus: null }))
   }
 
+  private onMidiStatus(status: MidiStatus): void {
+    this.midi.set(status)
+    // "Not connected" problems are only known while the MIDI host is up and has reported its ports.
+    this.session.setProblemContext({ midiOutputs: status.host === 'ready' ? status.outputs : null })
+  }
+
+  /** Setup's "Refresh": ask the system for its MIDI ports again. */
+  async refreshMidi(): Promise<void> {
+    try {
+      this.onMidiStatus(await this.api.invoke('midi.refresh'))
+    } catch (err) {
+      this.error(`Could not list MIDI outputs: ${message(err)}`)
+    }
+  }
+
+  /**
+   * The Inspector's "Send" / "Send off": the cue's message (or its note's off) now, without firing
+   * the cue, so lighting software can learn it.
+   */
+  async testMidi(cue: MidiCue, off: boolean): Promise<MidiTestResult> {
+    try {
+      return await this.api.invoke('midi.test', { message: cue.message, outputName: cue.outputName, off })
+    } catch (err) {
+      return { ok: false, error: message(err) }
+    }
+  }
+
   private onStatus(status: EngineStatus): void {
     const prev = this.status.get().status
     this.status.set(indexStatus(status))
@@ -240,7 +277,7 @@ export class Controller {
       this.seenErrors.add(key)
       if (e.warning === true) continue // the cue is playing: nothing is wrong with its file
       const cue = E.findCue(show, e.cueId)
-      if (!cue || cue.type === 'light' || !cue.media) continue
+      if (!cue || !isMediaCue(cue) || !cue.media) continue
       next ??= { ...current }
       next[e.cueId] = { path: cue.media.path, message: e.message }
     }
@@ -258,7 +295,7 @@ export class Controller {
 
   /** The recorded file problem of a cue, if its file is still the one that failed. */
   fileProblem(cue: Cue): { path: string; message: string } | null {
-    if (cue.type === 'light' || !cue.media) return null
+    if (!isMediaCue(cue) || !cue.media) return null
     const p = Object.hasOwn(this.ui.get().fileProblems, cue.id) ? this.ui.get().fileProblems[cue.id] : undefined
     return p && p.path === cue.media.path ? p : null
   }
@@ -678,8 +715,8 @@ export class Controller {
     const lastSelected = this.selectedIds().at(-1)
     const afterCueId = scene.cues.some((cue) => cue.id === lastSelected) ? lastSelected : undefined
     const target = { sceneId: scene.id, afterCueId }
-    if (type === 'light') {
-      this.insertCue('light', null, target, at)
+    if (type === 'light' || type === 'midi') {
+      this.insertCue(type, null, target, at)
       return
     }
     const generation = this.session.generation
@@ -843,7 +880,7 @@ export class Controller {
   private findMedia(cueId: string): MediaRef | null {
     for (const sc of this.session.show.scenes) {
       const q = sc.cues.find((c) => c.id === cueId)
-      if (q) return q.type === 'light' ? null : q.media
+      if (q) return isMediaCue(q) ? q.media : null
     }
     return null
   }
@@ -915,7 +952,7 @@ export class Controller {
 
     let paths: Record<string, string> = {}
     if (clipboard.filePath !== filePath) {
-      const media = new Set(readClipboard(clipboard.text)?.flatMap((c) => c.type !== 'light' && c.media ? [c.media.path] : []))
+      const media = new Set(readClipboard(clipboard.text)?.flatMap((c) => isMediaCue(c) && c.media ? [c.media.path] : []))
       if (media.size > 0) {
         try {
           paths = await this.api.invoke('show.mapMediaPaths', { paths: [...media], from: clipboard.filePath, to: filePath })

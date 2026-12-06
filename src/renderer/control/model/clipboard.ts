@@ -2,7 +2,7 @@
 // clipboard; pasting validates it with the show schema and gives every cue a fresh id.
 
 import { z } from 'zod'
-import { CueSchema, type Cue, type Show } from '../../../shared/schema'
+import { isMediaCue, CueSchema, type Cue, type Show } from '../../../shared/schema'
 import { cloneCues, findCue, inShowOrder, insertCues } from './edits'
 
 const MARK = 'cue-control/cues@1'
@@ -38,7 +38,7 @@ export function pasteCues(show: Show, text: string, sceneId: string, index: numb
   const first = show.videoOutputs[0]?.id
   const fixed = cues.map((cue) => {
     const c = cue.type === 'video' && !outputs.has(cue.outputId) && first !== undefined ? { ...cue, outputId: first } : cue
-    if (c.type === 'light' || !c.media || !Object.hasOwn(paths, c.media.path)) return c
+    if (!isMediaCue(c) || !c.media || !Object.hasOwn(paths, c.media.path)) return c
     return { ...c, media: { ...c.media, path: paths[c.media.path] as string } }
   })
   return { show: insertCues(show, sceneId, index, fixed), ids: fixed.map((c) => c.id) }

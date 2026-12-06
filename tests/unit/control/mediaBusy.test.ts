@@ -12,7 +12,7 @@ import type { EngineStatus } from '../../../src/shared/engine'
 import type { CueApi, ReprobeResult, ShowState } from '../../../src/shared/ipc'
 import { parseShowJson } from '../../../src/shared/load'
 import { findProblems } from '../../../src/shared/problems'
-import type { MediaRef, Show } from '../../../src/shared/schema'
+import { isMediaCue, type MediaRef, type Show } from '../../../src/shared/schema'
 
 const demo = (): Show => parseShowJson(readFileSync(join(__dirname, '../../../examples/demo.cueshow'), 'utf8'))
 const stateOf = (show: Show): ShowState => ({ show, filePath: '/shows/demo.cueshow', dirty: false, problems: findProblems(show) })
@@ -66,7 +66,7 @@ function setup(show: Show) {
   const count = (channel: string) => calls.filter((x) => x.channel === channel).length
   const media = () => {
     const q = c.session.show.scenes.flatMap((s) => s.cues).find((x) => x.id === 'cue-house-music')
-    return q && q.type !== 'light' ? q.media : null
+    return q && isMediaCue(q) ? q.media : null
   }
   return { c, store, answer, count, media, waiting: (ch: string) => pending[ch]?.length ?? 0 }
 }

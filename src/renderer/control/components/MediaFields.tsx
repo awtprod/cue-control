@@ -1,7 +1,7 @@
 // What an audio or video cue plays and how: file, level, trims, output.
 
 import { useEffect, useMemo, useState } from 'react'
-import { MAX_VIDEO_LAYER, VOLUME_DB_MAX, VOLUME_DB_MIN, type AudioCue, type Cue, type MediaKind, type MediaRef, type VideoCue } from '../../../shared/schema'
+import { isMediaCue, MAX_VIDEO_LAYER, VOLUME_DB_MAX, VOLUME_DB_MIN, type AudioCue, type Cue, type MediaKind, type MediaRef, type VideoCue } from '../../../shared/schema'
 import * as E from '../model/edits'
 import { basename, formatDb, formatMs, formatPan, formatPercent } from '../model/format'
 import { useController, useSession, useUi } from '../state/hooks'
@@ -23,7 +23,7 @@ function MediaPicker({ cue }: { cue: AudioCue | VideoCue }) {
   const allowed: MediaKind[] = cue.type === 'audio' ? ['audio', 'video'] : ['video', 'image']
   const known = useMemo(() => {
     const seen = new Map<string, MediaRef>()
-    for (const s of show.scenes) for (const q of s.cues) if (q.type !== 'light' && q.media && allowed.includes(q.media.kind)) seen.set(q.media.path, q.media)
+    for (const s of show.scenes) for (const q of s.cues) if (isMediaCue(q) && q.media && allowed.includes(q.media.kind)) seen.set(q.media.path, q.media)
     return [...seen.values()]
     // allowed is derived from cue.type
     // eslint-disable-next-line react-hooks/exhaustive-deps
