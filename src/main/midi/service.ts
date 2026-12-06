@@ -7,13 +7,17 @@
 // host to flush: send everything, turn every note still on off, and answer.
 //
 // Main sees every byte, so it keeps a ledger of the notes it has turned on and off on each port.
-// A host can lose messages without main knowing (a hung window still "accepts" them for up to 4 s
-// before it is recreated, and a recreated one starts with nothing). So when a new host comes up
-// after an old one went away, main first sends again every note-off it sent since the old host
-// came up (an off sent twice does nothing), then the queue. Notes that are still meant to be on
-// are NOT sent again: some lighting software toggles a button on every note-on, and a doubled
-// note-on would turn such a look off. Their cues get a warning instead ("fire it again if the look
-// is not on").
+// A host can lose messages without main knowing (a hung window still "accepts" them until it has
+// been unresponsive for UNRESPONSIVE_LIMIT_MS and is recreated; a crashed one loses what was in
+// flight; a recreated one starts with nothing). So when a new host comes up after an old one went
+// away, main first sends again the note-offs the lost host was handed in the window it could have
+// swallowed them (LOST_HOST_WINDOW_MS before it went away; a flush the host confirmed proves
+// everything before it went out), then the queue. The new host keeps such a replayed off for its
+// port if the port is missing, even though it never turned that note on itself. Notes that are
+// still meant to be on are NOT sent again: some lighting software toggles a button on every
+// note-on, and a doubled note-on would turn such a look off. Only the cues whose note-on the lost
+// host was handed in that same window get a warning ("fire it again if the look is not on");
+// a note-on still queued goes to the new host and needs none.
 //
 // A message that cannot go anywhere (Web MIDI unavailable, refused bytes, the queue overflowing)
 // is reported for its cue instance through `failed`, which index.ts hands to the engine's error
@@ -23,6 +27,7 @@ import type { MidiCommand } from '../../shared/engine'
 import type { MidiHostCommand, MidiStatus, MidiTestResult } from '../../shared/ipc'
 import { describeMidiMessage, isChannelMessage, midiBytes, noteEvent } from '../../shared/midi'
 import type { MidiMessage, Show } from '../../shared/schema'
+import { UNRESPONSIVE_LIMIT_MS } from '../media/router'
 
 /** Every output port name the show uses: its default and each MIDI cue's own. */
 export function wantedMidiPorts(show: Show): string[] {
@@ -36,10 +41,18 @@ export function wantedMidiPorts(show: Show): string[] {
 export const MIDI_QUEUE_LIMIT = 1_024
 /** How long `refresh()` waits for the host's answer. */
 export const MIDI_REFRESH_TIMEOUT_MS = 3_000
+/**
+ * What a host that went away could have swallowed: everything it was handed while it hung before
+ * the media slice gave up on it (UNRESPONSIVE_LIMIT_MS), plus a margin for the recreate itself.
+ * Anything handed earlier had been processed (a window that answers handles IPC in order).
+ */
+export const LOST_HOST_WINDOW_MS = UNRESPONSIVE_LIMIT_MS + 2_000
 
 export interface MidiTimers {
   setTimeout(fn: () => void, ms: number): unknown
   clearTimeout(handle: unknown): void
+  /** Monotonic ms, for the lost-host window. */
+  now(): number
 }
 
 export interface MidiServiceDeps {
@@ -76,6 +89,21 @@ interface PendingFlush {
   allOff: boolean
   done: (ok: boolean) => void
   timer: unknown
+  /** `handSeq` when this flush was sent: everything handed up to it is confirmed by its ack. */
+  upTo?: number
+}
+
+/** A message handed to the current host, kept while that host could still lose it. */
+interface Handed extends Outgoing {
+  seq: number
+  at: number
+}
+
+/** A note main has turned on: who holds it, and when (if at all) the current host was handed the on. */
+interface NoteOn {
+  instanceId: string | null
+  /** null while the note-on is still queued (not handed to any host yet). */
+  handedAt: number | null
 }
 
 export class MidiService {
@@ -92,10 +120,13 @@ export class MidiService {
   private waitingFlushes: PendingFlush[] = []
   /** No host window in this run at all. */
   private readonly hostless: boolean
-  /** The ledger: per port, per note key, the instance holding it on (absent = off). */
-  private readonly notesOn = new Map<string, Map<string, string | null>>()
-  /** Note-offs handed to the current host since it came up: sent again if it goes away. */
-  private offsSinceReady: Outgoing[] = []
+  /** The ledger: per port, per note key, the note held on (absent = off). */
+  private readonly notesOn = new Map<string, Map<string, NoteOn>>()
+  /** Note-offs handed to the current host that it could still lose (pruned by time and by flush acks). */
+  private offsHanded: Handed[] = []
+  private handSeq = 0
+  /** When the host went away (the lost-host window ends there). */
+  private lostAt = 0
   /** A host has been ready before (a later ready is a replacement and needs the resync). */
   private everReady = false
   /** The host went away since it was last ready. */
@@ -139,8 +170,8 @@ export class MidiService {
     this.deps.publish(this.current())
     if (state.available && !wasReady) {
       this.deps.send({ kind: 'want', ports: this.wanted })
-      const handedToLostHost = this.offsSinceReady
-      this.offsSinceReady = []
+      const handedToLostHost = this.offsHanded
+      this.offsHanded = []
       if (this.everReady && this.lostHost) this.resync(handedToLostHost)
       this.everReady = true
       this.lostHost = false
@@ -165,6 +196,7 @@ export class MidiService {
   /** The host window went away (reloading, crashed, closed). Messages wait for its replacement. */
   hostGone(): void {
     if (this.hostless) return
+    if (!this.lostHost) this.lostAt = this.deps.timers.now()
     this.lostHost = true
     this.status = { host: 'starting', error: null, outputs: [], waitingOffs: [] }
     this.deps.publish(this.current())
@@ -241,6 +273,9 @@ export class MidiService {
     const f = this.flushes.get(requestId)
     if (!f) return
     this.flushes.delete(requestId)
+    // Everything handed before this flush went out: nothing of it needs replaying.
+    const upTo = f.upTo ?? 0
+    this.offsHanded = this.offsHanded.filter((m) => m.seq > upTo)
     this.deps.timers.clearTimeout(f.timer)
     f.done(true)
   }
@@ -272,6 +307,7 @@ export class MidiService {
       }
     }
     const requestId = this.nextId++
+    f.upTo = this.handSeq
     this.flushes.set(requestId, f)
     const wasUnflushed = this.unflushed
     this.unflushed = false
@@ -302,11 +338,22 @@ export class MidiService {
     }
   }
 
-  /** Give one message to the host. */
-  private hand(m: Outgoing): boolean {
-    if (!this.deps.send({ kind: 'send', instanceId: m.instanceId, port: m.port, bytes: m.bytes })) return false
+  /** Give one message to the host. `replay`: a note-off main sends again after a host was lost. */
+  private hand(m: Outgoing, replay = false): boolean {
+    if (!this.deps.send({ kind: 'send', instanceId: m.instanceId, port: m.port, bytes: m.bytes, ...(replay ? { replay: true } : {}) })) return false
     this.unflushed = true
-    if (noteEvent(m.bytes)?.on === false) this.offsSinceReady.push(m)
+    const at = this.deps.timers.now()
+    const seq = ++this.handSeq
+    const ev = noteEvent(m.bytes)
+    if (ev?.on === false) {
+      // Only what this host could still lose: older offs were handled long ago.
+      const keepFrom = at - LOST_HOST_WINDOW_MS
+      if (this.offsHanded.length > 0 && (this.offsHanded[0] as Handed).at < keepFrom) this.offsHanded = this.offsHanded.filter((x) => x.at >= keepFrom)
+      this.offsHanded.push({ ...m, seq, at })
+    } else if (ev?.on === true) {
+      const held = this.notesOn.get(m.port)?.get(ev.key)
+      if (held !== undefined) held.handedAt = at
+    }
     return true
   }
 
@@ -316,8 +363,8 @@ export class MidiService {
     if (ev === null) return
     let notes = this.notesOn.get(m.port)
     if (ev.on) {
-      if (!notes) this.notesOn.set(m.port, (notes = new Map<string, string | null>()))
-      notes.set(ev.key, m.instanceId)
+      if (!notes) this.notesOn.set(m.port, (notes = new Map<string, NoteOn>()))
+      notes.set(ev.key, { instanceId: m.instanceId, handedAt: null })
     } else if (notes) {
       notes.delete(ev.key)
       if (notes.size === 0) this.notesOn.delete(m.port)
@@ -325,23 +372,29 @@ export class MidiService {
   }
 
   /**
-   * A new host replaced one that went away: what the old one was handed may never have gone out.
-   * Every note-off it was given is sent again (before the queue, so a later note-on still wins);
-   * notes still meant to be on are not re-sent (see the header), their cues are warned.
+   * A new host replaced one that went away: what the old one was handed in the window it could
+   * have swallowed it may never have gone out. Those note-offs are sent again, marked as replays
+   * (before the queue, so a later note-on still wins); notes still meant to be on are not re-sent
+   * (see the header), and only the cues whose note-on the lost host was handed in that window are
+   * warned.
    */
-  private resync(offs: readonly Outgoing[]): void {
+  private resync(offs: readonly Handed[]): void {
+    const from = this.lostAt - LOST_HOST_WINDOW_MS
+    let replayed = 0
     for (const m of offs) {
+      if (m.at < from) continue
       const ev = noteEvent(m.bytes)
       if (ev !== null && this.notesOn.get(m.port)?.has(ev.key) === true) continue // turned on again since
-      this.hand(m) // tracked again: if this host goes too, its successor repeats them
+      this.hand(m, true) // tracked again: if this host goes too, its successor repeats them
+      replayed++
     }
-    if (offs.length > 0) this.deps.log.info(`the MIDI host was replaced: sent ${offs.length} note-off(s) again`)
+    if (replayed > 0) this.deps.log.info(`the MIDI host was replaced: sent ${replayed} note-off(s) again`)
     const warned = new Set<string>()
     for (const notes of this.notesOn.values()) {
-      for (const instanceId of notes.values()) {
-        if (instanceId === null || warned.has(instanceId)) continue
-        warned.add(instanceId)
-        this.deps.failed(instanceId, 'The MIDI output restarted while this note was on; if its look is not on, fire the cue again.', 'warning')
+      for (const n of notes.values()) {
+        if (n.instanceId === null || n.handedAt === null || n.handedAt < from || warned.has(n.instanceId)) continue
+        warned.add(n.instanceId)
+        this.deps.failed(n.instanceId, 'The MIDI output restarted while this note was on; if its look is not on, fire the cue again.', 'warning')
       }
     }
   }

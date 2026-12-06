@@ -283,4 +283,16 @@ describe('MIDI cues (4.7)', () => {
     expect(r.live()).toEqual(['wash'])
     expect(r.engine.status().errors).toEqual([expect.objectContaining({ instanceId: id, message: 'restarted', warning: true })])
   })
+
+  it('a cue held through hundreds of later MIDI cues still names itself in a failure reported as it ends', () => {
+    const many = Array.from({ length: 300 }, (_, i) => midi(`cc-${i}`, { message: { kind: 'control-change', channel: 2, controller: 1, value: i % 128 } }))
+    const r = rig(midiShow([midi('wash', { message: note(1), release: { on: 'none' } }), ...many]))
+    r.engine.fire('wash')
+    const id = r.instance('wash')?.instanceId ?? ''
+    for (const c of many) r.engine.fire(c.id)
+    r.engine.stop(id)
+    r.engine.midiProblem(id, 'off not delivered', 'error')
+    expect(r.engine.status().errors).toEqual([expect.objectContaining({ instanceId: id, cueId: 'wash', message: 'off not delivered' })])
+  })
 })
+

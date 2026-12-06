@@ -15,7 +15,10 @@ import type { Engine, EngineOptions } from './types'
 /** Whole-instance key for audio/video parts. */
 const WHOLE = '*'
 const MAX_ERRORS = 20
-/** Finished MIDI instances remembered for late failure reports (a one-shot finishes before its send is confirmed). */
+/**
+ * Finished MIDI instances remembered for late failure reports (a one-shot finishes before its send
+ * is confirmed). Live ones are always remembered, on top of these.
+ */
 const MAX_RECENT_MIDI = 256
 /** Safety valve for the event loop. A real show never gets near this in one call. */
 const MAX_STEPS_PER_CALL = 100_000
@@ -940,7 +943,14 @@ class CueEngine implements Engine {
     }
     i.midiPort = port
     this.recentMidi.set(i.id, { cueId: cue.id, sceneId: i.sceneId, name: cue.name })
-    if (this.recentMidi.size > MAX_RECENT_MIDI) this.recentMidi.delete(this.recentMidi.keys().next().value as string)
+    // The oldest finished one goes; a cue still live keeps its entry however long it is held.
+    if (this.recentMidi.size > MAX_RECENT_MIDI) {
+      for (const id of this.recentMidi.keys()) {
+        if (this.instances.has(id)) continue
+        this.recentMidi.delete(id)
+        break
+      }
+    }
     this.plan(i, naturalLiveMs(cue), true)
     this.changed()
     this.applyStartReleases(i, t)

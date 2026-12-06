@@ -28,7 +28,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
       defaultPort: () => ctx.show.current().settings.midiOutputName,
       // Shown like a media failure: in the running cues' errors (an error also ends a cue still running).
       failed: (instanceId, message, severity) => ctx.engine.midiProblem(instanceId, message, severity),
-      timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) },
+      timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout), now: () => ctx.clock() },
       log,
     },
     hostless ? 'MIDI output needs the hidden audio window, which this run does not open (CUE_MEDIA=simulated).' : null,

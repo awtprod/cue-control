@@ -7,7 +7,7 @@ import { MediaEventSchema } from './engine'
 import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
 import type { ShowProblem } from './problems'
 import type { ScriptLoadResult } from './script'
-import { MediaKindSchema, MidiMessageSchema, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
+import { MediaKindSchema, MIDI_CHANNEL_MAX, MIDI_CHANNEL_MIN, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
 
 export * from './ipcChannels'
 
@@ -115,7 +115,17 @@ export type MidiHostCommand =
    * host answers `midi.failed` with `instanceId` (null for an Inspector test send); a note-off for a
    * note it had turned on is kept and sent when the port is back.
    */
-  | { kind: 'send'; instanceId: string | null; port: string; bytes: number[] }
+  | {
+      kind: 'send'
+      instanceId: string | null
+      port: string
+      bytes: number[]
+      /**
+       * A note-off main sends again because the host it was first handed to went away. Kept for
+       * its port when the port is missing, even though this host never turned that note on.
+       */
+      replay?: boolean
+    }
   /** The port names the show uses: open them now, and again whenever one (re)appears. */
   | { kind: 'want'; ports: string[] }
   /** Ask the system for its MIDI ports again, then answer `midi.state` with this `refreshId`. */
@@ -126,6 +136,19 @@ export type MidiHostCommand =
 // ---------- invoke: request schemas ----------
 
 const none = z.undefined()
+
+/**
+ * A MIDI message from a renderer (`midi.test`): exact integers in range, never clamped. Show files
+ * clamp on load (section 3); a test send that is out of range is refused instead, so the port never
+ * gets a different note from the one asked for.
+ */
+const midiInt = (min: number, max: number) => z.number().int().min(min).max(max)
+const midiChannelExact = midiInt(MIDI_CHANNEL_MIN, MIDI_CHANNEL_MAX)
+export const MidiMessageExactSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('note'), channel: midiChannelExact, note: midiInt(0, 127), velocity: midiInt(1, 127) }),
+  z.object({ kind: z.literal('control-change'), channel: midiChannelExact, controller: midiInt(0, 127), value: midiInt(0, 127) }),
+  z.object({ kind: z.literal('program-change'), channel: midiChannelExact, program: midiInt(0, 127) }),
+])
 const cueIdPayload = z.object({ cueId: z.string().min(1) })
 const instanceIdPayload = z.object({ instanceId: z.string().min(1) })
 
@@ -184,7 +207,7 @@ export const invokeRequestSchemas = {
    * Inspector "Send" / "Send off": send a message now without firing any cue. `outputName` null =
    * the show's output. `off`: the note's off (velocity 0); refused for other kinds.
    */
-  'midi.test': z.object({ message: MidiMessageSchema, outputName: z.string().min(1).max(512).nullable(), off: z.boolean().default(false) }),
+  'midi.test': z.object({ message: MidiMessageExactSchema, outputName: z.string().min(1).max(512).nullable(), off: z.boolean().default(false) }),
 } as const satisfies Record<InvokeChannel, z.ZodType>
 
 export interface InvokeResults {

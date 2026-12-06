@@ -510,7 +510,9 @@ main can have it turn the last notes off before the app exits. The cost: with `C
   followers chain), so it never looks live with nothing sent. Main reports what it drops itself
   (Web MIDI unavailable, refused bytes, the oldest queued message when the queue overflows); the
   host reports what it could not deliver with `midi.failed { instanceId, port, message }` (port
-  not connected, `send` threw). Inspector test sends (no instance) are logged only.
+  not connected, `send` threw). Inspector test sends (no instance) are logged only. The engine
+  names a failure reported after its cue finished from the 256 most recently started MIDI
+  instances that have finished, plus every one still live, however long it is held.
 - **Ports by name.** The host sends to the first connected output whose name matches. It reports
   `midi.state { available, error, outputs, refreshId, waitingOffs }` (the names of the connected
   output ports) when it starts, on every
@@ -524,12 +526,19 @@ main can have it turn the last notes off before the app exits. The cost: with `C
   sent as soon as that port is back (the `statechange` that re-opens it). A newer note-on for the
   same note drops the kept off. The MIDI badges say "N note-offs will be sent when it is back".
 - **A host that is replaced.** Main keeps a ledger of the notes it has turned on per port. A hung
-  host still "accepts" messages until it is recreated (4 s unresponsive), and a recreated one knows
-  nothing, so when a new host comes up after one went away main first sends again every note-off
-  it had handed the lost host (an extra off changes nothing; a note turned on again since is
-  skipped), then the queue. Notes still meant to be on are **not** sent again: some lighting
-  software toggles a button on every note-on, so a doubled note-on could turn the look off. Their
-  cues get a warning instead ("if its look is not on, fire the cue again").
+  host still "accepts" messages until it is recreated (`UNRESPONSIVE_LIMIT_MS`, 4 s, of no
+  answer), and a recreated one knows nothing, so when a new host comes up after one went away main
+  first sends again the note-offs it had handed the lost host in the time it could have swallowed
+  them (`LOST_HOST_WINDOW_MS`, 6 s, before it went away), then the queue. Older offs, and any
+  handed before a flush the host confirmed (`midi.ack`), had gone out and are never repeated, so a
+  replacement cannot turn off looks someone turned on since by hand or from another sender. An off
+  turned on again since is skipped; an extra off changes nothing. A replayed off is marked
+  (`replay`): the new host keeps it for its port if the port is missing, even though it never
+  turned that note on itself, so it counts in `waitingOffs` and goes out when the port is back.
+  Notes still meant to be on are **not** sent again: some lighting software toggles a button on
+  every note-on, so a doubled note-on could turn the look off. Only cues whose note-on the lost
+  host was handed in that same window get a warning ("if its look is not on, fire the cue
+  again"); a note-on still queued goes to the new host and needs none.
 - **State in the UI.** Main keeps the host's last report and pushes it to the control window as
   `midi.status { host: 'starting' | 'ready' | 'unavailable', error, outputs, waitingOffs }`. A port is shown as
   connected, not connected, or not chosen: in Setup > Show (with the picker and Refresh), on the
@@ -537,7 +546,10 @@ main can have it turn the last notes off before the app exits. The cost: with `C
 - **Test sends.** `midi.test { message, outputName, off }` (the Inspector's Send and, for a note,
   Send off) sends the cue's message, or its note's off, at once without firing the cue (for
   "Learn" in lighting software). It is refused, with the reason shown, when no port is chosen, MIDI
-  is not up, or the port is not connected. Only the control window may ask.
+  is not up, or the port is not connected. Only the control window may ask. Its message is checked
+  exactly at the IPC boundary (integers in range, `MidiMessageExactSchema`): an out-of-range value
+  is refused rather than clamped, so the port never gets a different note from the one asked for
+  (show files still clamp on load, section 3).
 - **No stuck notes.** On quit, once the control window has closed (before that the quit is still a
   question the operator may cancel, and live cues keep their notes), main delays `before-quit`
   whenever anything was sent since the last flush or is queued: it sends a note-off for every note

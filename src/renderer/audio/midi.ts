@@ -60,7 +60,7 @@ export class MidiHost {
   handle(cmd: MidiHostCommand): void {
     switch (cmd.kind) {
       case 'send':
-        this.send(cmd.instanceId, cmd.port, cmd.bytes)
+        this.send(cmd.instanceId, cmd.port, cmd.bytes, cmd.replay === true)
         return
       case 'want':
         this.wanted = new Set(cmd.ports)
@@ -188,7 +188,8 @@ export class MidiHost {
     }
   }
 
-  private send(instanceId: string | null, port: string, bytes: number[]): void {
+  /** `replay`: a note-off main sends again after the host it first went to was lost (see service.ts). */
+  private send(instanceId: string | null, port: string, bytes: number[], replay = false): void {
     if (!isChannelMessage(bytes)) {
       // Main never sends these; refuse anyway (status >= 0xF0 would be SysEx or a system message).
       this.deps.log('error', `refused a message that is not a single channel message (status ${bytes[0] ?? 'none'})`)
@@ -213,8 +214,9 @@ export class MidiHost {
     }
     this.deps.log('warn', `${error}: message not sent`)
     if (note !== null && !note.on) {
-      // An off for a note that never went on here has nothing to undo.
-      if (this.held.get(port)?.has(note.key) !== true) return
+      // An off for a note that never went on here has nothing to undo, unless main replays it: then
+      // an earlier host turned the note on (or may have), and only this off can turn it off.
+      if (!replay && this.held.get(port)?.has(note.key) !== true) return
       let offs = this.waiting.get(port)
       if (!offs) {
         offs = new Map()

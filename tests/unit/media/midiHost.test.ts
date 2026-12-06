@@ -175,6 +175,17 @@ describe('MIDI host (audio window)', () => {
     expect(r.out.sent).toEqual([])
   })
 
+  it('an off main replays after a lost host is kept for a missing port even though this host never turned the note on', async () => {
+    const r = await withPort()
+    r.access.unplug('Lights In')
+    r.host.handle({ ...send('Lights In', [0x90, 7, 0], 'wash'), replay: true })
+    expect(r.reports.at(-1)?.waitingOffs).toEqual([{ port: 'Lights In', count: 1 }])
+    expect(r.failures).toHaveLength(1)
+    r.access.replug('Lights In')
+    expect(r.out.sent).toEqual([[0x90, 7, 0]])
+    expect(r.reports.at(-1)?.waitingOffs).toEqual([])
+  })
+
   it('a flush with allOff turns off every note still on, then acknowledges', async () => {
     const r = await withPort()
     r.host.handle(send('Lights In', [0x90, 1, 127]))
