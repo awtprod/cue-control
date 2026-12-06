@@ -96,7 +96,7 @@ describe('a rejected show.replace (blocker 1)', () => {
 })
 
 describe('the controller refuses to act on a show main has not accepted (blocker 1b)', () => {
-  function fakeApi(replace: (show: Show) => ReplaceResult, playhead: EngineStatus['playhead'] = { sceneId: 'scene-preshow', cueId: 'cue-house-music' }) {
+  function fakeApi(replace: (show: Show) => ReplaceResult | Promise<ReplaceResult>, playhead: EngineStatus['playhead'] = { sceneId: 'scene-preshow', cueId: 'cue-house-music' }) {
     const calls: string[] = []
     const status: EngineStatus = { playhead, instances: [], lightMaster: 1, blackout: false, errors: [] }
     const api = {
@@ -140,6 +140,32 @@ describe('the controller refuses to act on a show main has not accepted (blocker
     calls.length = 0
     await c.go()
     expect(calls).toContain('transport.go')
+  })
+
+  it.each(['panic', 'fadeAll'] as const)('%s cancels launches waiting on show.replace and allows a fresh launch', async (stop) => {
+    const store = new ShowStore(demo())
+    let acknowledge!: () => void
+    const waiting = new Promise<void>((resolve) => { acknowledge = resolve })
+    const { api, calls } = fakeApi(async (show) => {
+      await waiting
+      return store.replace(show)
+    })
+    const c = new Controller(api, stateOf(store.current()))
+    c.connect()
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.change((show) => ({ ...show, name: 'Edited show' }))
+    const launches = [c.go(), c.fire('cue-house-music')]
+    expect(calls).toContain('show.replace')
+    await c[stop]()
+    acknowledge()
+    await Promise.all(launches)
+    expect(calls).not.toContain('transport.go')
+    expect(calls).not.toContain('transport.fire')
+
+    await c.go()
+    await c.fire('cue-house-music')
+    expect(calls).toContain('transport.go')
+    expect(calls).toContain('transport.fire')
   })
 
   it('the red bar’s undo keeps the selection to cues that exist; automatic standby stays quiet', async () => {

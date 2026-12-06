@@ -199,7 +199,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
       </div>
       <LiveCell cueId={cue.id} />
       <div className="cell fire-cell" role="gridcell">
-        <FireButton cueId={cue.id} tabIndex={-1} className="fire-btn" ariaLabel={`Fire ${cue.number} ${cue.name} alone`} title="Fire this cue alone (Ctrl+Enter)" testId="fire">
+        <FireButton cueId={cue.id} tabIndex={-1} className="fire-btn" ariaLabel={`Fire ${cue.number} ${cue.name} and its followers`} title="Fire this cue and its followers (Ctrl+Enter)" testId="fire">
           <PlayIcon />
         </FireButton>
       </div>

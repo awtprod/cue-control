@@ -163,8 +163,8 @@ export function LookEditor({ cue }: { cue: LightCue }) {
         Lights not in this look keep whatever they had: looks track. Tick a light to set it here, including to zero.
       </p>
       <div className="look-actions">
-        <FireButton cueId={cue.id} className="primary-soft" testId="look-try" title="Fire this look alone, once">
-          Try it
+        <FireButton cueId={cue.id} className="primary-soft" testId="look-try" title="Fire this look and its followers once">
+          Fire look + followers
         </FireButton>
         <button
           type="button"

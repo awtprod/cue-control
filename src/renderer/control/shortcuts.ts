@@ -11,7 +11,7 @@ export const SHORTCUTS: ReadonlyArray<[string, string]> = [
   ['Shift+Esc', 'Panic cut: stop everything now and black out'],
   ['↑ ↓  Home End', 'Move through the cue list (Shift extends the selection)'],
   ['Enter', 'Set standby on the highlighted cue'],
-  [`${mod}Enter`, 'Fire the highlighted cue alone'],
+  [`${mod}Enter`, 'Fire the highlighted cue and its followers'],
   [`${mod}1  ${mod}2  ${mod}3  ${mod}4`, 'Add an audio, video, light or MIDI cue'],
   [`${mod}Shift+N`, 'Add a scene'],
   [`${mod}D`, 'Duplicate the selected cues'],

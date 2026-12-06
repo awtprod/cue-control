@@ -147,8 +147,8 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
         <DraftInput className="insp-name" ariaLabel="Cue name" testId="cue-name-input" value={cue.name} placeholder="Name" onCommit={(name) => change((q) => (q.name === name ? q : { ...q, name }))} />
       </div>
       <div className="insp-actions">
-        <FireButton cueId={cue.id} className="primary-soft" testId="inspector-fire" title="Fire this cue alone, once">
-          {cue.type === 'light' ? 'Try it' : 'Fire alone'}
+        <FireButton cueId={cue.id} className="primary-soft" testId="inspector-fire" title="Fire this cue and its followers once">
+          {cue.type === 'light' ? 'Fire look + followers' : 'Fire + followers'}
         </FireButton>
         <button type="button" onClick={() => void c.setStandby(cue.id)} data-testid="inspector-standby">
           Set standby here
@@ -383,7 +383,7 @@ function SceneInspector({ scene }: { scene: Scene }) {
       <Section title="Tips">
         <ul className="tips">
           <li>Click a cue to edit it; Shift or Ctrl-click to select several and change their timing together.</li>
-          <li>The ▷ at the left of a row sets standby there. Double-click a row to fire that cue alone.</li>
+          <li>The ▷ at the left of a row sets standby there. Use the Fire button to run that cue and its followers.</li>
           <li>Drag rows to reorder them, or onto a scene on the left to move them there.</li>
         </ul>
       </Section>
