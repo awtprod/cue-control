@@ -5,7 +5,7 @@
 
 import { app, dialog, screen, session, type BrowserWindow, type Session } from 'electron'
 import type { RendererMediaCommand } from '../../shared/ipc'
-import type { MediaKind } from '../../shared/schema'
+import { isMediaCue, type MediaKind } from '../../shared/schema'
 import type { MainContext, SliceRegister } from '../context'
 import { allowDevice, allowPermission } from './permissions'
 import { pickMedia, reprobeMedia } from './pick'
@@ -51,6 +51,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
       return false
     }
   }
+  const roleOf = (contents: Electron.WebContents | null) => (contents === null || contents.isDestroyed() ? null : ctx.windows.roleOf(contents))
   const secure = (s: Session) => {
     s.setPermissionRequestHandler((contents, permission, callback, details) => {
       const mediaTypes = 'mediaTypes' in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : []
@@ -60,6 +61,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
         fromOurWindow: fromOurs(contents),
         mainFrame: fromMainFrame(contents, details.isMainFrame, details.requestingUrl),
         kind: 'request',
+        role: roleOf(contents),
       })
       if (!ok) log.warn(`denied permission request "${permission}"`)
       callback(ok)
@@ -72,6 +74,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
         fromOurWindow: fromOurs(contents),
         mainFrame: fromMainFrame(contents, details.isMainFrame, details.requestingUrl),
         kind: 'check',
+        role: roleOf(contents),
       })
     })
     s.setDevicePermissionHandler(() => allowDevice())
@@ -261,7 +264,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
       reprobeMedia(cueId, {
         findRef: (id) => {
           for (const scene of ctx.show.current().scenes) {
-            for (const cue of scene.cues) if (cue.id === id) return cue.type === 'light' ? null : cue.media
+            for (const cue of scene.cues) if (cue.id === id) return isMediaCue(cue) ? cue.media : null
           }
           return null
         },

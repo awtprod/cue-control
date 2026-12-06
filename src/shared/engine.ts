@@ -32,6 +32,20 @@ export type MediaCommand =
   | { kind: 'stop'; instanceId: string }
   | { kind: 'stop-all' }
 
+/**
+ * Engine -> MIDI output (DESIGN.md 4.7). One message on one output port, in the order the engine
+ * produced them: when a cue replaces another in its slot, the old note's off comes before the new
+ * message. `bytes` is a complete channel voice message (never SysEx).
+ */
+export interface MidiCommand {
+  kind: 'send'
+  /** The instance the message belongs to; null for a test send from the Inspector. */
+  instanceId: string | null
+  /** Output port name (matched by name). */
+  port: string
+  bytes: number[]
+}
+
 export const MediaEventSchema = z.discriminatedUnion('kind', [
   /**
    * The cue is audible / its first frame is on screen. `positionMs` (video layers) is where in the

@@ -1,4 +1,4 @@
-// The one button that fires a cue alone (cue list, inspector, look editor). One activation per
+// The button that fires a cue and its followers (cue list, inspector, look editor). One activation per
 // press: the second click of a double-click and key auto-repeat are ignored, and focus goes back
 // to the show afterwards, so a later Enter or Space cannot fire it again by accident.
 

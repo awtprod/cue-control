@@ -29,6 +29,7 @@
   --t-audio: #6cb8ff;
   --t-video: #c99bff;
   --t-light: #f3e2b0;
+  --t-midi: #7fe0b5;
   --radius: 6px;
   --font: system-ui, -apple-system, 'Segoe UI', Ubuntu, Cantarell, 'Noto Sans', sans-serif;
   font-family: var(--font);
@@ -195,6 +196,7 @@ input[type='range'] { accent-color: #8fb4dd; cursor: pointer; }
 .ti-audio { color: var(--t-audio); flex: none; }
 .ti-video { color: var(--t-video); flex: none; }
 .ti-light { color: var(--t-light); flex: none; }
+.ti-midi { color: var(--t-midi); flex: none; }
 
 .stop-buttons { display: flex; flex-direction: column; gap: 6px; justify-content: center; }
 .stop-buttons button { min-width: 150px; padding: 8px 12px; font-weight: 650; display: flex; justify-content: space-between; gap: 10px; align-items: center; }
@@ -371,6 +373,7 @@ input[type='range'] { accent-color: #8fb4dd; cursor: pointer; }
 .mini-env.t-audio { color: var(--t-audio); }
 .mini-env.t-video { color: var(--t-video); }
 .mini-env.t-light { color: var(--t-light); }
+.mini-env.t-midi { color: var(--t-midi); }
 
 @container (max-width: 860px) {
   .col-head, .cue-row { grid-template-columns: 14px 38px 50px 30px minmax(110px, 1fr) 108px 0 128px 38px; }
@@ -429,6 +432,7 @@ input[type='range'] { accent-color: #8fb4dd; cursor: pointer; }
 .t-audio .type-chip { color: var(--t-audio); }
 .t-video .type-chip { color: var(--t-video); }
 .t-light .type-chip { color: var(--t-light); }
+.t-midi .type-chip { color: var(--t-midi); }
 .insp-number { width: 64px; font-weight: 650; }
 .insp-name { flex: 1; min-width: 120px; font-size: 16px; font-weight: 600; }
 .insp-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -666,3 +670,10 @@ button:disabled:has(.busy-note) { opacity: 0.9; }
 .sending-note { font-size: 13px; color: var(--muted); flex: 1; min-width: 200px; }
 .health.off { color: var(--muted); font-weight: 600; }
 .universe.not-sent .channel-grid { opacity: 0.45; }
+
+/* MIDI (DESIGN.md 4.7) */
+.midi-grid { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: flex-end; }
+.midi-test { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }
+.midi-setting { display: flex; flex-direction: column; gap: 6px; }
+.midi-setting-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.midi-indicator { font-size: 13px; padding: 4px 8px; }

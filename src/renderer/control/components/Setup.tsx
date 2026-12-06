@@ -24,6 +24,7 @@ import { useLightingFrame } from '../state/frames'
 import { useController, useSession, useUi } from '../state/hooks'
 import type { SetupTab } from '../state/ui'
 import { BleFixtureSlot } from '../slots'
+import { MidiOutputSetting } from './MidiFields'
 import { Dialog } from './Dialog'
 import { DraftInput, NumberField, Select, TimeField, Toggle } from './fields'
 import { AudioDeviceSelect } from './MediaFields'
@@ -654,6 +655,7 @@ function ShowTab() {
         checked={settings.autoAdvanceScenes}
         onChange={(autoAdvanceScenes) => setSettings({ autoAdvanceScenes })}
       />
+      <MidiOutputSetting />
     </div>
   )
 }

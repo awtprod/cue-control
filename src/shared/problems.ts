@@ -1,6 +1,7 @@
 // Pure checks for things that load fine but will not work as the operator expects.
 
 import { findProfile } from './fixtures'
+import { midiPortOf } from './midi'
 import { DMX_UNIVERSE_SIZE, type Show } from './schema'
 
 export type ProblemSeverity = 'error' | 'warning'
@@ -14,12 +15,23 @@ export interface ShowProblem {
   message: string
 }
 
-export function findProblems(show: Show): ShowProblem[] {
+/** What findProblems may know beyond the show itself. */
+export interface ProblemContext {
+  /**
+   * Names of the MIDI output ports connected right now, or null when that is not known (main's
+   * copy of the problems, a control window whose MIDI host has not reported yet). With null, only
+   * a missing choice of output is reported, never a port that is not connected.
+   */
+  midiOutputs?: readonly string[] | null
+}
+
+export function findProblems(show: Show, context: ProblemContext = {}): ShowProblem[] {
   const problems: ShowProblem[] = []
   const cueIds = new Set(show.scenes.flatMap((s) => s.cues.map((c) => c.id)))
   const videoOutputIds = new Set(show.videoOutputs.map((o) => o.id))
   const dmxOutputIds = new Set(show.lighting.outputs.map((o) => o.id))
   const fixtureIds = new Set(show.lighting.fixtures.map((f) => f.id))
+  const midiOutputs = context.midiOutputs == null ? null : new Set(context.midiOutputs)
 
   for (const scene of show.scenes) {
     for (const cue of scene.cues) {
@@ -48,6 +60,12 @@ export function findProblems(show: Show): ShowProblem[] {
             if (!fixtureIds.has(fixtureId)) add('error', 'The look sets a fixture that does not exist.', fixtureId)
           }
           break
+        case 'midi': {
+          const port = midiPortOf(cue, show.settings)
+          if (port === null) add('error', 'No MIDI output: choose one for the show (Setup) or for this cue.')
+          else if (midiOutputs !== null && !midiOutputs.has(port)) add('warning', `MIDI output "${port}" is not connected.`)
+          break
+        }
       }
     }
   }

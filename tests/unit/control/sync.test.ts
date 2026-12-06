@@ -13,7 +13,7 @@ import type { EngineStatus } from '../../../src/shared/engine'
 import type { CueApi, ReplaceResult, ShowState } from '../../../src/shared/ipc'
 import { parseShowJson } from '../../../src/shared/load'
 import { findProblems } from '../../../src/shared/problems'
-import type { Show } from '../../../src/shared/schema'
+import { isMediaCue, type Show } from '../../../src/shared/schema'
 
 const demo = (): Show => parseShowJson(readFileSync(join(__dirname, '../../../examples/demo.cueshow'), 'utf8'))
 const stateOf = (show: Show, filePath: string | null = '/shows/demo.cueshow'): ShowState => ({ show, filePath, dirty: false, problems: findProblems(show) })
@@ -140,6 +140,32 @@ describe('the controller refuses to act on a show main has not accepted (blocker
     calls.length = 0
     await c.go()
     expect(calls).toContain('transport.go')
+  })
+
+  it.each(['panic', 'fadeAll'] as const)('%s cancels launches waiting on show.replace and allows a fresh launch', async (stop) => {
+    const store = new ShowStore(demo())
+    let acknowledge!: () => void
+    const waiting = new Promise<void>((resolve) => { acknowledge = resolve })
+    const { api, calls } = fakeApi(async (show) => {
+      await waiting
+      return store.replace(show)
+    })
+    const c = new Controller(api, stateOf(store.current()))
+    c.connect()
+    await vi.waitFor(() => expect(c.status.get().status).not.toBeNull())
+    c.change((show) => ({ ...show, name: 'Edited show' }))
+    const launches = [c.go(), c.fire('cue-house-music')]
+    expect(calls).toContain('show.replace')
+    await c[stop]()
+    acknowledge()
+    await Promise.all(launches)
+    expect(calls).not.toContain('transport.go')
+    expect(calls).not.toContain('transport.fire')
+
+    await c.go()
+    await c.fire('cue-house-music')
+    expect(calls).toContain('transport.go')
+    expect(calls).toContain('transport.fire')
   })
 
   it('the red bar’s undo keeps the selection to cues that exist; automatic standby stays quiet', async () => {
@@ -329,7 +355,7 @@ describe('Save As re-points every undo entry with main’s own rule (blocker 1, 
 
   const logo = (s: Show) => {
     const c = E.findCue(s, 'cue-logo')
-    return c && c.type !== 'light' ? (c.media?.path ?? null) : null
+    return c && isMediaCue(c) ? (c.media?.path ?? null) : null
   }
 
   it('Undo after a rejected edit restores the accepted paths in the newly saved show', async () => {

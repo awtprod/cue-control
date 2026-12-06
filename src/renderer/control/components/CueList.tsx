@@ -1,9 +1,10 @@
 // The cue list of the selected scene, grouped into steps. Virtualised (fixed row height) so a
 // scene of hundreds of cues stays fast; each row subscribes only to its own live instances.
 
+import { describeMidiMessage, midiPortOf } from '../../../shared/midi'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type { ShowProblem } from '../../../shared/problems'
-import type { Cue, CueType, Show } from '../../../shared/schema'
+import { isMediaCue, type Cue, type CueType, type Show } from '../../../shared/schema'
 import { describeInstance, endingShort, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatRemaining } from '../model/format'
 import { stepInfo, type StepPosition } from '../model/steps'
@@ -23,12 +24,13 @@ const STANDBY_FOLLOW_PAUSE_MS = 4_000
 const EMPTY_PROBLEMS: ShowProblem[] = []
 
 function fileProblemOf(cue: Cue, all: Readonly<Record<string, { path: string; message: string }>>) {
-  if (cue.type === 'light' || !cue.media || !Object.hasOwn(all, cue.id)) return null
+  if (!isMediaCue(cue) || !cue.media || !Object.hasOwn(all, cue.id)) return null
   const p = all[cue.id]
   return p && p.path === cue.media.path ? p : null
 }
 
-export function targetText(cue: Cue, show: Show): string {
+/** What a row says the cue acts on. Takes only what it reads, so rows do not re-render on every edit. */
+export function targetText(cue: Cue, show: Pick<Show, 'videoOutputs'> & { settings: Pick<Show['settings'], 'midiOutputName'> }): string {
   switch (cue.type) {
     case 'audio':
       return cue.media ? basename(cue.media.path) : 'No file'
@@ -40,6 +42,10 @@ export function targetText(cue: Cue, show: Show): string {
     case 'light': {
       const n = Object.keys(cue.look).length
       return n === 0 ? 'Empty look' : `${n} fixture${n === 1 ? '' : 's'}`
+    }
+    case 'midi': {
+      const port = midiPortOf(cue, show.settings)
+      return `${describeMidiMessage(cue.message)} → ${port ?? 'no MIDI output'}`
     }
   }
 }
@@ -193,7 +199,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
       </div>
       <LiveCell cueId={cue.id} />
       <div className="cell fire-cell" role="gridcell">
-        <FireButton cueId={cue.id} tabIndex={-1} className="fire-btn" ariaLabel={`Fire ${cue.number} ${cue.name} alone`} title="Fire this cue alone (Ctrl+Enter)" testId="fire">
+        <FireButton cueId={cue.id} tabIndex={-1} className="fire-btn" ariaLabel={`Fire ${cue.number} ${cue.name} and its followers`} title="Fire this cue and its followers (Ctrl+Enter)" testId="fire">
           <PlayIcon />
         </FireButton>
       </div>
@@ -203,8 +209,8 @@ const CueRow = memo(function CueRow(p: RowProps) {
 
 function AddCueButtons({ big }: { big?: boolean }) {
   const c = useController()
-  const types: CueType[] = ['audio', 'video', 'light']
-  const key: Record<CueType, string> = { audio: '1', video: '2', light: '3' }
+  const types: CueType[] = ['audio', 'video', 'light', 'midi']
+  const key: Record<CueType, string> = { audio: '1', video: '2', light: '3', midi: '4' }
   // Adding an audio or video cue picks and reads a file first (up to 16 s): one at a time.
   const picking = useUi((u) => (Object.hasOwn(u.mediaBusy, 'add') ? (u.mediaBusy['add'] ?? null) : null))
   return (
@@ -214,10 +220,10 @@ function AddCueButtons({ big }: { big?: boolean }) {
           key={t}
           type="button"
           className={`add-cue t-${t}`}
-          disabled={picking !== null && t !== 'light'}
+          disabled={picking !== null && (t === 'audio' || t === 'video')}
           onClick={() => c.addCue(t)}
           data-testid={big ? `add-${t}-empty` : `add-${t}`}
-          title={`Add ${t === 'audio' ? 'an' : 'a'} ${t} cue (Ctrl+${key[t]})`}
+          title={`Add ${t === 'audio' ? 'an' : 'a'} ${t === 'midi' ? 'MIDI' : t} cue (Ctrl+${key[t]})`}
         >
           <TypeIcon type={t} size={16} /> {picking === `add-${t}` ? <ReadingTheFile testId="add-busy" /> : TYPE_LABEL[t]}
         </button>
@@ -302,7 +308,8 @@ export function CueList() {
     return m
   }, [problems])
   const selected = useMemo(() => new Set(selection), [selection])
-  const targetShow = useMemo(() => ({ videoOutputs: outputs }) as Show, [outputs])
+  const midiOutputName = useSession((s) => s.show.settings.midiOutputName)
+  const targetShow = useMemo(() => ({ videoOutputs: outputs, settings: { midiOutputName } }), [outputs, midiOutputName])
 
   // Scrolls the list makes itself are told apart from the operator's own scrolling.
   const ownScroll = useRef(false)
@@ -432,7 +439,7 @@ export function CueList() {
         focused={focus === cue.id}
         problems={problemsByCue.get(cue.id) ?? EMPTY_PROBLEMS}
         fileProblem={fileProblemOf(cue, fileProblems)}
-        missingPath={cue.type !== 'light' && cue.media && Object.hasOwn(missingMedia, cue.id) ? (missingMedia[cue.id] ?? null) : null}
+        missingPath={isMediaCue(cue) && cue.media && Object.hasOwn(missingMedia, cue.id) ? (missingMedia[cue.id] ?? null) : null}
         target={targetText(cue, targetShow)}
         top={i * rowH}
         height={rowH}

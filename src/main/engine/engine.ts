@@ -5,15 +5,21 @@
 
 import { fadeInLevel, fadeOutLevel } from '../../shared/curves'
 import { HANDOFF_SAFETY_MS, lateOffsetMs } from '../../shared/mediaTiming'
-import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent } from '../../shared/engine'
+import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent, MidiCommand } from '../../shared/engine'
+import { holdsNote, midiBytes, midiNoteKey, midiPortOf, midiSlot } from '../../shared/midi'
 import { own } from '../../shared/own'
-import type { Cue, Curve, Scene, Show, VideoCue } from '../../shared/schema'
+import type { Cue, Curve, MidiCue, Scene, Show, VideoCue } from '../../shared/schema'
 import { mixLayers, mixRaw, type MixLayer, type RawMix } from './mixer'
 import type { Engine, EngineOptions } from './types'
 
 /** Whole-instance key for audio/video parts. */
 const WHOLE = '*'
 const MAX_ERRORS = 20
+/**
+ * Finished MIDI instances remembered for late failure reports (a one-shot finishes before its send
+ * is confirmed). Live ones are always remembered, on top of these.
+ */
+const MAX_RECENT_MIDI = 256
 /** Safety valve for the event loop. A real show never gets near this in one call. */
 const MAX_STEPS_PER_CALL = 100_000
 /**
@@ -85,6 +91,10 @@ interface Instance {
   awaitsFirstFrame: boolean
   /** A fade-out or stop has been sent to the player, so it will stop by itself. */
   exitSent: boolean
+  /** MIDI only: the output port, resolved when the cue starts (its own, else the show's). */
+  midiPort: string | null
+  /** MIDI only: the held note (port, channel, note) while the cue holds it; its off goes out when the cue ends. */
+  noteKey: string | null
 }
 
 interface DoneOptions {
@@ -113,6 +123,8 @@ function isMedia(cue: Readonly<Cue>): cue is Readonly<MediaCue> {
 export function naturalLiveMs(cue: Readonly<Cue>, reportedDurationMs: number | null = null): number | null {
   if (cue.timing.durationMs !== null) return cue.timing.durationMs
   if (cue.type === 'light') return null
+  // A MIDI cue that holds a note lives until something ends it; any other MIDI cue is one message.
+  if (cue.type === 'midi') return holdsNote(cue) ? null : 0
   const media = cue.media
   if (media === null || media.kind === 'image') return null
   if (cue.type === 'video' && cue.holdLastFrame) return null
@@ -193,6 +205,7 @@ class CueEngine implements Engine {
   private lastGoAt: number | null = null
   private changedFlag = false
   private outbox: MediaCommand[] = []
+  private midiOutbox: MidiCommand[] = []
   private panicPending = false
   private flushing = false
   /**
@@ -208,6 +221,12 @@ class CueEngine implements Engine {
   /** Started lights by fixture they still drive; `replaceable` is those of them that give way to a newer cue. */
   private readonly owners: Index<string> = new Map()
   private readonly replaceable: Index<string> = new Map()
+  /** Started MIDI cues with release `replaced`, by slot (output port and channel, 4.5). */
+  private readonly replaceableMidi: Index<string> = new Map()
+  /** Held MIDI notes by (port, channel, note): the note's off goes out when the last of them ends. */
+  private readonly heldNotes: Index<string> = new Map()
+  /** MIDI instances that have started, newest last, so a failure reported after they finished still names its cue. */
+  private readonly recentMidi = new Map<string, Pick<EngineError, 'cueId' | 'sceneId' | 'name'>>()
   /** Set while runUntil is working through what is due. */
   private queue: DueQueue | null = null
 
@@ -329,6 +348,8 @@ class CueEngine implements Engine {
       const all = this.snapshot()
       for (const a of all) a.suppressFollowers = true
       for (const a of all) if (a.startAt === null) this.done(a, t, { sendStop: false })
+      // MIDI has no fades: a held note is turned off now, not at the end of the panic fade.
+      for (const a of all) if (a.cue.type === 'midi' && this.instances.has(a.id)) this.done(a, t, { sendStop: true })
       const live = all.filter((a) => this.instances.has(a.id))
       // Pass 1: every hold (and pending handoff) becomes the panic fade from where it is, so no
       // later step in this pass can turn a held fixture into a cut.
@@ -364,8 +385,10 @@ class CueEngine implements Engine {
   panic(): void {
     this.command(() => {
       for (const a of this.instances.values()) a.suppressFollowers = true
+      // Every held note is turned off, oldest first, before anything else goes.
+      for (const a of this.snapshot()) this.releaseNote(a)
       this.instances.clear()
-      for (const index of [this.byCue, this.sceneChange, this.cueStart, this.replacedMedia.audio, this.replacedMedia.video, this.owners, this.replaceable]) index.clear()
+      for (const index of [this.byCue, this.sceneChange, this.cueStart, this.replacedMedia.audio, this.replacedMedia.video, this.owners, this.replaceable, this.replaceableMidi, this.heldNotes]) index.clear()
       this.outbox.push({ kind: 'stop-all' })
       this.panicPending = true
       this.changed()
@@ -421,6 +444,7 @@ class CueEngine implements Engine {
     this.command((t) => {
       const a = this.instances.get(e.instanceId)
       if (!a) return // stale: the instance already finished
+      if (a.cue.type === 'midi') return // no player ever plays a MIDI cue
       switch (e.kind) {
         case 'started':
           if (endsWithItsPicture(a.cue)) this.scheduleFromFirstFrame(a, t, e.durationMs, e.positionMs ?? null)
@@ -430,7 +454,7 @@ class CueEngine implements Engine {
           if (a.cue.type === 'video' && a.cue.holdLastFrame) return
           // A layer-0 video being handed over leaves only through `stopped`, the safety stop or a fade-out.
           if (a.parts.has(WHOLE)) return
-          if (a.cue.type !== 'light' && a.cue.media?.kind === 'image') return
+          if (isMedia(a.cue) && a.cue.media?.kind === 'image') return
           this.done(a, t, { sendStop: false })
           return
         case 'stopped':
@@ -446,6 +470,28 @@ class CueEngine implements Engine {
           this.changed()
           return
       }
+    })
+  }
+
+  midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void {
+    this.command((t) => {
+      const a = this.instances.get(instanceId)
+      if (a !== undefined) {
+        if (a.cue.type !== 'midi') return
+        if (severity === 'error') this.fail(a, message, t)
+        else {
+          this.report(a, message, t, true)
+          this.log('warn', `cue "${a.cue.name}" (${a.cue.id}): ${message}`)
+          this.changed()
+        }
+        return
+      }
+      const info = this.recentMidi.get(instanceId)
+      if (info === undefined || this.errors.some((e) => e.instanceId === instanceId && e.message === message)) return
+      this.errors.push({ instanceId, ...info, message, atMs: t, ...(severity === 'warning' ? { warning: true } : {}) })
+      if (this.errors.length > MAX_ERRORS) this.errors = this.errors.slice(-MAX_ERRORS)
+      this.log('warn', `cue "${info.name}" (${info.cueId}): ${message}`)
+      this.changed()
     })
   }
 
@@ -475,10 +521,13 @@ class CueEngine implements Engine {
     this.flushing = true
     try {
       for (let guard = 0; guard < 1_000; guard++) {
-        if (this.outbox.length === 0 && !this.changedFlag && !this.panicPending) break
+        if (this.outbox.length === 0 && this.midiOutbox.length === 0 && !this.changedFlag && !this.panicPending) break
         const cmds = this.outbox
         this.outbox = []
         for (const cmd of cmds) this.safeCall('onMediaCommand', () => this.opts.onMediaCommand?.(cmd))
+        const midi = this.midiOutbox
+        this.midiOutbox = []
+        for (const cmd of midi) this.safeCall('onMidiCommand', () => this.opts.onMidiCommand?.(cmd))
         if (this.panicPending) {
           this.panicPending = false
           this.safeCall('onPanic', () => this.opts.onPanic?.())
@@ -662,6 +711,8 @@ class CueEngine implements Engine {
           lateByMs: 0,
           awaitsFirstFrame: false,
           exitSent: false,
+          midiPort: null,
+          noteKey: null,
         }
         this.instances.set(inst.id, inst)
         indexAdd(this.byCue, cue.id, inst)
@@ -825,6 +876,10 @@ class CueEngine implements Engine {
   private start(i: Instance, t: number): void {
     i.startAt = t
     const cue = i.cue
+    if (cue.type === 'midi') {
+      this.startMidi(i, cue, t)
+      return
+    }
     if (isMedia(cue) && cue.media === null) {
       this.fail(i, 'No media file', t)
       return
@@ -843,7 +898,7 @@ class CueEngine implements Engine {
         if (givesWay) indexAdd(this.replaceable, f, i)
       }
       this.takeOverLights(i, t)
-    } else if (givesWay) {
+    } else if (givesWay && isMedia(i.cue)) {
       indexAdd(this.replacedMedia[i.cue.type], i.launchId, i)
     }
 
@@ -875,12 +930,62 @@ class CueEngine implements Engine {
   }
 
   /**
+   * A MIDI cue starts (4.7): it ends whatever it replaces in its slot first (so an old note's off
+   * goes out before the new message), then sends its message. A note with `offAtEnd` stays live
+   * until something ends it; anything else is one message and finishes at once, unless it has a
+   * duration of its own. MIDI has no fades.
+   */
+  private startMidi(i: Instance, cue: Readonly<MidiCue>, t: number): void {
+    const port = midiPortOf(cue, this.show.settings)
+    if (port === null) {
+      this.fail(i, 'No MIDI output chosen', t)
+      return
+    }
+    i.midiPort = port
+    this.recentMidi.set(i.id, { cueId: cue.id, sceneId: i.sceneId, name: cue.name })
+    // The oldest finished one goes; a cue still live keeps its entry however long it is held.
+    if (this.recentMidi.size > MAX_RECENT_MIDI) {
+      for (const id of this.recentMidi.keys()) {
+        if (this.instances.has(id)) continue
+        this.recentMidi.delete(id)
+        break
+      }
+    }
+    this.plan(i, naturalLiveMs(cue), true)
+    this.changed()
+    this.applyStartReleases(i, t)
+    if (!this.instances.has(i.id)) return
+    const bytes = midiBytes(cue.message)
+    if (bytes !== null) this.midiOutbox.push({ kind: 'send', instanceId: i.id, port, bytes })
+    if (holdsNote(cue) && cue.message.kind === 'note') {
+      i.noteKey = midiNoteKey(port, cue.message)
+      indexAdd(this.heldNotes, i.noteKey, i)
+    }
+    if (cue.release.on === 'replaced') indexAdd(this.replaceableMidi, midiSlot(port, cue.message.channel), i)
+    this.reachFull(i, t)
+    if (i.endAt !== null && i.endAt <= t) this.done(i, t, { sendStop: true })
+  }
+
+  /** The instance's held note, if any, is no longer held by it: the off goes out when nobody else holds that note. */
+  private releaseNote(a: Instance): void {
+    const key = a.noteKey
+    if (key === null) return
+    a.noteKey = null
+    indexDrop(this.heldNotes, key, a)
+    if (this.heldNotes.has(key) || a.cue.type !== 'midi' || a.midiPort === null) return
+    const bytes = midiBytes(a.cue.message, true)
+    if (bytes !== null) this.midiOutbox.push({ kind: 'send', instanceId: a.id, port: a.midiPort, bytes })
+  }
+
+  /**
    * Fit the fades to a live time (4.3), scaling fades that do not fit, and (with `schedule`) set the
    * natural fade-out and end on the show clock from the cue's start.
    */
   private plan(i: Instance, live: number | null, schedule: boolean): void {
-    let fi = i.cue.timing.fadeInMs
-    let fo = i.cue.timing.fadeOutMs
+    // MIDI has no fades (4.7): whatever the cue's timing says, it starts and ends at once.
+    const midi = i.cue.type === 'midi'
+    let fi = midi ? 0 : i.cue.timing.fadeInMs
+    let fo = midi ? 0 : i.cue.timing.fadeOutMs
     if (live !== null && fi + fo > live) {
       const k = fi + fo > 0 ? live / (fi + fo) : 0
       fi *= k
@@ -957,6 +1062,9 @@ class CueEngine implements Engine {
     if (b.cue.type === 'video' || (b.cue.type === 'audio' && b.cue.release.on === 'replaced')) {
       for (const [launchId, set] of this.replacedMedia[b.cue.type]) if (launchId !== b.launchId) for (const a of set) out.push(a)
     }
+    if (b.cue.type === 'midi' && b.midiPort !== null) {
+      for (const a of this.replaceableMidi.get(midiSlot(b.midiPort, b.cue.message.channel)) ?? []) if (a.launchId !== b.launchId) out.push(a)
+    }
     return out.sort((x, y) => x.seq - y.seq)
   }
 
@@ -966,7 +1074,9 @@ class CueEngine implements Engine {
     if (r.on === 'scene-change') indexDrop(this.sceneChange, a.sceneId, a)
     else if (r.on === 'cue-start') indexDrop(this.cueStart, r.cueId, a)
     else if (r.on !== 'replaced') return
-    else if (a.cue.type !== 'light') indexDrop(this.replacedMedia[a.cue.type], a.launchId, a)
+    else if (a.cue.type === 'midi') {
+      if (a.midiPort !== null) indexDrop(this.replaceableMidi, midiSlot(a.midiPort, a.cue.message.channel), a)
+    } else if (a.cue.type !== 'light') indexDrop(this.replacedMedia[a.cue.type], a.launchId, a)
     else for (const f of a.owned) indexDrop(this.replaceable, f, a)
   }
 
@@ -991,6 +1101,11 @@ class CueEngine implements Engine {
     const bc = b.cue
     // Media launched together (one GO or fire() and its followers) never replace each other.
     if (a.launchId === b.launchId) return
+    if (ac.type === 'midi' && bc.type === 'midi') {
+      // Same slot (releasedBy only offers those): A ends now, so its note's off goes out before B's message.
+      if (a.midiPort === b.midiPort && ac.message.channel === bc.message.channel) this.done(a, t, { sendStop: true })
+      return
+    }
     if (ac.type === 'audio' && bc.type === 'audio') {
       if (bc.release.on === 'replaced') this.beginFadeOut(a, t, ac.timing.fadeOutMs, ac.timing.fadeOutCurve)
       return
@@ -1096,6 +1211,11 @@ class CueEngine implements Engine {
 
   /** The instance leaves: its own envelope fades and its held keys fade from where they are held. */
   private beginFadeOut(a: Instance, t: number, ms: number, curve: Curve): void {
+    if (a.cue.type === 'midi') {
+      // No fades for MIDI: any release ends it now (and turns its note off).
+      this.done(a, t, { sendStop: true })
+      return
+    }
     let touched = false
     for (const [k, p] of a.parts) {
       if (p.mode !== 'hold' && p.mode !== 'handoff') continue
@@ -1213,6 +1333,7 @@ class CueEngine implements Engine {
     indexDrop(this.byCue, a.cue.id, a)
     this.unindexRelease(a)
     for (const f of a.owned) indexDrop(this.owners, f, a)
+    this.releaseNote(a)
     if (opts.sendStop && a.playSent && !a.exitSent) {
       this.outbox.push({ kind: 'stop', instanceId: a.id })
       a.exitSent = true

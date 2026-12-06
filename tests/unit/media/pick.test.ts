@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { handleMediaRequest, MediaRegistry, SERVABLE_EXTENSIONS } from '../../../src/main/mediaProtocol'
-import { allowDevice, allowPermission } from '../../../src/main/media/permissions'
+import { allowDevice, allowPermission, MIDI_HOST_ROLE } from '../../../src/main/media/permissions'
+import { AUDIO_KEY } from '../../../src/main/media/router'
 import { filtersFor, pickMedia, reprobeMedia, type PickDeps, type ReprobeDeps } from '../../../src/main/media/pick'
 import { placeOutput, samePlacement } from '../../../src/main/media/placement'
 import type { MediaKind } from '../../../src/shared/schema'
@@ -135,11 +136,22 @@ describe('temporary media URLs (probing a file outside the show)', () => {
 })
 
 describe('permissions', () => {
-  const q = (permission: string, kind: 'request' | 'check', mediaTypes: string[] = [], fromOurWindow = true, mainFrame = true) =>
-    allowPermission({ permission, kind, mediaTypes, fromOurWindow, mainFrame })
+  const q = (permission: string, kind: 'request' | 'check', mediaTypes: string[] = [], fromOurWindow = true, mainFrame = true, role: string | null = 'control') =>
+    allowPermission({ permission, kind, mediaTypes, fromOurWindow, mainFrame, role: fromOurWindow ? role : null })
 
-  it('our windows may select speakers and read audio device labels; nothing else, and nobody else', () => {
+  it('our windows may select speakers, read audio device labels and use MIDI without SysEx; nothing else, and nobody else', () => {
     expect(q('speaker-selection', 'request')).toBe(true)
+    // Web MIDI: only the audio window's main frame. Electron 45 asks `midiSysex` for { sysex: false },
+    // so both names are granted there; SysEx itself is kept out by the host and main (src/shared/midi.ts).
+    for (const p of ['midi', 'midiSysex']) {
+      for (const kind of ['request', 'check'] as const) {
+        expect(q(p, kind, [], true, true, 'audio')).toBe(true)
+        expect(q(p, kind, [], true, true, 'control')).toBe(false)
+        expect(q(p, kind, [], true, true, 'output:o1')).toBe(false)
+        expect(q(p, kind, [], true, false, 'audio')).toBe(false) // a subframe of the audio window
+        expect(q(p, kind, [], false, true, null)).toBe(false)
+      }
+    }
     expect(q('media', 'check', ['audio'])).toBe(true)
     expect(q('media', 'check', ['video'])).toBe(false)
     expect(q('media', 'request', ['audio'])).toBe(false) // never capture
@@ -148,13 +160,17 @@ describe('permissions', () => {
     expect(allowDevice()).toBe(false)
   })
 
+  it('Web MIDI is granted to the window that hosts it: the audio window', () => {
+    expect(MIDI_HOST_ROLE).toBe(AUDIO_KEY)
+  })
+
   it('item 10: only the main frame of our window, never a subframe', () => {
     expect(q('speaker-selection', 'request', [], true, false)).toBe(false)
     expect(q('media', 'check', ['audio'], true, false)).toBe(false)
   })
 
   it('item 10: the operator UI gets no clipboard, notification or fullscreen permission (default deny)', () => {
-    for (const p of ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen', 'geolocation', 'display-capture', 'midi', 'openExternal', 'hid', 'serial', 'usb', 'unknown']) {
+    for (const p of ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen', 'geolocation', 'display-capture', 'midi', 'midiSysex', 'openExternal', 'hid', 'serial', 'usb', 'unknown']) {
       expect(q(p, 'request')).toBe(false)
       expect(q(p, 'check')).toBe(false)
     }

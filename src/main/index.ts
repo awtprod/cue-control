@@ -3,7 +3,7 @@
 import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { app, dialog, Menu, protocol, screen, type BrowserWindow } from 'electron'
-import type { EngineStatus, MediaCommand } from '../shared/engine'
+import type { EngineStatus, MediaCommand, MidiCommand } from '../shared/engine'
 import type { ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
 import { absoluteShowPath, isRemotePath, isShowFileName, showPathFromArgs } from './args'
@@ -13,6 +13,7 @@ import { createTypedIpc } from './ipc'
 import { preReady as lightingPreReady, register as registerLighting } from './lighting'
 import { createLogger } from './logger'
 import { register as registerMedia } from './media'
+import { register as registerMidi } from './midi'
 import { register as registerScript } from './script'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
@@ -64,6 +65,7 @@ async function main(): Promise<void> {
   const mediaCommands = new Emitter<[MediaCommand]>(log.child('media-bus'))
   const statusEvents = new Emitter<[EngineStatus]>(log.child('status-bus'))
   const panicEvents = new Emitter<[]>(log.child('panic-bus'))
+  const midiEvents = new Emitter<[MidiCommand]>(log.child('midi-bus'))
   const engineLog = log.child('engine')
 
   let statusQueued = false
@@ -81,6 +83,7 @@ async function main(): Promise<void> {
       })
     },
     onPanic: () => panicEvents.emit(),
+    onMidiCommand: (cmd) => midiEvents.emit(cmd),
     log: (level, message) => engineLog[level](message),
   })
 
@@ -122,6 +125,7 @@ async function main(): Promise<void> {
     engineEvents: {
       onStatus: (l) => statusEvents.on(l),
       onPanic: (l) => panicEvents.on(l),
+      onMidi: (l) => midiEvents.on(l),
     },
     mediaPaths: {
       resolve: resolveTrustedMedia,
@@ -305,6 +309,7 @@ async function main(): Promise<void> {
   const slices: Array<[string, SliceRegister]> = [
     ['lighting', registerLighting],
     ['media', registerMedia],
+    ['midi', registerMidi],
     ['script', registerScript],
   ]
   for (const [name, register] of slices) {

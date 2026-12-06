@@ -5,6 +5,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { FireButton } from './FireButton'
 import { Section } from './Section'
+import { holdsNote } from '../../../shared/midi'
 import type { Cue, CueRelease, CueTiming, CueTrigger, Scene, Show } from '../../../shared/schema'
 import { cueLabel, describeEnding, describeStart, releaseOptions, TRIGGER_OPTIONS, TYPE_LABEL, type ReleaseKind } from '../model/describe'
 import * as E from '../model/edits'
@@ -18,6 +19,7 @@ import { DraftInput, Select, TimeField, Toggle } from './fields'
 import { TypeIcon } from './icons'
 import { LookEditor } from './LookEditor'
 import { AudioFields, VideoFields } from './MediaFields'
+import { MidiFields } from './MidiFields'
 import { SCENE_COLORS } from './SceneSidebar'
 
 function ColorSwatches({ value, onChange, label }: { value: string | null; onChange: (v: string | null) => void; label: string }) {
@@ -71,7 +73,11 @@ function LengthControl({ cue, onTiming }: { cue: Cue; onTiming: (p: Partial<CueT
   const naturalText =
     cue.type === 'light'
       ? 'Until it is ended'
-      : cue.media === null
+      : cue.type === 'midi'
+        ? holdsNote(cue)
+          ? 'Until it is ended'
+          : 'Sends once and finishes'
+        : cue.media === null
         ? 'Length of the file'
         : natural === null
           ? cue.media.kind === 'image'
@@ -141,8 +147,8 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
         <DraftInput className="insp-name" ariaLabel="Cue name" testId="cue-name-input" value={cue.name} placeholder="Name" onCommit={(name) => change((q) => (q.name === name ? q : { ...q, name }))} />
       </div>
       <div className="insp-actions">
-        <FireButton cueId={cue.id} className="primary-soft" testId="inspector-fire" title="Fire this cue alone, once">
-          {cue.type === 'light' ? 'Try it' : 'Fire alone'}
+        <FireButton cueId={cue.id} className="primary-soft" testId="inspector-fire" title="Fire this cue and its followers once">
+          {cue.type === 'light' ? 'Fire look + followers' : 'Fire + followers'}
         </FireButton>
         <button type="button" onClick={() => void c.setStandby(cue.id)} data-testid="inspector-standby">
           Set standby here
@@ -174,8 +180,17 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
       </Section>
 
       <Section title="Its life" className="life" testId="life-section">
-        <EnvelopeEditor cue={cue} onTiming={onTiming} />
-        <TimingFields cue={cue} onTiming={onTiming} />
+        {cue.type === 'midi' ? (
+          // MIDI has no fades (DESIGN.md 4.7): only the pre-wait and how long it lives.
+          <div className="timing-grid">
+            <TimeField label="Pre-wait" valueMs={cue.timing.preWaitMs} onCommit={(ms) => onTiming({ preWaitMs: ms ?? 0 })} testId="timing-prewait" />
+          </div>
+        ) : (
+          <>
+            <EnvelopeEditor cue={cue} onTiming={onTiming} />
+            <TimingFields cue={cue} onTiming={onTiming} />
+          </>
+        )}
         <LengthControl cue={cue} onTiming={onTiming} />
       </Section>
 
@@ -189,6 +204,7 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
       {cue.type === 'audio' && <AudioFields cue={cue} />}
       {cue.type === 'video' && <VideoFields cue={cue} />}
       {cue.type === 'light' && <LookEditor cue={cue} />}
+      {cue.type === 'midi' && <MidiFields cue={cue} />}
 
       <ScriptSection cue={cue} />
 
@@ -367,7 +383,7 @@ function SceneInspector({ scene }: { scene: Scene }) {
       <Section title="Tips">
         <ul className="tips">
           <li>Click a cue to edit it; Shift or Ctrl-click to select several and change their timing together.</li>
-          <li>The ▷ at the left of a row sets standby there. Double-click a row to fire that cue alone.</li>
+          <li>The ▷ at the left of a row sets standby there. Use the Fire button to run that cue and its followers.</li>
           <li>Drag rows to reorder them, or onto a scene on the left to move them there.</li>
         </ul>
       </Section>

@@ -13,8 +13,8 @@
 // reset the working copy, while New / Open (a different document) must reset it and its history.
 
 import type { ReplaceResult, ShowChangeCause, ShowState } from '../../../shared/ipc'
-import { findProblems, type ShowProblem } from '../../../shared/problems'
-import type { Show } from '../../../shared/schema'
+import { findProblems, type ProblemContext, type ShowProblem } from '../../../shared/problems'
+import { isMediaCue, type Show } from '../../../shared/schema'
 import { remapMediaPaths } from '../model/edits'
 import { canRedo, canUndo, commit, createHistory, mapHistory, redo, undo, type History } from '../model/history'
 import { createStore, type Store } from './store'
@@ -83,6 +83,8 @@ export class ShowSession {
   private rebasing: MediaRebase | null = null
   private problemsFor: Show
   private problems: ShowProblem[]
+  /** What the problems check knows beyond the show (the MIDI ports connected now). */
+  private problemContext: ProblemContext = {}
   private resets = 0
   private sendSeq = 0
   private answeredSeq = 0
@@ -103,6 +105,16 @@ export class ShowSession {
     this.problems = initial.problems
     const history = createHistory(initial.show)
     this.store = createStore<SessionState>(this.derive(history, { filePath: initial.filePath, mainDirty: initial.dirty, syncError: null }))
+  }
+
+  /** The problems check learns something beyond the show (MIDI ports came or went): check again. */
+  setProblemContext(context: ProblemContext): void {
+    if (JSON.stringify(context) === JSON.stringify(this.problemContext)) return
+    this.problemContext = context
+    const s = this.store.get()
+    this.problemsFor = s.show
+    this.problems = findProblems(s.show, context)
+    this.store.set({ ...s, problems: this.problems })
   }
 
   /** Bumped every time the working copy is replaced by main's (New, Open, external change). */
@@ -282,7 +294,7 @@ export class ShowSession {
     const collect = (h: History<Show>) => {
       const paths = new Set<string>()
       for (const v of [...h.past, h.present, ...h.future]) {
-        for (const sc of v.scenes) for (const c of sc.cues) if (c.type !== 'light' && c.media) paths.add(c.media.path)
+        for (const sc of v.scenes) for (const c of sc.cues) if (isMediaCue(c) && c.media) paths.add(c.media.path)
         if (v.script !== null) paths.add(v.script.path)
       }
       return paths
@@ -335,7 +347,8 @@ export class ShowSession {
     this.needsReapply = false
     this.acked = state.show
     this.problemsFor = state.show
-    this.problems = state.problems
+    // Main's copy knows nothing of the MIDI ports connected here: check again when we do.
+    this.problems = this.problemContext.midiOutputs != null ? findProblems(state.show, this.problemContext) : state.problems
     this.store.set(this.derive(createHistory(state.show), { filePath: state.filePath, mainDirty: state.dirty, syncError: null }))
   }
 
@@ -420,7 +433,7 @@ export class ShowSession {
     const rebaseError = this.rebasing?.error ?? null
     if (show !== this.problemsFor) {
       this.problemsFor = show
-      this.problems = findProblems(show)
+      this.problems = findProblems(show, this.problemContext)
     }
     return {
       history,

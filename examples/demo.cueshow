@@ -6,7 +6,8 @@
     "goDebounceMs": 250,
     "panicFadeMs": 1500,
     "audioOutputDeviceId": null,
-    "autoAdvanceScenes": true
+    "autoAdvanceScenes": true,
+    "midiOutputName": null
   },
   "videoOutputs": [
     {

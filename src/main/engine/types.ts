@@ -1,7 +1,7 @@
-import type { EngineStatus, FixtureState, MediaCommand, MediaEvent } from '../../shared/engine'
+import type { EngineStatus, FixtureState, MediaCommand, MediaEvent, MidiCommand } from '../../shared/engine'
 import type { Cue, Show } from '../../shared/schema'
 
-export type { EngineStatus, FixtureState, MediaCommand, MediaEvent }
+export type { EngineStatus, FixtureState, MediaCommand, MediaEvent, MidiCommand }
 
 /** DESIGN.md section 5. */
 export interface Engine {
@@ -30,6 +30,13 @@ export interface Engine {
   lightFrame(nowMs: number): Map<string, FixtureState>
   status(): EngineStatus
   handleMediaEvent(e: MediaEvent): void
+  /**
+   * A MIDI cue instance's message did not (or may not) reach its port (4.7). 'error' on a live
+   * instance fails it (reported and finished at once, like a media error); on one that has already
+   * finished (a one-shot, or a note whose off was not delivered) it is reported in `errors`.
+   * 'warning' is reported without stopping anything. Unknown instances are ignored.
+   */
+  midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void
   /** Frozen copies of the cues of every live instance (for the media protocol allowlist). */
   activeCues(): readonly Cue[]
 }
@@ -41,6 +48,11 @@ export interface EngineOptions {
   clock: () => number
   /** Media commands, delivered after the engine state is settled (never re-entrantly mid-update). */
   onMediaCommand?: (cmd: MediaCommand) => void
+  /**
+   * MIDI messages (4.7), delivered after the engine state is settled, in the order they were made.
+   * Note-offs of everything still held go out on stop, stopAll, panic and replacement.
+   */
+  onMidiCommand?: (cmd: MidiCommand) => void
   /** Called once after any call that changed instances, states, playhead, master or blackout. */
   onChange?: () => void
   /** Called after panic(), so the lighting loop can send a blackout frame at once. */

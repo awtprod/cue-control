@@ -2,13 +2,14 @@
 // (GO, the standby step spelled out, fade all, panic, light master, blackout).
 
 import { useMemo } from 'react'
-import type { Cue } from '../../../shared/schema'
+import { isMediaCue, type Cue } from '../../../shared/schema'
 import { cueLabel, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatPercent } from '../model/format'
 import { firstEnabledStepIndex, goPlan, nextGoReleaseLabels } from '../model/steps'
 import { shallowArrayEqual } from '../state/store'
 import { useController, useScript, useSession, useStatus, useUi } from '../state/hooks'
 import { TypeIcon, UndoIcon } from './icons'
+import { MidiIndicator } from './MidiFields'
 
 const mod = window.cue.platform === 'darwin' ? '⌘' : 'Ctrl+'
 
@@ -59,6 +60,7 @@ export function FileBar() {
         </button>
       </div>
       <div className="tool-actions">
+        <MidiIndicator />
         <button type="button" aria-pressed={scriptOpen} className={scriptOpen ? 'on' : ''} onClick={() => c.scripts.toggleOpen()} data-testid="toggle-script" title="Show the script beside the cue list">
           Script
         </button>
@@ -116,7 +118,7 @@ export function TransportBar() {
   const plan = useMemo(() => goPlan(show, playhead, releaseLabels), [show, playhead, releaseLabels])
   const step = plan.target
   const missingMedia = useUi((u) => u.missingMedia)
-  const missingInStep = (step?.cues ?? []).filter((q) => q.enabled && q.type !== 'light' && Object.hasOwn(missingMedia, q.id))
+  const missingInStep = (step?.cues ?? []).filter((q) => q.enabled && isMediaCue(q) && Object.hasOwn(missingMedia, q.id))
   const scene = show.scenes.find((s) => s.id === playhead?.sceneId)
   const sceneName = scene?.name ?? ''
   const lead = step?.cues[0]

@@ -14,7 +14,7 @@
 
 import type { MediaCommand, MediaEvent } from '../../shared/engine'
 import type { MediaProbeRequest, PreloadItem, RendererMediaCommand, SendRequest } from '../../shared/ipc'
-import type { AudioCue, Cue, MediaKind, MediaRef, Show, VideoCue, VideoOutput } from '../../shared/schema'
+import { isMediaCue, type AudioCue, type Cue, type MediaKind, type MediaRef, type Show, type VideoCue, type VideoOutput } from '../../shared/schema'
 import type { Logger } from '../context'
 import { placeOutput, samePlacement, type DisplayGeometry, type Placement } from './placement'
 import { ProbeQueue, type ProbeResult } from './probeQueue'
@@ -312,7 +312,7 @@ export class MediaRouter {
     const perKey = new Map<string, PreloadItem[]>()
     for (const id of cueIds) {
       const cue = byId.get(id)
-      if (!cue || cue.type === 'light' || cue.media === null) continue
+      if (!cue || !isMediaCue(cue) || cue.media === null) continue
       const url = this.deps.urlFor(cue.media)
       if (url === null) continue
       const key = cue.type === 'audio' ? AUDIO_KEY : outputKey(cue.outputId)

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { createEngine } from '../../../src/main/engine'
 import { parseShowJson, serializeShow } from '../../../src/shared/load'
 import { findProblems } from '../../../src/shared/problems'
+import { isMediaCue } from '../../../src/shared/schema'
 
 const file = join(__dirname, '../../../examples/demo.cueshow')
 
@@ -23,7 +24,7 @@ describe('examples/demo.cueshow', () => {
     expect(new Set(cues.map((c) => c.start.trigger))).toEqual(new Set(['go', 'with-previous', 'after-previous']))
     let total = 0
     for (const c of cues) {
-      if (c.type === 'light' || c.media === null) continue
+      if (!isMediaCue(c) || c.media === null) continue
       const p = join(file, '..', c.media.path)
       expect(existsSync(p), p).toBe(true)
       total += statSync(p).size

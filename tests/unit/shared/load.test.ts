@@ -70,7 +70,7 @@ describe('show model and load-time normalisation (section 3)', () => {
 
   it('fills defaults for fields a hand-written file may omit', () => {
     const show = parseShow({ version: 1, id: 'x' })
-    expect(show.settings).toEqual({ goDebounceMs: 250, panicFadeMs: 1_500, audioOutputDeviceId: null, autoAdvanceScenes: true })
+    expect(show.settings).toEqual({ goDebounceMs: 250, panicFadeMs: 1_500, audioOutputDeviceId: null, autoAdvanceScenes: true, midiOutputName: null })
     expect(show.scenes).toEqual([])
   })
 
