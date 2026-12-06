@@ -22,10 +22,14 @@ concurrency:
   cancel-in-progress: ${{ github.event.action != 'edited' || github.event.changes.base != null }}
 
 jobs:
+  # Reviews only pull requests whose branch lives in this repository, i.e. opened by someone with
+  # push access. Pull requests from forks skip every job, so they never reach the self-hosted runner
+  # or spend review tokens. A manual run (workflow_dispatch) already needs write access.
   plan:
     if: >-
       github.actor != 'dependabot[bot]' &&
       (github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false) &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event.action != 'edited' || github.event.changes.base != null)
     runs-on: [self-hosted, prism-review]
     timeout-minutes: 10
@@ -160,6 +164,7 @@ jobs:
       !cancelled() &&
       github.actor != 'dependabot[bot]' &&
       (github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false) &&
+      (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (needs.plan.result != 'success' || needs.plan.outputs.should-run == 'true')
     runs-on: [self-hosted, prism-review]
     timeout-minutes: 10
