@@ -30,6 +30,13 @@ export interface Engine {
   lightFrame(nowMs: number): Map<string, FixtureState>
   status(): EngineStatus
   handleMediaEvent(e: MediaEvent): void
+  /**
+   * A MIDI cue instance's message did not (or may not) reach its port (4.7). 'error' on a live
+   * instance fails it (reported and finished at once, like a media error); on one that has already
+   * finished (a one-shot, or a note whose off was not delivered) it is reported in `errors`.
+   * 'warning' is reported without stopping anything. Unknown instances are ignored.
+   */
+  midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void
   /** Frozen copies of the cues of every live instance (for the media protocol allowlist). */
   activeCues(): readonly Cue[]
 }

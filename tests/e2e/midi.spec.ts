@@ -16,6 +16,8 @@ declare global {
     readonly cue: CueApi
     __midiSent?: number[][]
     __midiOptions?: unknown
+    /** Fake ports: pull one out (statechange), put it back. */
+    __midiPlug?: (name: string, connected: boolean) => void
   }
 }
 
@@ -111,6 +113,7 @@ async function fakeMidi(audio: Page, names: string[]): Promise<void> {
         state: 'connected',
         connection: 'closed',
         send(bytes: number[]) {
+          if (this.state !== 'connected') throw new DOMException('Port is disconnected', 'InvalidStateError')
           sent.push([...bytes])
           // Also on the console: a quit's last messages are read from there after the page is gone.
           console.log(`MIDI-SENT ${name} ${[...bytes].join(',')}`)
@@ -122,7 +125,18 @@ async function fakeMidi(audio: Page, names: string[]): Promise<void> {
       }
       outputs.set(port.id, port)
     })
-    const access = { inputs: new Map(), outputs, sysexEnabled: false, addEventListener: () => undefined, removeEventListener: () => undefined }
+    const listeners = new Set<(e: Event) => void>()
+    const access = {
+      inputs: new Map(),
+      outputs,
+      sysexEnabled: false,
+      addEventListener: (_type: string, l: (e: Event) => void) => listeners.add(l),
+      removeEventListener: (_type: string, l: (e: Event) => void) => listeners.delete(l),
+    }
+    window.__midiPlug = (name, connected) => {
+      for (const p of outputs.values() as Iterable<{ name: string; state: string }>) if (p.name === name) p.state = connected ? 'connected' : 'disconnected'
+      for (const l of listeners) l(new Event('statechange'))
+    }
     Object.defineProperty(navigator, 'requestMIDIAccess', {
       configurable: true,
       value: (options: unknown) => {
@@ -211,15 +225,7 @@ test('the Inspector\'s Send and Send off send the message without firing the cue
 
   // A port that is not connected is refused with a message, and nothing is sent.
   await control.getByTestId('midi-cue-output').selectOption('Other Port')
-  // Unplug the fake "Other Port" (the fake MIDIAccess hands out the same port objects every time).
-  await audio.evaluate(() =>
-    navigator.requestMIDIAccess().then((access) =>
-      access.outputs.forEach((o) => {
-        if (o.name === 'Other Port') Object.defineProperty(o, 'state', { value: 'disconnected' })
-      }),
-    ),
-  )
-  await control.evaluate(() => window.cue.invoke('midi.refresh'))
+  await audio.evaluate(() => window.__midiPlug?.('Other Port', false))
   await expect(control.getByTestId('midi-cue-status')).toHaveAttribute('data-state', 'missing')
   await expect(control.getByTestId('inspector-problems')).toContainText('MIDI output "Other Port" is not connected.')
   await control.getByTestId('midi-send').click()
@@ -241,19 +247,37 @@ test('quitting turns off a note that is still on', async () => {
   expect(lines).toContain(`MIDI-SENT ${PORT} 144,11,0`)
 })
 
-test('Web MIDI without SysEx is allowed to our windows; SysEx never is', async () => {
-  const { audio } = await launch()
-  const [midi, sysex] = await audio.evaluate(async () => [
-    (await navigator.permissions.query({ name: 'midi' })).state,
-    (await navigator.permissions.query({ name: 'midi', sysex: true } as unknown as PermissionDescriptor)).state,
-  ])
-  expect(midi).toBe('granted')
-  expect(sysex).not.toBe('granted')
-  const sysexRequest = await audio.evaluate(() => navigator.requestMIDIAccess({ sysex: true }).then(
-    () => 'granted',
-    (err: unknown) => (err instanceof Error ? err.name : String(err)),
-  ))
-  expect(sysexRequest).not.toBe('granted')
+/** A real (unfaked) Web MIDI request in `page`: how it settled. */
+function realMidiRequest(page: Page) {
+  return page.evaluate(() =>
+    navigator.requestMIDIAccess({ sysex: false }).then(
+      (access) => ({ ok: true as const, sysexEnabled: access.sysexEnabled, name: '', message: '' }),
+      (err: unknown) => ({ ok: false as const, sysexEnabled: null, name: err instanceof Error ? err.name : String(err), message: err instanceof Error ? err.message : '' }),
+    ),
+  )
+}
+
+test('a real Web MIDI request without SysEx passes the permission policy in the audio window', async () => {
+  const { control, audio } = await launch()
+  // No fake here. With no MIDI ports (CI), the platform may still refuse with InvalidStateError
+  // ("Platform dependent initialization failed"): that is past the permission check, which is what
+  // this proves. A permission refusal is NotAllowedError ("Permission to use Web MIDI API was not granted").
+  const result = await realMidiRequest(audio)
+  test.info().annotations.push({ type: 'web-midi', description: JSON.stringify(result) })
+  expect(result.name).not.toBe('NotAllowedError')
+  expect(result.message).not.toMatch(/not granted/i)
+  if (result.ok) expect(result.sysexEnabled).toBe(false)
+  // The host's own request at start went the same way.
+  await expect.poll(async () => (await midiStatus(control)).host, { timeout: 15_000 }).not.toBe('starting')
+  expect((await midiStatus(control)).error ?? '').not.toMatch(/not granted/i)
+})
+
+test('only the audio window may use Web MIDI: the control window is refused', async () => {
+  const { control } = await launch()
+  const result = await realMidiRequest(control)
+  expect(result.ok).toBe(false)
+  expect(result.name).toBe('NotAllowedError')
+  expect(await control.evaluate(async () => (await navigator.permissions.query({ name: 'midi' })).state)).not.toBe('granted')
 })
 
 test('a MIDI cue is added from the toolbar and with Ctrl+4, and edited in the Inspector', async () => {
@@ -285,3 +309,38 @@ test('a MIDI cue is added from the toolbar and with Ctrl+4, and edited in the In
   await expect(control.locator('[data-testid="cue-row"]').nth(1).locator('.ti-midi')).toHaveCount(1)
   await control.evaluate(() => window.cue.invoke('show.save')) // closes without the unsaved-changes question
 })
+
+test('a note-off whose port was unplugged is kept, shown, and sent when the port is back', async () => {
+  const { control, audio } = await launchWithFakePorts()
+  await control.evaluate(() => window.cue.invoke('transport.fire', { cueId: 'm-held' }))
+  await expect.poll(() => sent(audio)).toEqual([[0x92, 20, 127]])
+  await audio.evaluate(() => window.__midiPlug?.('Cue Test Port', false))
+  await expect(control.getByTestId('midi-indicator')).toHaveAttribute('data-state', 'missing')
+  await control.evaluate(() => window.cue.invoke('transport.stopAll'))
+  // The operator sees it: in the running cues' errors and on the MIDI badge.
+  await expect
+    .poll(async () => (await status(control)).errors.map((e) => `${e.cueId}: ${e.message}`))
+    .toEqual([`m-held: MIDI output "${PORT}" is not connected: its note-off is kept and will be sent as soon as the port is back.`])
+  await expect(control.getByTestId('midi-indicator')).toHaveAttribute('title', `MIDI output: Not connected: ${PORT} (1 note-off will be sent when it is back)`)
+  expect(await sent(audio)).toEqual([[0x92, 20, 127]])
+  await audio.evaluate(() => window.__midiPlug?.('Cue Test Port', true))
+  await expect.poll(() => sent(audio)).toEqual([
+    [0x92, 20, 127],
+    [0x92, 20, 0],
+  ])
+  await expect(control.getByTestId('midi-indicator')).toHaveAttribute('data-state', 'connected')
+})
+
+test('a cue whose port is not connected shows the failure, like a missing media file', async () => {
+  const { control, audio } = await launchWithFakePorts()
+  await audio.evaluate(() => window.__midiPlug?.('Cue Test Port', false))
+  await expect.poll(async () => (await midiStatus(control)).outputs).toEqual(['Other Port'])
+  await control.evaluate(() => window.cue.invoke('transport.go'))
+  await expect
+    .poll(async () => (await status(control)).errors.map((e) => `${e.cueId}: ${e.message}`))
+    .toEqual([`m-red: MIDI output "${PORT}" is not connected: the message was not sent.`])
+  // The cue failed and finished, so it does not look live.
+  expect((await status(control)).instances).toEqual([])
+  expect(await sent(audio)).toEqual([])
+})
+

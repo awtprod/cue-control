@@ -51,6 +51,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
       return false
     }
   }
+  const roleOf = (contents: Electron.WebContents | null) => (contents === null || contents.isDestroyed() ? null : ctx.windows.roleOf(contents))
   const secure = (s: Session) => {
     s.setPermissionRequestHandler((contents, permission, callback, details) => {
       const mediaTypes = 'mediaTypes' in details && Array.isArray(details.mediaTypes) ? details.mediaTypes : []
@@ -60,6 +61,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
         fromOurWindow: fromOurs(contents),
         mainFrame: fromMainFrame(contents, details.isMainFrame, details.requestingUrl),
         kind: 'request',
+        role: roleOf(contents),
       })
       if (!ok) log.warn(`denied permission request "${permission}"`)
       callback(ok)
@@ -72,6 +74,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
         fromOurWindow: fromOurs(contents),
         mainFrame: fromMainFrame(contents, details.isMainFrame, details.requestingUrl),
         kind: 'check',
+        role: roleOf(contents),
       })
     })
     s.setDevicePermissionHandler(() => allowDevice())

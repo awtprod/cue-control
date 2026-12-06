@@ -10,19 +10,29 @@
 // comes or goes (MIDIAccess `statechange`), and on request; it opens the ports the show wants as
 // soon as they appear. It remembers the notes it turned on, so a flush (quitting) or the page
 // going away turns them off again.
+//
+// Never SysEx: the permission Electron needs for Web MIDI also allows SysEx (DESIGN.md 6), so the
+// host itself asks with `sysex: false`, refuses a MIDIAccess that has SysEx enabled anyway, and
+// sends nothing but complete channel voice messages (status 0x80..0xEF).
+//
+// A message it cannot deliver is reported back (`midi.failed`, with the cue instance), so the cue
+// shows the failure. A note-off for a note it had turned on, whose port has gone, is kept and sent
+// as soon as that port is back: a look turned off while its interface was unplugged goes off then.
 
 import type { MidiHostCommand, SendPayload } from '../../shared/ipc'
+import { isChannelMessage, noteEvent } from '../../shared/midi'
 
 export interface MidiHostDeps {
   /** `navigator.requestMIDIAccess`, never with SysEx. */
   requestAccess: () => Promise<MIDIAccess>
   report(state: SendPayload<'midi.state'>): void
   ack(requestId: number): void
+  /** A message that could not be delivered (instanceId null for a test send). */
+  failed(report: SendPayload<'midi.failed'>): void
   log(level: 'info' | 'warn' | 'error', message: string, err?: unknown): void
 }
 
 const NOTE_ON = 0x90
-const NOTE_OFF = 0x80
 
 function errorText(err: unknown): string {
   if (err instanceof Error) return err.message || err.name
@@ -36,6 +46,8 @@ export class MidiHost {
   private wanted = new Set<string>()
   /** Notes turned on and not yet off: port name -> "status,note" -> the on bytes. */
   private readonly held = new Map<string, Map<string, number[]>>()
+  /** Note-offs whose port was gone, kept until it is back: port name -> note key -> bytes. */
+  private readonly waiting = new Map<string, Map<string, { bytes: number[]; instanceId: string | null }>>()
   private disposed = false
   private readonly onStateChange = () => this.report(null)
 
@@ -48,7 +60,7 @@ export class MidiHost {
   handle(cmd: MidiHostCommand): void {
     switch (cmd.kind) {
       case 'send':
-        this.send(cmd.port, cmd.bytes)
+        this.send(cmd.instanceId, cmd.port, cmd.bytes)
         return
       case 'want':
         this.wanted = new Set(cmd.ports)
@@ -107,10 +119,18 @@ export class MidiHost {
       this.access = null
       const why = errorText(err)
       this.deps.log('warn', `Web MIDI is not available: ${why}`)
-      this.deps.report({ available: false, error: `MIDI is not available on this computer (${why}).`, outputs: [], refreshId })
+      this.deps.report({ available: false, error: `MIDI is not available on this computer (${why}).`, outputs: [], refreshId, waitingOffs: this.waitingCounts() })
       return
     }
     if (generation !== this.generation || this.disposed) return
+    if (access.sysexEnabled) {
+      // Asked without SysEx and given it anyway: refuse to use it at all.
+      this.access?.removeEventListener('statechange', this.onStateChange)
+      this.access = null
+      this.deps.log('error', 'Web MIDI came up with SysEx enabled; not using it')
+      this.deps.report({ available: false, error: 'MIDI is not available: the system gave access with SysEx enabled, which Cue Control does not use.', outputs: [], refreshId, waitingOffs: this.waitingCounts() })
+      return
+    }
     if (access !== this.access) {
       this.access?.removeEventListener('statechange', this.onStateChange)
       this.access = access
@@ -122,7 +142,32 @@ export class MidiHost {
   private report(refreshId: number | null): void {
     if (this.disposed) return
     this.openWanted()
-    this.deps.report({ available: this.access !== null, error: null, outputs: this.outputs(), refreshId })
+    this.sendWaiting()
+    this.deps.report({ available: this.access !== null, error: null, outputs: this.outputs(), refreshId, waitingOffs: this.waitingCounts() })
+  }
+
+  private waitingCounts(): Array<{ port: string; count: number }> {
+    return [...this.waiting].map(([port, offs]) => ({ port, count: offs.size }))
+  }
+
+  /** Ports that are back get the note-offs kept for them. */
+  private sendWaiting(): void {
+    for (const [port, offs] of [...this.waiting]) {
+      const out = this.output(port)
+      if (out === null) continue
+      for (const [key, off] of [...offs]) {
+        try {
+          out.send(off.bytes)
+        } catch (err) {
+          this.deps.log('warn', `could not send a kept note-off to "${port}"`, err)
+          continue
+        }
+        offs.delete(key)
+        this.track(port, off.bytes)
+        this.deps.log('info', `MIDI output "${port}" is back: sent a note-off kept for it`)
+      }
+      if (offs.size === 0) this.waiting.delete(port)
+    }
   }
 
   /** The first connected output with this name. */
@@ -143,26 +188,56 @@ export class MidiHost {
     }
   }
 
-  private send(port: string, bytes: number[]): void {
+  private send(instanceId: string | null, port: string, bytes: number[]): void {
+    if (!isChannelMessage(bytes)) {
+      // Main never sends these; refuse anyway (status >= 0xF0 would be SysEx or a system message).
+      this.deps.log('error', `refused a message that is not a single channel message (status ${bytes[0] ?? 'none'})`)
+      this.deps.failed({ instanceId, port, message: 'MIDI message refused: only notes, control and program changes are sent.' })
+      return
+    }
+    const note = noteEvent(bytes)
     const out = this.output(port)
-    if (out === null) {
-      this.deps.log('warn', `MIDI output "${port}" is not connected: message dropped`)
+    let error: string | null = null
+    if (out === null) error = `MIDI output "${port}" is not connected`
+    else {
+      try {
+        out.send(bytes)
+      } catch (err) {
+        error = `MIDI output "${port}" refused the message (${errorText(err)})`
+      }
+    }
+    if (error === null) {
+      this.track(port, bytes)
+      if (note?.on === true) this.dropWaiting(port, note.key) // a newer note-on: the kept off is stale
       return
     }
-    try {
-      out.send(bytes)
-    } catch (err) {
-      this.deps.log('warn', `could not send to MIDI output "${port}"`, err)
+    this.deps.log('warn', `${error}: message not sent`)
+    if (note !== null && !note.on) {
+      // An off for a note that never went on here has nothing to undo.
+      if (this.held.get(port)?.has(note.key) !== true) return
+      let offs = this.waiting.get(port)
+      if (!offs) {
+        offs = new Map()
+        this.waiting.set(port, offs)
+      }
+      offs.set(note.key, { bytes: [...bytes], instanceId })
+      this.deps.failed({ instanceId, port, message: `${error}: its note-off is kept and will be sent as soon as the port is back.` })
+      this.report(null)
       return
     }
-    this.track(port, bytes)
+    this.deps.failed({ instanceId, port, message: `${error}: the message was not sent.` })
+  }
+
+  private dropWaiting(port: string, key: string): void {
+    const offs = this.waiting.get(port)
+    if (offs?.delete(key) === true && offs.size === 0) this.waiting.delete(port)
   }
 
   private track(port: string, bytes: number[]): void {
-    const status = (bytes[0] ?? 0) & 0xf0
-    if (status !== NOTE_ON && status !== NOTE_OFF) return
-    const key = `${(bytes[0] ?? 0) & 0x0f},${bytes[1] ?? 0}`
-    const on = status === NOTE_ON && (bytes[2] ?? 0) > 0
+    const ev = noteEvent(bytes)
+    if (ev === null) return
+    const key = ev.key
+    const on = ev.on
     let notes = this.held.get(port)
     if (on) {
       if (!notes) {

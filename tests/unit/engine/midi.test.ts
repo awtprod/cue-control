@@ -251,4 +251,36 @@ describe('MIDI cues (4.7)', () => {
     r.engine.handleMediaEvent({ kind: 'error', instanceId: id, message: 'x' })
     expect(r.live()).toEqual(['a'])
   })
+
+  it('a message that did not reach its port fails a live cue like a media error: reported, finished, followers chain', () => {
+    const r = rig(midiShow([midi('wash', { message: note(1) }), audio('after', { start: afterPrev })]))
+    r.engine.go()
+    sent(r)
+    const id = r.instance('wash')?.instanceId ?? ''
+    r.engine.midiProblem(id, 'MIDI output "Lights In" is not connected: the message was not sent.', 'error')
+    expect(r.engine.status().errors).toEqual([expect.objectContaining({ instanceId: id, cueId: 'wash', message: 'MIDI output "Lights In" is not connected: the message was not sent.' })])
+    expect(r.engine.status().errors[0]?.warning).toBeUndefined()
+    expect(r.live()).toEqual(['after'])
+    expect(sent(r)).toEqual([`${PORT}:90 01 00`]) // its off still goes out (the host drops it: the note never went on)
+  })
+
+  it('a failure reported after a cue finished (a one-shot, a lost note-off) still shows, once, under its cue', () => {
+    const r = rig(midiShow([midi('cc', { message: { kind: 'control-change', channel: 1, controller: 1, value: 1 } })]))
+    r.engine.go()
+    expect(r.live()).toEqual([])
+    const id = r.midi[0]?.instanceId ?? ''
+    r.engine.midiProblem(id, 'not sent', 'error')
+    r.engine.midiProblem(id, 'not sent', 'error')
+    r.engine.midiProblem('inst-unknown', 'not sent', 'error')
+    expect(r.engine.status().errors).toEqual([expect.objectContaining({ instanceId: id, cueId: 'cc', name: 'cc', sceneId: 's1', message: 'not sent' })])
+  })
+
+  it('a warning leaves a live cue running', () => {
+    const r = rig(midiShow([midi('wash', { message: note(1) })]))
+    r.engine.go()
+    const id = r.instance('wash')?.instanceId ?? ''
+    r.engine.midiProblem(id, 'restarted', 'warning')
+    expect(r.live()).toEqual(['wash'])
+    expect(r.engine.status().errors).toEqual([expect.objectContaining({ instanceId: id, message: 'restarted', warning: true })])
+  })
 })

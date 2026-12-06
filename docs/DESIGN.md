@@ -496,31 +496,56 @@ cannot delay a cue's message, and at quit it is still open after the control win
 main can have it turn the last notes off before the app exits. The cost: with `CUE_MEDIA=simulated`
 (no player windows) there is no MIDI either, and MIDI status says so.
 
-- Main forwards each message to the host as `midi.command { kind: 'send', port, bytes }`. Until
-  the host window has reported (at launch, while it is being recreated after a crash or reload)
-  messages are queued in order, at most 1024 (oldest dropped first), and sent when it reports.
-  When Web MIDI is not available at all they are dropped with a logged warning.
-- **Ports by name.** The host sends to the first connected output whose name matches, and drops a
-  message for a port that is not connected (logged). It reports `midi.state { available, error,
-  outputs, refreshId }` (the names of the connected output ports) when it starts, on every
+- Main forwards each message to the host as `midi.command { kind: 'send', instanceId, port, bytes }`.
+  Until the host window has reported (at launch, while it is being recreated after a crash or
+  reload) messages are queued in order, at most 1024, and sent when it reports.
+- **Only channel messages, never SysEx.** Main refuses anything that is not one complete channel
+  voice message (status 0x80..0xEF with its 7-bit data bytes, `isChannelMessage` in
+  `src/shared/midi.ts`) before it reaches the host, and the host refuses the same again. The host
+  asks with `sysex: false` and treats a MIDIAccess that has `sysexEnabled` set as unavailable.
+  This, not the permission policy, is what keeps SysEx out (6).
+- **Failures show on the cue.** A message that cannot be delivered is reported for its cue
+  instance through the engine's `midiProblem(instanceId, message, severity)`, which works like a
+  media error: in `status.errors`, and a cue that is still live fails (finishes at once, its
+  followers chain), so it never looks live with nothing sent. Main reports what it drops itself
+  (Web MIDI unavailable, refused bytes, the oldest queued message when the queue overflows); the
+  host reports what it could not deliver with `midi.failed { instanceId, port, message }` (port
+  not connected, `send` threw). Inspector test sends (no instance) are logged only.
+- **Ports by name.** The host sends to the first connected output whose name matches. It reports
+  `midi.state { available, error, outputs, refreshId, waitingOffs }` (the names of the connected
+  output ports) when it starts, on every
   MIDIAccess `statechange`, and in answer to `refresh` (Setup's Refresh: Web MIDI is requested
   again, so a system that does not report hot-plugging still finds a new port). Main tells it which
   names the show uses (`want`); it opens those ports as soon as they are there and again whenever
   one reappears, so a re-plugged interface or a loopback port created later is picked up.
+- **Note-offs wait for their port.** A note-off whose port has gone (unplugged, or `send` threw)
+  is kept by the host, per port, if that note had been turned on there (an off for a note that
+  never went on has nothing to undo), reported for its cue, and counted in `waitingOffs`. It is
+  sent as soon as that port is back (the `statechange` that re-opens it). A newer note-on for the
+  same note drops the kept off. The MIDI badges say "N note-offs will be sent when it is back".
+- **A host that is replaced.** Main keeps a ledger of the notes it has turned on per port. A hung
+  host still "accepts" messages until it is recreated (4 s unresponsive), and a recreated one knows
+  nothing, so when a new host comes up after one went away main first sends again every note-off
+  it had handed the lost host (an extra off changes nothing; a note turned on again since is
+  skipped), then the queue. Notes still meant to be on are **not** sent again: some lighting
+  software toggles a button on every note-on, so a doubled note-on could turn the look off. Their
+  cues get a warning instead ("if its look is not on, fire the cue again").
 - **State in the UI.** Main keeps the host's last report and pushes it to the control window as
-  `midi.status { host: 'starting' | 'ready' | 'unavailable', error, outputs }`. A port is shown as
+  `midi.status { host: 'starting' | 'ready' | 'unavailable', error, outputs, waitingOffs }`. A port is shown as
   connected, not connected, or not chosen: in Setup > Show (with the picker and Refresh), on the
   MIDI cue in the Inspector, and as a "MIDI" badge in the file bar whenever the show uses MIDI.
 - **Test sends.** `midi.test { message, outputName, off }` (the Inspector's Send and, for a note,
   Send off) sends the cue's message, or its note's off, at once without firing the cue (for
   "Learn" in lighting software). It is refused, with the reason shown, when no port is chosen, MIDI
   is not up, or the port is not connected. Only the control window may ask.
-- **No stuck notes.** The host remembers every note it turned on and not off. On quit, once the
-  control window has closed (before that the quit is still a question the operator may cancel, and
-  live cues keep their notes), main delays `before-quit` until the host has confirmed a flush (`flush { allOff: true }`, answered by
-  `midi.ack`, at most 1 s) whenever anything was sent since the last flush: whatever is queued goes
-  out and every note still on (a test Send included) is turned off. A host page that goes away
-  (`pagehide`) also turns its notes off. Closing a running show asks first and stops it (6), which
+- **No stuck notes.** On quit, once the control window has closed (before that the quit is still a
+  question the operator may cancel, and live cues keep their notes), main delays `before-quit`
+  whenever anything was sent since the last flush or is queued: it sends a note-off for every note
+  its ledger has on (a test Send included, and notes an earlier, replaced host turned on), then
+  `flush { allOff: true }`, answered by `midi.ack`, at most 1 s in all. A host that is being
+  recreated is waited for within that second, so queued offs are not thrown away. The host also
+  remembers the notes it turned on itself and turns them off on `flush` and when its page goes
+  away (`pagehide`). Closing a running show asks first and stops it (6), which
   turns its cue notes off through the engine.
 
 ## 5. Ports between engine and the rest of main
@@ -541,6 +566,7 @@ interface Engine {
   lightFrame(nowMs: number): Map<string, FixtureState>   // advances to nowMs first (4.6)
   status(): EngineStatus
   handleMediaEvent(e: MediaEvent): void
+  midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void  // 4.7
   activeCues(): readonly Cue[]                    // frozen cues of live instances (media allowlist)
 }
 
@@ -660,8 +686,9 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
 - control -> main (MIDI, 4.7): `midi.status`, `midi.refresh` (ask the host for its ports again;
   answers the new state, at most 3 s), `midi.test({ message, outputName, off })`. main -> control:
   `midi.status` whenever it changes. main -> audio window: `midi.command` (`send`, `want`,
-  `refresh`, `flush`); audio window -> main: `midi.state`, `midi.ack`. Main takes `midi.state`
-  only from the audio window.
+  `refresh`, `flush`); audio window -> main: `midi.state`, `midi.ack`, `midi.failed`. Main takes
+  `midi.state` only from the audio window, and `midi.ack` / `midi.failed` only from the host it
+  adopted.
 - control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
   (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
@@ -738,14 +765,22 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
 
 Permissions (one policy, installed on every session): only the **main frame** of one of our own
 registered windows, showing its own page, may use `speaker-selection` (choosing an audio output
-with `setSinkId`), pass the `media` permission *check* for audio (so `enumerateDevices()`
-returns device labels; ids are hashed per origin and match between the control and audio pages),
-and use `midi` (request and check: Web MIDI without SysEx, for the MIDI host in the audio window,
-4.7). Everything else is denied for every page and frame: camera/microphone capture, clipboard (the
-operator UI keeps its own in-app clipboard), notifications, page-requested fullscreen (main puts
-output windows in fullscreen itself), geolocation, `midiSysex` (system exclusive messages can
-reconfigure or reflash a device; no cue sends them), and WebHID/Web Serial/WebUSB (main opens
-serial ports natively). The policy lives in `src/main/media/permissions.ts`; a slice that needs
+with `setSinkId`) and pass the `media` permission *check* for audio (so `enumerateDevices()`
+returns device labels; ids are hashed per origin and match between the control and audio pages).
+Web MIDI (4.7) is granted only to the main frame of the window with role `audio` (the hidden
+audio window, which hosts MIDI output), identified by its registered role, and to no other window:
+`midi` and `midiSysex`, request and check. Both, because in Electron 45 a real
+`requestMIDIAccess({ sysex: false })` reaches the request handler as `midiSysex` (its details
+carry only `isMainFrame` and `requestingUrl`), so granting `midi` alone leaves Web MIDI refused.
+Once `midiSysex` is granted Chromium also grants `{ sysex: true }`, and denying it in the check
+handler does not stop that: the permission policy cannot keep SysEx out. What does is code (4.7):
+the audio page loads only our own bundled scripts (CSP `script-src 'self'`, no navigation), its
+host asks with `sysex: false` and refuses a MIDIAccess with `sysexEnabled` set, it sends only
+complete channel voice messages (no status byte >= 0xF0), and main refuses anything else before
+it reaches the host. Everything else is denied for every page and frame: camera/microphone
+capture, clipboard (the operator UI keeps its own in-app clipboard), notifications,
+page-requested fullscreen (main puts output windows in fullscreen itself), geolocation, Web MIDI
+anywhere but the audio window, and WebHID/Web Serial/WebUSB (main opens serial ports natively). The policy lives in `src/main/media/permissions.ts`; a slice that needs
 another permission adds it there, scoped the same way, and documents it here.
 Web Bluetooth is not gated by these handlers in Electron 45 (no permission request, check or
 device-permission call is made for it; verified from the control window's main frame): device

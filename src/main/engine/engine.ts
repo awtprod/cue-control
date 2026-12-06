@@ -15,6 +15,8 @@ import type { Engine, EngineOptions } from './types'
 /** Whole-instance key for audio/video parts. */
 const WHOLE = '*'
 const MAX_ERRORS = 20
+/** Finished MIDI instances remembered for late failure reports (a one-shot finishes before its send is confirmed). */
+const MAX_RECENT_MIDI = 256
 /** Safety valve for the event loop. A real show never gets near this in one call. */
 const MAX_STEPS_PER_CALL = 100_000
 /**
@@ -220,6 +222,8 @@ class CueEngine implements Engine {
   private readonly replaceableMidi: Index<string> = new Map()
   /** Held MIDI notes by (port, channel, note): the note's off goes out when the last of them ends. */
   private readonly heldNotes: Index<string> = new Map()
+  /** MIDI instances that have started, newest last, so a failure reported after they finished still names its cue. */
+  private readonly recentMidi = new Map<string, Pick<EngineError, 'cueId' | 'sceneId' | 'name'>>()
   /** Set while runUntil is working through what is due. */
   private queue: DueQueue | null = null
 
@@ -463,6 +467,28 @@ class CueEngine implements Engine {
           this.changed()
           return
       }
+    })
+  }
+
+  midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void {
+    this.command((t) => {
+      const a = this.instances.get(instanceId)
+      if (a !== undefined) {
+        if (a.cue.type !== 'midi') return
+        if (severity === 'error') this.fail(a, message, t)
+        else {
+          this.report(a, message, t, true)
+          this.log('warn', `cue "${a.cue.name}" (${a.cue.id}): ${message}`)
+          this.changed()
+        }
+        return
+      }
+      const info = this.recentMidi.get(instanceId)
+      if (info === undefined || this.errors.some((e) => e.instanceId === instanceId && e.message === message)) return
+      this.errors.push({ instanceId, ...info, message, atMs: t, ...(severity === 'warning' ? { warning: true } : {}) })
+      if (this.errors.length > MAX_ERRORS) this.errors = this.errors.slice(-MAX_ERRORS)
+      this.log('warn', `cue "${info.name}" (${info.cueId}): ${message}`)
+      this.changed()
     })
   }
 
@@ -913,6 +939,8 @@ class CueEngine implements Engine {
       return
     }
     i.midiPort = port
+    this.recentMidi.set(i.id, { cueId: cue.id, sceneId: i.sceneId, name: cue.name })
+    if (this.recentMidi.size > MAX_RECENT_MIDI) this.recentMidi.delete(this.recentMidi.keys().next().value as string)
     this.plan(i, naturalLiveMs(cue), true)
     this.changed()
     this.applyStartReleases(i, t)

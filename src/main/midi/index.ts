@@ -5,10 +5,9 @@
 
 import { app, type WebContents } from 'electron'
 import type { MainContext, SliceRegister } from '../context'
+import { MIDI_HOST_ROLE } from '../media/permissions'
 import { MidiService, wantedMidiPorts } from './service'
 
-/** The window role that hosts Web MIDI: the media slice's hidden audio window. */
-export const MIDI_HOST_ROLE = 'audio'
 /** How long quitting waits for the host to confirm its note-offs went out. */
 const QUIT_FLUSH_MS = 1_000
 
@@ -27,6 +26,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
       },
       publish: (status) => ctx.ipc.broadcast('midi.status', status, (role) => role === 'control'),
       defaultPort: () => ctx.show.current().settings.midiOutputName,
+      // Shown like a media failure: in the running cues' errors (an error also ends a cue still running).
+      failed: (instanceId, message, severity) => ctx.engine.midiProblem(instanceId, message, severity),
       timers: { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) },
       log,
     },
@@ -62,6 +63,13 @@ export const register: SliceRegister = (ctx: MainContext) => {
   disposers.push(
     ctx.ipc.on('midi.ack', ({ requestId }, sender) => {
       if (sender === host) service.ack(requestId)
+    }),
+  )
+  disposers.push(
+    ctx.ipc.on('midi.failed', ({ instanceId, port, message }, sender) => {
+      if (sender !== host) return
+      log.warn(`MIDI to "${port}" not delivered: ${message}`)
+      if (instanceId !== null) ctx.engine.midiProblem(instanceId, message, 'error')
     }),
   )
   disposers.push(ctx.engineEvents.onMidi((cmd) => service.engineCommand(cmd)))

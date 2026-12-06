@@ -18,7 +18,10 @@ export function midiPortView(status: MidiStatus | null, port: string | null): Mi
   if (status === null || status.host === 'starting') return { state: 'starting', tone: 'busy', text: 'MIDI starting…' }
   if (status.host === 'unavailable') return { state: 'unavailable', tone: 'bad', text: status.error ?? 'MIDI is not available' }
   if (status.outputs.includes(port)) return { state: 'connected', tone: 'ok', text: `Connected: ${port}` }
-  return { state: 'missing', tone: 'bad', text: `Not connected: ${port}` }
+  // Note-offs the host kept for this port: the looks they end stay on until it is back.
+  const waiting = status.waitingOffs.find((w) => w.port === port)?.count ?? 0
+  const offs = waiting === 0 ? '' : ` (${waiting} note-off${waiting === 1 ? '' : 's'} will be sent when it is back)`
+  return { state: 'missing', tone: 'bad', text: `Not connected: ${port}${offs}` }
 }
 
 /** Port names to offer in a picker: the connected ones, then `current` if it is not among them. */

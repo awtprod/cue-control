@@ -71,3 +71,29 @@ export function describeMidiMessage(message: MidiMessage): string {
       return `Program ${message.program} ch ${message.channel}`
   }
 }
+
+/** Data bytes each channel voice status takes (high nibble 0x8..0xE). */
+const DATA_BYTES: Readonly<Record<number, number>> = { 0x80: 2, 0x90: 2, 0xa0: 2, 0xb0: 2, 0xc0: 1, 0xd0: 1, 0xe0: 2 }
+
+/**
+ * True for exactly one complete channel voice message: a status byte 0x80..0xEF followed by the
+ * right number of data bytes 0..127. Never SysEx (0xF0) or any other system message (>= 0xF0):
+ * the host and main both refuse anything else before it reaches a port (DESIGN.md 6).
+ */
+export function isChannelMessage(bytes: readonly number[]): boolean {
+  const status = bytes[0]
+  if (status === undefined || !Number.isInteger(status) || status < 0x80 || status >= 0xf0) return false
+  const want = DATA_BYTES[status & 0xf0]
+  if (want === undefined || bytes.length !== want + 1) return false
+  return bytes.slice(1).every((b) => Number.isInteger(b) && b >= 0 && b <= 0x7f)
+}
+
+/**
+ * A note message's key on its port ("channel,note", channel 0..15) and whether it turns the note
+ * on (note-on with velocity > 0) or off (note-off, or note-on with velocity 0). null otherwise.
+ */
+export function noteEvent(bytes: readonly number[]): { key: string; on: boolean } | null {
+  const status = (bytes[0] ?? 0) & 0xf0
+  if ((status !== NOTE_ON && status !== 0x80) || bytes.length < 3) return null
+  return { key: `${(bytes[0] ?? 0) & 0x0f},${bytes[1] ?? 0}`, on: status === NOTE_ON && (bytes[2] ?? 0) > 0 }
+}

@@ -98,6 +98,11 @@ export interface MidiStatus {
   host: 'starting' | 'ready' | 'unavailable'
   error: string | null
   outputs: string[]
+  /**
+   * Note-offs the host could not deliver because their port was gone, per port: they are sent as
+   * soon as that port is back (a look turned off while its interface was unplugged goes off then).
+   */
+  waitingOffs: Array<{ port: string; count: number }>
 }
 
 /** `midi.test`: the message went to the port (nothing confirms a receiver acted on it), or why not. */
@@ -105,8 +110,12 @@ export type MidiTestResult = { ok: true; port: string; message: string } | { ok:
 
 /** Main -> MIDI host window (the hidden audio window). */
 export type MidiHostCommand =
-  /** Send one complete channel message to the port with this name (dropped when it is not connected). */
-  | { kind: 'send'; port: string; bytes: number[] }
+  /**
+   * Send one complete channel message to the port with this name. When it cannot be delivered the
+   * host answers `midi.failed` with `instanceId` (null for an Inspector test send); a note-off for a
+   * note it had turned on is kept and sent when the port is back.
+   */
+  | { kind: 'send'; instanceId: string | null; port: string; bytes: number[] }
   /** The port names the show uses: open them now, and again whenever one (re)appears. */
   | { kind: 'want'; ports: string[] }
   /** Ask the system for its MIDI ports again, then answer `midi.state` with this `refreshId`. */
@@ -278,7 +287,10 @@ export const sendPayloadSchemas = {
     error: z.string().max(2_000).nullable(),
     outputs: z.array(z.string().max(512)).max(512),
     refreshId: z.number().int().nonnegative().nullable().default(null),
+    waitingOffs: z.array(z.object({ port: z.string().max(512), count: z.number().int().nonnegative().max(1_000_000) })).max(512).default([]),
   }),
+  /** MIDI host -> main: a message it could not deliver (port gone, send refused). */
+  'midi.failed': z.object({ instanceId: z.string().min(1).max(200).nullable(), port: z.string().max(512), message: z.string().max(2_000) }),
   /** MIDI host -> main: everything up to the `flush` with this id has been handed to the system. */
   'midi.ack': z.object({ requestId: z.number().int().nonnegative() }),
 } as const satisfies Record<SendChannel, z.ZodType>

@@ -27,11 +27,12 @@ function fakeTimers() {
   }
 }
 
-function rig(opts: { connected?: boolean; unavailable?: string | null; port?: string | null } = {}) {
+function rig(opts: { unavailable?: string | null; port?: string | null } = {}) {
   const sent: MidiHostCommand[] = []
   const published: MidiStatus[] = []
   const warnings: string[] = []
-  let connected = opts.connected ?? true
+  const failed: Array<{ instanceId: string; message: string; severity: 'error' | 'warning' }> = []
+  let connected = true
   const timers = fakeTimers()
   const service = new MidiService(
     {
@@ -42,16 +43,18 @@ function rig(opts: { connected?: boolean; unavailable?: string | null; port?: st
       },
       publish: (s) => published.push(s),
       defaultPort: () => (opts.port === undefined ? 'Lights In' : opts.port),
+      failed: (instanceId, message, severity) => failed.push({ instanceId, message, severity }),
       timers,
       log: { info: () => undefined, warn: (m) => warnings.push(m) },
     },
     opts.unavailable ?? null,
   )
-  return { service, sent, published, warnings, timers, setConnected: (v: boolean) => (connected = v) }
+  const sends = () => sent.flatMap((c) => (c.kind === 'send' ? [`${c.instanceId ?? '-'}:${c.port}:${c.bytes.join(',')}`] : []))
+  return { service, sent, sends, published, warnings, failed, timers, setConnected: (v: boolean) => (connected = v) }
 }
 
 const ready = (outputs: string[] = ['Lights In'], refreshId: number | null = null) => ({ available: true, error: null, outputs, refreshId })
-const send = (port: string, bytes: number[]) => ({ kind: 'send' as const, instanceId: 'i', port, bytes })
+const send = (port: string, bytes: number[], instanceId: string | null = 'i') => ({ kind: 'send' as const, instanceId, port, bytes })
 
 describe('MIDI service (main side)', () => {
   it('queues the engine\'s messages until the host window reports, then sends them in order', () => {
@@ -62,49 +65,92 @@ describe('MIDI service (main side)', () => {
     expect(r.sent).toEqual([])
     r.service.setWanted(['Lights In'])
     r.service.hostState(ready())
-    expect(r.sent).toEqual([
-      { kind: 'want', ports: ['Lights In'] },
-      { kind: 'send', port: 'Lights In', bytes: [0x90, 1, 127] },
-      { kind: 'send', port: 'Lights In', bytes: [0x90, 1, 0] },
-    ])
-    expect(r.published.at(-1)).toEqual({ host: 'ready', error: null, outputs: ['Lights In'] })
+    expect(r.sent[0]).toEqual({ kind: 'want', ports: ['Lights In'] })
+    expect(r.sends()).toEqual(['i:Lights In:144,1,127', 'i:Lights In:144,1,0'])
+    expect(r.published.at(-1)).toEqual({ host: 'ready', error: null, outputs: ['Lights In'], waitingOffs: [] })
     r.service.engineCommand(send('Lights In', [0xb0, 7, 1]))
-    expect(r.sent.at(-1)).toEqual({ kind: 'send', port: 'Lights In', bytes: [0xb0, 7, 1] })
+    expect(r.sends().at(-1)).toBe('i:Lights In:176,7,1')
   })
 
-  it('the queue is bounded: the oldest messages go first', () => {
+  it('refuses SysEx and anything else that is not one channel message, and reports it for the cue', () => {
     const r = rig()
-    for (let i = 0; i < MIDI_QUEUE_LIMIT + 10; i++) r.service.engineCommand(send('P', [0xb0, 1, i % 128]))
+    r.service.hostState(ready())
+    for (const bytes of [[0xf0, 1, 0xf7], [0xfe], [0x90, 1], [0x90, 1, 128]]) r.service.engineCommand(send('Lights In', bytes, 'bad'))
+    expect(r.sends()).toEqual([])
+    expect(r.failed).toHaveLength(4)
+    expect(r.failed[0]).toEqual({ instanceId: 'bad', message: 'MIDI message refused: only notes, control and program changes are sent.', severity: 'error' })
+  })
+
+  it('the queue is bounded: the oldest messages go first, each reported for its cue', () => {
+    const r = rig()
+    for (let i = 0; i < MIDI_QUEUE_LIMIT + 10; i++) r.service.engineCommand(send('P', [0xb0, 1, i % 128], `inst-${i}`))
+    expect(r.failed.map((f) => f.instanceId)).toEqual(Array.from({ length: 10 }, (_, i) => `inst-${i}`))
     r.service.hostState(ready(['P']))
-    const sends = r.sent.filter((c) => c.kind === 'send')
-    expect(sends).toHaveLength(MIDI_QUEUE_LIMIT)
-    expect(r.warnings.length).toBeGreaterThan(0)
+    expect(r.sends()).toHaveLength(MIDI_QUEUE_LIMIT)
   })
 
-  it('a host that goes away (reload, crash) is waited for again; nothing is lost', () => {
-    const r = rig()
-    r.service.hostState(ready())
-    r.service.hostGone()
-    expect(r.service.current().host).toBe('starting')
-    r.service.engineCommand(send('Lights In', [0x90, 2, 127]))
-    expect(r.sent.filter((c) => c.kind === 'send')).toEqual([])
-    r.service.hostState(ready())
-    expect(r.sent.filter((c) => c.kind === 'send')).toEqual([{ kind: 'send', port: 'Lights In', bytes: [0x90, 2, 127] }])
-  })
-
-  it('with no host window in this run, MIDI is unavailable and nothing queues', () => {
+  it('with no host window in this run, MIDI is unavailable: nothing queues and each message is reported for its cue', () => {
     const r = rig({ unavailable: 'no audio window' })
-    expect(r.service.current()).toEqual({ host: 'unavailable', error: 'no audio window', outputs: [] })
-    r.service.engineCommand(send('P', [0x90, 1, 1]))
+    expect(r.service.current()).toEqual({ host: 'unavailable', error: 'no audio window', outputs: [], waitingOffs: [] })
+    r.service.engineCommand(send('P', [0x90, 1, 1], 'wash'))
     r.service.hostGone()
     expect(r.service.current().host).toBe('unavailable')
     expect(r.sent).toEqual([])
+    expect(r.failed).toEqual([{ instanceId: 'wash', message: 'MIDI message not sent: no audio window.', severity: 'error' }])
+  })
+
+  it('a host that reports Web MIDI unavailable: queued messages are reported for their cues', () => {
+    const r = rig()
+    r.service.engineCommand(send('P', [0x90, 1, 1], 'early'))
+    r.service.hostState({ available: false, error: 'MIDI is not available on this computer (denied).', outputs: [], refreshId: null })
+    expect(r.failed).toEqual([{ instanceId: 'early', message: 'MIDI message not sent: MIDI is not available on this computer (denied)..', severity: 'error' }])
+  })
+
+  it('a host that hangs and is replaced: the replacement first gets every note-off the lost host was handed, then the queue; held notes are warned, not re-sent', () => {
+    const r = rig()
+    r.service.hostState(ready(['Lights In']))
+    r.service.engineCommand(send('Lights In', [0x90, 1, 127], 'red'))
+    r.service.engineCommand(send('Lights In', [0x90, 2, 127], 'blue'))
+    // The window hangs: these are "accepted" but never reach the port.
+    r.service.engineCommand(send('Lights In', [0x90, 1, 0], 'red'))
+    r.service.engineCommand(send('Lights In', [0x90, 3, 127], 'green'))
+    r.service.hostGone() // the router recreates it
+    r.service.engineCommand(send('Lights In', [0x90, 3, 0], 'green')) // queued while starting
+    r.sent.length = 0
+    r.service.hostState(ready(['Lights In']))
+    expect(r.sends()).toEqual(['red:Lights In:144,1,0', 'green:Lights In:144,3,0'])
+    expect(r.failed).toEqual([{ instanceId: 'blue', message: 'The MIDI output restarted while this note was on; if its look is not on, fire the cue again.', severity: 'warning' }])
+    // If the replacement goes too, its successor repeats every off that one was handed.
+    r.service.hostGone()
+    r.sent.length = 0
+    r.service.hostState(ready(['Lights In']))
+    expect(r.sends()).toEqual(['red:Lights In:144,1,0', 'green:Lights In:144,3,0'])
+  })
+
+  it('the first host to come up gets no resync', () => {
+    const r = rig()
+    r.service.engineCommand(send('Lights In', [0x90, 1, 0], 'x'))
+    r.service.hostState(ready(['Lights In']))
+    expect(r.sends()).toEqual(['x:Lights In:144,1,0'])
+    expect(r.failed).toEqual([])
+  })
+
+  it('a note turned on again after its off was lost is not turned off by the resync', () => {
+    const r = rig()
+    r.service.hostState(ready())
+    r.service.engineCommand(send('Lights In', [0x90, 1, 127], 'a'))
+    r.service.engineCommand(send('Lights In', [0x90, 1, 0], 'a'))
+    r.service.hostGone()
+    r.service.engineCommand(send('Lights In', [0x90, 1, 127], 'b'))
+    r.sent.length = 0
+    r.service.hostState(ready())
+    expect(r.sends()).toEqual(['b:Lights In:144,1,127'])
   })
 
   it('test sends: refused without an output, while starting, or to a port that is not connected', () => {
     const none = rig({ port: null })
     none.service.hostState(ready())
-    expect(none.service.test({ kind: 'note', channel: 1, note: 1, velocity: 127 }, null, false)).toEqual({ ok: false, error: expect.stringMatching(/No MIDI output/) })
+    expect(none.service.test({ kind: 'note', channel: 1, note: 1, velocity: 127 }, null, false)).toEqual({ ok: false, error: expect.stringMatching(/No MIDI output/) as string })
     const r = rig()
     const msg = { kind: 'note' as const, channel: 1, note: 5, velocity: 127 }
     expect(r.service.test(msg, null, false).ok).toBe(false)
@@ -113,10 +159,7 @@ describe('MIDI service (main side)', () => {
     expect(r.service.test({ kind: 'program-change', channel: 1, program: 1 }, null, true).ok).toBe(false)
     expect(r.service.test(msg, null, false)).toEqual({ ok: true, port: 'Lights In', message: 'Sent Note 5 (F-1) ch 1 to "Lights In".' })
     expect(r.service.test(msg, null, true).ok).toBe(true)
-    expect(r.sent.filter((c) => c.kind === 'send')).toEqual([
-      { kind: 'send', port: 'Lights In', bytes: [0x90, 5, 127] },
-      { kind: 'send', port: 'Lights In', bytes: [0x90, 5, 0] },
-    ])
+    expect(r.sends()).toEqual(['-:Lights In:144,5,127', '-:Lights In:144,5,0'])
   })
 
   it('refresh asks the host and answers with its report, or the current state after a timeout', async () => {
@@ -126,19 +169,28 @@ describe('MIDI service (main side)', () => {
     const cmd = r.sent.at(-1)
     expect(cmd?.kind).toBe('refresh')
     r.service.hostState(ready(['New port'], cmd?.kind === 'refresh' ? cmd.refreshId : null))
-    await expect(p).resolves.toEqual({ host: 'ready', error: null, outputs: ['New port'] })
+    await expect(p).resolves.toEqual({ host: 'ready', error: null, outputs: ['New port'], waitingOffs: [] })
     const late = r.service.refresh()
     r.timers.advance(MIDI_REFRESH_TIMEOUT_MS)
-    await expect(late).resolves.toEqual({ host: 'ready', error: null, outputs: ['New port'] })
+    await expect(late).resolves.toEqual({ host: 'ready', error: null, outputs: ['New port'], waitingOffs: [] })
   })
 
-  it('needs a flush before quitting only when something was sent since the last one; the flush turns notes off', async () => {
+  it('passes on the note-offs the host is keeping for a port that is gone', () => {
+    const r = rig()
+    r.service.hostState({ ...ready([]), waitingOffs: [{ port: 'Lights In', count: 2 }] })
+    expect(r.published.at(-1)?.waitingOffs).toEqual([{ port: 'Lights In', count: 2 }])
+  })
+
+  it('a flush with allOff turns off every note main has turned on (from its own ledger), then waits for the host', async () => {
     const r = rig()
     r.service.hostState(ready())
     expect(r.service.needsFlush()).toBe(false)
-    r.service.engineCommand(send('Lights In', [0x90, 1, 127]))
+    r.service.engineCommand(send('Lights In', [0x92, 7, 127], 'held'))
+    r.service.engineCommand(send('Other', [0x90, 1, 127], 'held2'))
     expect(r.service.needsFlush()).toBe(true)
+    r.sent.length = 0
     const done = r.service.flush(true, 1_000)
+    expect(r.sends()).toEqual(['-:Lights In:146,7,0', '-:Other:144,1,0'])
     const cmd = r.sent.at(-1)
     expect(cmd).toEqual({ kind: 'flush', requestId: expect.any(Number) as number, allOff: true })
     r.service.ack(cmd?.kind === 'flush' ? cmd.requestId : -1)
@@ -150,11 +202,32 @@ describe('MIDI service (main side)', () => {
     await expect(timedOut).resolves.toBe(false)
   })
 
-  it('a Web MIDI the host could not open reports why', () => {
+  it('quitting while the host is being recreated: the flush waits for the new host (within its limit) instead of dropping the queue', async () => {
     const r = rig()
-    r.service.hostState({ available: false, error: 'MIDI is not available on this computer (denied).', outputs: [], refreshId: null })
-    expect(r.service.current()).toEqual({ host: 'unavailable', error: 'MIDI is not available on this computer (denied).', outputs: [] })
-    expect(r.service.test({ kind: 'note', channel: 1, note: 1, velocity: 1 }, null, false)).toEqual({ ok: false, error: 'MIDI is not available on this computer (denied).' })
+    r.service.hostState(ready())
+    r.service.engineCommand(send('Lights In', [0x90, 4, 127], 'a'))
+    r.service.hostGone()
+    r.service.engineCommand(send('Lights In', [0x90, 4, 0], 'a'))
+    expect(r.service.needsFlush()).toBe(true)
+    const done = r.service.flush(true, 1_000)
+    r.timers.advance(300)
+    r.sent.length = 0
+    r.service.hostState(ready())
+    expect(r.sends()).toEqual(['a:Lights In:144,4,0'])
+    const cmd = r.sent.at(-1)
+    expect(cmd?.kind).toBe('flush')
+    r.service.ack(cmd?.kind === 'flush' ? cmd.requestId : -1)
+    await expect(done).resolves.toBe(true)
+  })
+
+  it('a flush for a host that never comes back gives up at its limit', async () => {
+    const r = rig()
+    r.service.hostState(ready())
+    r.service.engineCommand(send('Lights In', [0x90, 4, 127], 'a'))
+    r.service.hostGone()
+    const done = r.service.flush(true, 1_000)
+    r.timers.advance(1_000)
+    await expect(done).resolves.toBe(false)
   })
 
   it('wanted ports: the show default and every cue override, once each', () => {

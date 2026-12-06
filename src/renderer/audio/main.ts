@@ -48,10 +48,12 @@ const offProbe = window.cue.on('media.probe', (req) => {
 })
 
 const midi = new MidiHost({
-  // Never SysEx: the permission policy refuses it anyway (src/main/media/permissions.ts).
+  // Never SysEx. Electron's permission for Web MIDI also covers SysEx, so this is where it is kept
+  // out: asked for without it, refused if granted anyway, and only channel messages are sent (midi.ts).
   requestAccess: () => navigator.requestMIDIAccess({ sysex: false }),
   report: (state) => window.cue.send('midi.state', state),
   ack: (requestId) => window.cue.send('midi.ack', { requestId }),
+  failed: (report) => window.cue.send('midi.failed', report),
   log: (level, message, err) => log(level, `midi: ${message}`, err),
 })
 const offMidi = window.cue.on('midi.command', (cmd) => {
