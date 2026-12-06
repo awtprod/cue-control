@@ -1625,7 +1625,7 @@ test('the Save As retry preserves edits when media path mapping fails', async ()
   mkdirSync(folder)
   const target = join(folder, 'retry.cueshow')
   const original = JSON.parse(readFileSync(showPath, 'utf8')) as ReturnType<typeof createShow>
-  const mapping = Object.fromEntries(original.scenes.flatMap((s) => s.cues.flatMap((c) => c.type === 'light' || c.media === null ? [] : [[c.media.path, join(originalFolder, c.media.path)]])))
+  const mapping = Object.fromEntries(original.scenes.flatMap((s) => s.cues.flatMap((c) => c.type === 'light' || c.type === 'midi' || c.media === null ? [] : [[c.media.path, join(originalFolder, c.media.path)]])))
   await (app as ElectronApplication).evaluate(({ dialog, ipcMain }, { filePath, mapped }) => {
     dialog.showSaveDialog = () => Promise.resolve({ canceled: false, filePath })
     ipcMain.removeHandler('show.mapMediaPaths')

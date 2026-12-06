@@ -12,7 +12,7 @@ import { firstFreeAddress, newDmxFixture } from '../../../src/renderer/control/m
 import { groupSteps, standbyStep, stepInfo } from '../../../src/renderer/control/model/steps'
 import { createAudioCue, createLightCue, createShow, createVideoCue } from '../../../src/shared/defaults'
 import { parseShowJson } from '../../../src/shared/load'
-import type { AudioCue, Cue, Show } from '../../../src/shared/schema'
+import { isMediaCue, type AudioCue, type Cue, type Show } from '../../../src/shared/schema'
 
 const demo = (): Show => parseShowJson(readFileSync(join(__dirname, '../../../examples/demo.cueshow'), 'utf8'))
 const ids = (show: Show, sceneIndex = 0) => show.scenes[sceneIndex]?.cues.map((c) => c.id) ?? []
@@ -93,7 +93,7 @@ describe('envelope', () => {
       for (const c of s.cues) {
         variants.push(c)
         variants.push({ ...c, timing: { ...c.timing, durationMs: 4_000 } })
-        if (c.type !== 'light') {
+        if (isMediaCue(c)) {
           variants.push({ ...c, loop: true })
           variants.push({ ...c, inMs: 500, outMs: 2_000 })
           variants.push({ ...c, outMs: 99_999 })

@@ -2,11 +2,12 @@
 // model's words ("release: replaced", "after-previous").
 
 import type { InstanceStatus } from '../../../shared/engine'
+import { holdsNote, midiPortOf } from '../../../shared/midi'
 import type { Cue, CueRelease, CueTrigger, CueType, Show } from '../../../shared/schema'
 import { endsWithFile, mediaLiveMs } from './envelope'
 import { formatMs, formatRemaining } from './format'
 
-export const TYPE_LABEL: Record<CueType, string> = { audio: 'Audio', video: 'Video', light: 'Light' }
+export const TYPE_LABEL: Record<CueType, string> = { audio: 'Audio', video: 'Video', light: 'Light', midi: 'MIDI' }
 
 export const TRIGGER_OPTIONS: ReadonlyArray<{ value: CueTrigger; label: string; short: string }> = [
   { value: 'go', label: 'When GO is pressed', short: 'GO' },
@@ -56,12 +57,20 @@ export function replacedWording(type: CueType, layer = 0): string {
       return layer === 0 ? 'the next background picture on this output starts' : `the next picture on overlay ${layer} of this output starts`
     case 'light':
       return 'later looks take over its lights'
+    case 'midi':
+      return 'the next MIDI cue on its output and channel starts'
   }
 }
 
 export function releaseOptions(type: CueType): ReadonlyArray<{ value: ReleaseKind; label: string }> {
   const replaced =
-    type === 'audio' ? 'Until the next audio cue of its kind starts' : type === 'video' ? 'Until the next picture on its output and layer starts' : 'Until later looks take over its lights'
+    type === 'audio'
+      ? 'Until the next audio cue of its kind starts'
+      : type === 'video'
+        ? 'Until the next picture on its output and layer starts'
+        : type === 'midi'
+          ? 'Until the next MIDI cue on its output and channel starts'
+          : 'Until later looks take over its lights'
   return [
     { value: 'none', label: 'Nothing else (only its own end, or by hand)' },
     { value: 'replaced', label: replaced },
@@ -76,6 +85,7 @@ export function describeNaturalEnd(cue: Cue): string {
   const fixed = cue.timing.durationMs
   if (fixed !== null) return `lives for ${formatMs(fixed)}`
   if (cue.type === 'light') return 'holds its look'
+  if (cue.type === 'midi') return holdsNote(cue) ? 'holds its note' : 'sends its message and finishes'
   if (cue.media === null) return 'has no file yet'
   if (cue.media.kind === 'image') return 'stays on screen'
   if (cue.type === 'video' && cue.holdLastFrame) return 'plays, then holds its last frame'
@@ -110,6 +120,7 @@ export function describeRelease(release: CueRelease, type: CueType, show: Show |
 export function isOpenEnded(cue: Cue): boolean {
   if (cue.timing.durationMs !== null) return false
   if (cue.type === 'light') return true
+  if (cue.type === 'midi') return holdsNote(cue)
   if (cue.media === null || endsWithFile(cue)) return false
   return cue.media.kind === 'image' || (cue.type === 'video' && cue.holdLastFrame) || cue.loop || mediaLiveMs(cue) === null
 }
@@ -121,6 +132,7 @@ const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
  * "Plays to the end (3 s), or ends earlier at the next GO. Fades out over 1 s."
  */
 export function describeEnding(cue: Cue, show: Show | null): string {
+  if (cue.type === 'midi') return describeMidiEnding(cue, show)
   const natural = describeNaturalEnd(cue)
   const layer = cue.type === 'video' ? cue.layer : 0
   const release = describeRelease(cue.release, cue.type, show, layer)
@@ -159,6 +171,26 @@ export function describeEnding(cue: Cue, show: Show | null): string {
   sentence = `${cap(sentence)}.`
   if (endsWithFile(cue)) return fo > 0 && release !== null ? `${sentence} Ending early, it fades out ${fade}.` : sentence
   return sentence + (fo > 0 ? ` Fades out ${fade}.` : ' Cuts out with no fade.')
+}
+
+/** A MIDI cue's ending (DESIGN.md 4.7): no fades; a held note is turned off with velocity 0. */
+function describeMidiEnding(cue: Extract<Cue, { type: 'midi' }>, show: Show | null): string {
+  const fixed = cue.timing.durationMs
+  const release = describeRelease(cue.release, 'midi', show)
+  const fades = cue.timing.fadeInMs > 0 || cue.timing.fadeOutMs > 0 ? ' Fade times do not apply to MIDI.' : ''
+  const port = show === null ? cue.outputName : midiPortOf(cue, show.settings)
+  const where = port === null ? ' No MIDI output is chosen yet.' : ''
+  if (!holdsNote(cue)) {
+    if (fixed === null) return `Sends its message once and finishes at once.${where}${fades}`
+    const early = release === null ? '' : `, or ends earlier ${cue.release.on === 'next-go' ? 'at the next GO' : release.replace(/^until /, 'when ')}`
+    return `Sends its message, then lives for ${formatMs(fixed)}${early}. Nothing is sent when it ends.${where}${fades}`
+  }
+  let sentence: string
+  if (fixed !== null) {
+    const early = release === null ? '' : `, or ends earlier ${cue.release.on === 'next-go' ? 'at the next GO' : release.replace(/^until /, 'when ')}`
+    sentence = `Holds its note for ${formatMs(fixed)}${early}.`
+  } else sentence = release === null ? 'Holds its note until you end it.' : `Holds its note ${release}.`
+  return `${sentence} When it ends, the same note is sent with velocity 0 (off).${where}${fades}`
 }
 
 /** Short ending for a cue row, e.g. "to end · next GO". */

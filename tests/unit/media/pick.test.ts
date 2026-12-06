@@ -138,8 +138,14 @@ describe('permissions', () => {
   const q = (permission: string, kind: 'request' | 'check', mediaTypes: string[] = [], fromOurWindow = true, mainFrame = true) =>
     allowPermission({ permission, kind, mediaTypes, fromOurWindow, mainFrame })
 
-  it('our windows may select speakers and read audio device labels; nothing else, and nobody else', () => {
+  it('our windows may select speakers, read audio device labels and use MIDI without SysEx; nothing else, and nobody else', () => {
     expect(q('speaker-selection', 'request')).toBe(true)
+    expect(q('midi', 'request')).toBe(true)
+    expect(q('midi', 'check')).toBe(true)
+    expect(q('midiSysex', 'request')).toBe(false)
+    expect(q('midiSysex', 'check')).toBe(false)
+    expect(q('midi', 'request', [], false)).toBe(false)
+    expect(q('midi', 'check', [], true, false)).toBe(false)
     expect(q('media', 'check', ['audio'])).toBe(true)
     expect(q('media', 'check', ['video'])).toBe(false)
     expect(q('media', 'request', ['audio'])).toBe(false) // never capture
@@ -154,7 +160,7 @@ describe('permissions', () => {
   })
 
   it('item 10: the operator UI gets no clipboard, notification or fullscreen permission (default deny)', () => {
-    for (const p of ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen', 'geolocation', 'display-capture', 'midi', 'openExternal', 'hid', 'serial', 'usb', 'unknown']) {
+    for (const p of ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen', 'geolocation', 'display-capture', 'midiSysex', 'openExternal', 'hid', 'serial', 'usb', 'unknown']) {
       expect(q(p, 'request')).toBe(false)
       expect(q(p, 'check')).toBe(false)
     }

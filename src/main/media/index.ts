@@ -5,7 +5,7 @@
 
 import { app, dialog, screen, session, type BrowserWindow, type Session } from 'electron'
 import type { RendererMediaCommand } from '../../shared/ipc'
-import type { MediaKind } from '../../shared/schema'
+import { isMediaCue, type MediaKind } from '../../shared/schema'
 import type { MainContext, SliceRegister } from '../context'
 import { allowDevice, allowPermission } from './permissions'
 import { pickMedia, reprobeMedia } from './pick'
@@ -261,7 +261,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
       reprobeMedia(cueId, {
         findRef: (id) => {
           for (const scene of ctx.show.current().scenes) {
-            for (const cue of scene.cues) if (cue.id === id) return cue.type === 'light' ? null : cue.media
+            for (const cue of scene.cues) if (cue.id === id) return isMediaCue(cue) ? cue.media : null
           }
           return null
         },

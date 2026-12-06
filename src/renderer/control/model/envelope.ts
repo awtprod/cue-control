@@ -2,7 +2,7 @@
 // envelope editor in the inspector and the mini envelope in every cue row.
 
 import { applyCurve } from '../../../shared/curves'
-import type { Cue, CueTiming, Curve } from '../../../shared/schema'
+import { isMediaCue, type Cue, type CueTiming, type Curve } from '../../../shared/schema'
 import { MAX_TIME_MS } from '../../../shared/schema'
 
 /**
@@ -16,7 +16,7 @@ export function naturalLiveMs(cue: Cue): number | null {
 
 /** Live time the media alone would give (ignoring a fixed duration). null = no natural end. */
 export function mediaLiveMs(cue: Cue): number | null {
-  if (cue.type === 'light') return null
+  if (!isMediaCue(cue)) return null
   const media = cue.media
   if (media === null || media.kind === 'image') return null
   if (cue.type === 'video' && cue.holdLastFrame) return null
@@ -33,7 +33,7 @@ export function mediaLiveMs(cue: Cue): number | null {
  * player's end-of-file and the cue then ends with a cut (DESIGN.md 4.3). Not open-ended.
  */
 export function endsWithFile(cue: Cue): boolean {
-  if (cue.timing.durationMs !== null || cue.type === 'light' || cue.media === null) return false
+  if (cue.timing.durationMs !== null || !isMediaCue(cue) || cue.media === null) return false
   if (cue.media.kind === 'image' || cue.loop || (cue.type === 'video' && cue.holdLastFrame)) return false
   return mediaLiveMs(cue) === null
 }

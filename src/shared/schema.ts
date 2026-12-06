@@ -33,6 +33,11 @@ export const ShowSettingsSchema = z.object({
   panicFadeMs: clamped(0, 60_000).default(1_500),
   audioOutputDeviceId: z.string().nullable().default(null),
   autoAdvanceScenes: z.boolean().default(true),
+  /**
+   * The MIDI output port MIDI cues send to unless they name their own, matched by the port's name.
+   * null = no MIDI output chosen. Files without it load as null.
+   */
+  midiOutputName: z.string().min(1).nullable().default(null),
 })
 export type ShowSettings = z.infer<typeof ShowSettingsSchema>
 
@@ -151,11 +156,46 @@ export const LightCueSchema = z.object({
 })
 export type LightCue = z.infer<typeof LightCueSchema>
 
-export const CueSchema = z.discriminatedUnion('type', [AudioCueSchema, VideoCueSchema, LightCueSchema])
+export const MIDI_CHANNEL_MIN = 1
+export const MIDI_CHANNEL_MAX = 16
+const midiChannel = clampedInt(MIDI_CHANNEL_MIN, MIDI_CHANNEL_MAX)
+const midiData = clampedInt(0, 127)
+
+/**
+ * What a MIDI cue sends (DESIGN.md 3). Channels are 1..16 as people count them. A note's velocity
+ * is 1..127: velocity 0 is how the note is turned off again (`offAtEnd`).
+ */
+export const MidiMessageSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('note'), channel: midiChannel, note: midiData, velocity: clampedInt(1, 127).default(127) }),
+  z.object({ kind: z.literal('control-change'), channel: midiChannel, controller: midiData, value: midiData }),
+  z.object({ kind: z.literal('program-change'), channel: midiChannel, program: midiData }),
+])
+export type MidiMessage = z.infer<typeof MidiMessageSchema>
+export type MidiMessageKind = MidiMessage['kind']
+
+export const MidiCueSchema = z.object({
+  ...cueBaseShape,
+  type: z.literal('midi'),
+  message: MidiMessageSchema,
+  /** Note only: when the cue ends, send the same note with velocity 0. Ignored for other kinds. */
+  offAtEnd: z.boolean().default(true),
+  /** The output port's name; null = the show's `settings.midiOutputName`. */
+  outputName: z.string().min(1).nullable().default(null),
+})
+export type MidiCue = z.infer<typeof MidiCueSchema>
+
+export const CueSchema = z.discriminatedUnion('type', [AudioCueSchema, VideoCueSchema, LightCueSchema, MidiCueSchema])
 export type Cue = z.infer<typeof CueSchema>
 export type CueType = Cue['type']
 /** Fields every cue has, whatever its type. */
 export type CueBase = Pick<AudioCue, keyof typeof cueBaseShape>
+/** Cues that play a media file. */
+export type MediaCue = AudioCue | VideoCue
+
+/** True for the cue types that play a media file (audio and video). */
+export function isMediaCue<C extends Cue>(cue: C): cue is Extract<C, MediaCue> {
+  return cue.type === 'audio' || cue.type === 'video'
+}
 
 export const SceneSchema = z.object({
   id,
@@ -278,6 +318,7 @@ export const ShowSchema = z.object({
     panicFadeMs: 1_500,
     audioOutputDeviceId: null,
     autoAdvanceScenes: true,
+    midiOutputName: null,
   }),
   videoOutputs: z.array(VideoOutputSchema).default([]),
   lighting: z

@@ -9,7 +9,7 @@ import { MediaTrust, TRUSTED_HOSTS_FILE } from '../../../src/main/mediaTrust'
 import { rebaseMediaPaths, toStoredMediaPath } from '../../../src/main/show/paths'
 import { remapMediaPaths } from '../../../src/renderer/control/model/edits'
 import { createAudioCue, createShow } from '../../../src/shared/defaults'
-import type { Show } from '../../../src/shared/schema'
+import { isMediaCue, type Show } from '../../../src/shared/schema'
 
 function showWithScript(path: string | null): Show {
   const show = createShow('Scripted')
@@ -51,7 +51,7 @@ describe.skipIf(process.platform === 'win32')('rebaseMediaPaths and the script',
     expect(next).not.toBe(show)
     expect(next.script).not.toBe(show.script)
     const cue = next.scenes[0]?.cues[0]
-    expect(cue && cue.type !== 'light' ? cue.media?.path : null).toBe('/a/media/a.wav')
+    expect(cue && isMediaCue(cue) ? cue.media?.path : null).toBe('/a/media/a.wav')
   })
 })
 
@@ -76,7 +76,7 @@ describe('remapMediaPaths and the script', () => {
     const next = remapMediaPaths(show, new Map([['s.pdf', 't.pdf'], ['a.wav', 'b.wav']]))
     expect(next.script?.path).toBe('t.pdf')
     const cue = next.scenes[0]?.cues[0]
-    expect(cue && cue.type !== 'light' ? cue.media?.path : null).toBe('b.wav')
+    expect(cue && isMediaCue(cue) ? cue.media?.path : null).toBe('b.wav')
   })
 })
 

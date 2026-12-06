@@ -1,7 +1,9 @@
 // The hidden audio window (DESIGN.md 2): plays audio cues with Web Audio and probes files the
 // operator picks. Listens to `media.command` / `media.probe`, answers `media.event` / `media.probeResult`.
+// It also hosts the MIDI output (midi.ts): `midi.command` in, `midi.state` / `midi.ack` out.
 
 import type { MediaEvent } from '../../shared/engine'
+import { MidiHost } from './midi'
 import { AudioPlayer } from './player'
 import { probeMedia } from './probe'
 
@@ -45,9 +47,27 @@ const offProbe = window.cue.on('media.probe', (req) => {
   )
 })
 
+const midi = new MidiHost({
+  // Never SysEx: the permission policy refuses it anyway (src/main/media/permissions.ts).
+  requestAccess: () => navigator.requestMIDIAccess({ sysex: false }),
+  report: (state) => window.cue.send('midi.state', state),
+  ack: (requestId) => window.cue.send('midi.ack', { requestId }),
+  log: (level, message, err) => log(level, `midi: ${message}`, err),
+})
+const offMidi = window.cue.on('midi.command', (cmd) => {
+  try {
+    midi.handle(cmd)
+  } catch (err) {
+    log('error', `midi.command ${cmd.kind} failed`, err)
+  }
+})
+void midi.start()
+
 window.addEventListener('pagehide', () => {
   offCommand()
   offProbe()
+  offMidi()
+  midi.dispose() // turns off every note this page turned on
   player.dispose()
 })
 

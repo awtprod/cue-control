@@ -7,7 +7,7 @@ import { MediaEventSchema } from './engine'
 import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
 import type { ShowProblem } from './problems'
 import type { ScriptLoadResult } from './script'
-import { MediaKindSchema, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
+import { MediaKindSchema, MidiMessageSchema, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
 
 export * from './ipcChannels'
 
@@ -88,6 +88,32 @@ export type TestOutputResult = { ok: true; proof: TestOutputProof; message: stri
  */
 export type IdentifyResult = { ok: true; message: string } | { ok: false; error: string }
 
+/**
+ * The MIDI output (DESIGN.md 4.7 and 6), as main knows it from the window that hosts Web MIDI.
+ * `host`: 'starting' until that window has reported (and while it is being recreated), 'ready'
+ * once it has, 'unavailable' when there is no MIDI here at all (`error` says why: Web MIDI refused
+ * or missing, or no host window in this run). `outputs`: names of the output ports connected now.
+ */
+export interface MidiStatus {
+  host: 'starting' | 'ready' | 'unavailable'
+  error: string | null
+  outputs: string[]
+}
+
+/** `midi.test`: the message went to the port (nothing confirms a receiver acted on it), or why not. */
+export type MidiTestResult = { ok: true; port: string; message: string } | { ok: false; error: string }
+
+/** Main -> MIDI host window (the hidden audio window). */
+export type MidiHostCommand =
+  /** Send one complete channel message to the port with this name (dropped when it is not connected). */
+  | { kind: 'send'; port: string; bytes: number[] }
+  /** The port names the show uses: open them now, and again whenever one (re)appears. */
+  | { kind: 'want'; ports: string[] }
+  /** Ask the system for its MIDI ports again, then answer `midi.state` with this `refreshId`. */
+  | { kind: 'refresh'; refreshId: number }
+  /** Answer `midi.ack` once everything before this is sent; `allOff` first turns off every note still on. */
+  | { kind: 'flush'; requestId: number; allOff: boolean }
+
 // ---------- invoke: request schemas ----------
 
 const none = z.undefined()
@@ -141,6 +167,15 @@ export const invokeRequestSchemas = {
   'script.pick': none,
   /** Reads the loaded show's script again (the path comes from main's copy of the show). */
   'script.load': none,
+  /** The MIDI output's state now. */
+  'midi.status': none,
+  /** Ask the system for its MIDI output ports again; answers the new state (bounded wait). */
+  'midi.refresh': none,
+  /**
+   * Inspector "Send" / "Send off": send a message now without firing any cue. `outputName` null =
+   * the show's output. `off`: the note's off (velocity 0); refused for other kinds.
+   */
+  'midi.test': z.object({ message: MidiMessageSchema, outputName: z.string().min(1).max(512).nullable(), off: z.boolean().default(false) }),
 } as const satisfies Record<InvokeChannel, z.ZodType>
 
 export interface InvokeResults {
@@ -177,6 +212,9 @@ export interface InvokeResults {
   'script.pick': ScriptLoadResult | null
   /** null when the loaded show has no script. */
   'script.load': ScriptLoadResult | null
+  'midi.status': MidiStatus
+  'midi.refresh': MidiStatus
+  'midi.test': MidiTestResult
 }
 
 /** Cues of the loaded show whose media file cannot be read (missing, unreadable, or unresolvable). */
@@ -231,6 +269,18 @@ export const sendPayloadSchemas = {
     height: z.number().int().positive().max(100_000).nullable(),
     error: z.string().max(2_000).nullable(),
   }),
+  /**
+   * MIDI host (audio window) -> main: Web MIDI's state. Sent when the page starts, whenever a port
+   * comes or goes, and as the answer to a `refresh` (with its `refreshId`).
+   */
+  'midi.state': z.object({
+    available: z.boolean(),
+    error: z.string().max(2_000).nullable(),
+    outputs: z.array(z.string().max(512)).max(512),
+    refreshId: z.number().int().nonnegative().nullable().default(null),
+  }),
+  /** MIDI host -> main: everything up to the `flush` with this id has been handed to the system. */
+  'midi.ack': z.object({ requestId: z.number().int().nonnegative() }),
 } as const satisfies Record<SendChannel, z.ZodType>
 
 export type SendPayload<C extends SendChannel> = z.input<(typeof sendPayloadSchemas)[C]>
@@ -363,6 +413,10 @@ export interface EventPayloads {
   'ble.devices': BleDeviceList
   'media.command': RendererMediaCommand
   'media.probe': MediaProbeRequest
+  /** Main -> the MIDI host window (the hidden audio window). */
+  'midi.command': MidiHostCommand
+  /** Main -> control: the MIDI output's state, whenever it changes. */
+  'midi.status': MidiStatus
 }
 export type EventPayload<C extends EventChannel> = EventPayloads[C]
 
