@@ -685,3 +685,9 @@ button:disabled:has(.busy-note) { opacity: 0.9; }
 .current-panel .standby-lead, .transport-cue-panels .standby-lead { font-size: clamp(14px, 1.4vw, 22px); }
 .current-chip { border: 1px solid var(--live); border-radius: 999px; font-size: 12px; padding: 1px 7px; }
 .standby-btn { min-width: 32px; height: 27px; border-radius: 5px; font-size: 9px; font-weight: 750; border-color: var(--line); color: var(--muted); }
+
+/* Playing is distinct from yellow Next. The Queue/NEXT control keeps its own meaning. */
+.cue-row.playing { background: #491c29; box-shadow: inset 4px 0 #ff526f; }
+.cue-row.playing.selected { background: linear-gradient(90deg, #491c29 30%, var(--select)); }
+.cue-row.playing .live-cell.on { color: #ff9baa; }
+.playing-row-badge { flex: none; border: 1px solid #ff526f; color: #ffdce3; background: #751f35; border-radius: 4px; padding: 0 4px; font-size: 10px; font-weight: 750; }
