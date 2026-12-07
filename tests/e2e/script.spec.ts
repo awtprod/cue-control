@@ -8,7 +8,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
-import { createLightCue, createScene, createShow } from '../../src/shared/defaults'
+import { createAudioCue, createLightCue, createScene, createShow } from '../../src/shared/defaults'
 import type { CueApi } from '../../src/shared/ipc'
 
 type CueWindow = Window & { cue: CueApi }
@@ -550,4 +550,36 @@ test('teleprompter scrolls at the selected speed, pauses on scene changes and ne
   await expect(start).toHaveText('Start scroll')
   await expect.poll(top).toBe(0)
   await expect(page.getByTestId('now-running')).toHaveText('Nothing playing')
+})
+
+test('teleprompter only auto-starts after the first running cue, with manual Start still available', async () => {
+  const show = createShow('Auto-start operator scroll')
+  const scene = createScene('First')
+  const tone = createAudioCue({ name: 'Background bed', loop: true, script: { block: 1, y: 0 }, media: { path: join(root, 'examples/media/tone.ogg'), kind: 'audio', durationMs: 3000, width: null, height: null } })
+  scene.cues.push(tone, createLightCue({ name: 'Next cue' }))
+  show.scenes = [scene]
+  show.script = { path: 'rehearsal.txt', sceneRanges: { [scene.id]: { start: 0, end: 180 } } }
+  writeFileSync(join(dir, 'rehearsal.txt'), Array.from({ length: 180 }, (_, n) => `Rehearsal line ${n + 1}`).join('\n'))
+  const file = join(dir, 'auto-scroll.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+  const page = await launch(file)
+  await page.getByTestId('toggle-script').click()
+  await page.getByTestId('teleprompter-mode').click()
+  const start = page.getByTestId('prompt-start-pause')
+  await expect(page.getByTestId('prompt-auto')).toBeChecked()
+  await page.locator(`[data-testid="cue-row"][data-cue-id="${tone.id}"] [data-testid="set-standby"]`).click()
+  await expect(start).toHaveText('Start scroll')
+  await expect(page.getByTestId('now-running')).toHaveText('Nothing playing')
+  await page.getByTestId('go').click()
+  await expect(page.getByTestId('now-running')).toContainText('Background bed')
+  await expect(start).toHaveText('Pause scroll')
+  await start.click()
+  await expect(start).toHaveText('Start scroll')
+  const scroll = page.getByTestId('script-scroll')
+  const before = await scroll.evaluate((el) => el.scrollTop)
+  await page.waitForTimeout(200)
+  expect(await scroll.evaluate((el) => el.scrollTop)).toBe(before)
+  await start.click()
+  await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(before)
+  await expect(page.getByTestId('playhead')).toContainText('Next cue')
 })

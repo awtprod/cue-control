@@ -251,6 +251,7 @@ export function ScriptPane() {
   const zoom = useScript((s) => s.zoom)
   const follow = useScript((s) => s.follow)
   const speed = useScript((s) => s.promptSpeed)
+  const autoStart = useScript((s) => s.promptAutoStart)
   const placing = useScript((s) => s.placing)
   const reveal = useScript((s) => s.reveal)
   const editable = useUi((u) => u.mode === 'edit')
@@ -318,6 +319,19 @@ export function ScriptPane() {
   const visibleRange = wholeScript ? undefined : sceneRange
   const sceneName = show.scenes.find((s) => s.id === sceneId)?.name
   const unmapped = !wholeScript && ranges !== undefined && ranges[sceneId ?? ''] === undefined
+  const firstCue = show.scenes.find((s) => s.id === sceneId)?.cues.find((cue) => cue.enabled)?.id
+  const firstLive = useStatus((s) => firstCue === undefined ? null : s.byCue.get(firstCue)?.find((i) => i.state !== 'prewait')?.instanceId ?? null)
+  const lastFirst = useRef({ sceneId, doc, firstLive, fired: firstLive !== null })
+  useEffect(() => {
+    const prior = lastFirst.current
+    const same = prior.sceneId === sceneId && prior.doc === doc
+    // No retroactive start when opening a scene that already has its first cue running.
+    const justStarted = same && !prior.fired && firstLive !== null && prior.firstLive !== firstLive
+    lastFirst.current = { sceneId, doc, firstLive, fired: firstLive !== null || (same && prior.fired) }
+    if (!justStarted || !prompter || !autoStart || placing || unmapped || format === null) return
+    const frame = requestAnimationFrame(() => setScrollRun((run) => run ?? { doc, sceneId, wholeScript, reveal: reveal?.seq }))
+    return () => cancelAnimationFrame(frame)
+  }, [sceneId, doc, firstLive, prompter, autoStart, placing, unmapped, format, wholeScript, reveal])
   useLayoutEffect(() => {
     if (ranges === undefined || wholeScript) return
     if (scrollRef.current) scrollRef.current.scrollTop = 0
@@ -568,6 +582,10 @@ export function ScriptPane() {
           <input id="prompt-pace" data-testid="prompt-speed" aria-label="Teleprompter scroll speed" aria-valuetext={`${speed} pixels per second`}
             type="range" min={PROMPT_MIN} max={PROMPT_MAX} step={5} value={speed} onChange={(e) => c.scripts.setPrefs({ promptSpeed: Number(e.currentTarget.value) })} />
           <output htmlFor="prompt-pace">{speed} px/s</output>
+          <label className="prompt-auto">
+            <input type="checkbox" checked={autoStart} data-testid="prompt-auto" onChange={(e) => c.scripts.setPrefs({ promptAutoStart: e.currentTarget.checked })} />
+            Start on first cue
+          </label>
         </div>
       )}
       <div

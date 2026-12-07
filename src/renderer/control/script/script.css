@@ -97,3 +97,6 @@
 .prompt-controls output { min-width: 52px; font-variant-numeric: tabular-nums; }
 .prompt-dial { position: relative; display: inline-block; width: 18px; height: 18px; border: 1px solid var(--standby); border-radius: 50%; transform: rotate(var(--dial-turn)); }
 .prompt-dial::before { position: absolute; content: ''; left: 7px; top: 1px; width: 2px; height: 6px; border-radius: 1px; background: var(--standby); }
+
+.prompt-auto { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.prompt-controls .prompt-auto input { width: auto; }
