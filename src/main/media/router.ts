@@ -437,7 +437,11 @@ export class MediaRouter {
       e.win = null
       e.state = 'down'
       this.clearTimers(e)
-      win.close()
+      try {
+        win.close()
+      } catch (err) {
+        this.deps.log.error(`could not close the timed-out ${e.label}`, err)
+      }
       this.failAll(e, `The ${e.label} did not load`)
       this.scheduleRecreate(e)
     }, LOAD_TIMEOUT_MS)

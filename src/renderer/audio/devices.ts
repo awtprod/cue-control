@@ -55,6 +55,7 @@ interface Open<C> {
   promise: Promise<C>
   ctx: C | null
   closing: boolean
+  confirmedPresent: boolean
   resumeTimer: unknown
   resumeAttempts: number
   off: () => void
@@ -135,8 +136,9 @@ export class DeviceContexts<C extends ContextLike> {
       }
     }
     for (const o of [...this.open.values()]) {
-      if (o.key === '' || list.has(o.key) || o.ctx === null) continue
-      this.lose(o, 'the audio output device was disconnected', true)
+      if (o.key === '') continue
+      if (list.has(o.key)) o.confirmedPresent = true
+      else if (o.ctx !== null) this.lose(o, 'the audio output device was disconnected', true)
     }
   }
 
@@ -161,13 +163,14 @@ export class DeviceContexts<C extends ContextLike> {
     if (this.disposed) return Promise.reject(new Error('Audio is shutting down'))
     const existing = this.open.get(key)
     if (existing) return existing.promise
-    const o: Open<C> = { key, promise: Promise.resolve(null as unknown as C), ctx: null, closing: false, resumeTimer: null, resumeAttempts: 0, off: () => undefined }
+    const o: Open<C> = { key, promise: Promise.resolve(null as unknown as C), ctx: null, closing: false, confirmedPresent: false, resumeTimer: null, resumeAttempts: 0, off: () => undefined }
     o.promise = this.openContext(o)
     this.open.set(key, o)
     o.promise.catch(() => {
       if (this.open.get(key) !== o) return
       this.open.delete(key)
-      if (key !== '') this.unavailable.add(key)
+      // A refresh confirmed this device while selection was pending. Let the next cue retry.
+      if (key !== '' && !o.confirmedPresent) this.unavailable.add(key)
     })
     return o.promise
   }

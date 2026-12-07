@@ -264,6 +264,18 @@ describe('media router: player events (item 7)', () => {
 })
 
 describe('media router: loading, crashes and recovery', () => {
+  it('fails queued cues and recreates a timed-out window even if closing it throws', () => {
+    router.start()
+    const first = win(AUDIO_KEY)
+    vi.spyOn(first, 'close').mockImplementationOnce(() => { throw new Error('destroy failed') })
+    router.handle(play(audioCue, 'a'))
+    clock.advance(LOAD_TIMEOUT_MS)
+    expect(events).toMatchObject([{ kind: 'error', instanceId: 'a' }])
+    expect(log.lines.some((line) => line.includes('could not close the timed-out audio window'))).toBe(true)
+    clock.advance(RECREATE_BASE_MS)
+    expect(win(AUDIO_KEY)).not.toBe(first)
+  })
+
   it.each(['placement', 'load timeout'])('gives a replacement its own hang watchdog after %s', (cause) => {
     router.start()
     const key = outputKey('o1')

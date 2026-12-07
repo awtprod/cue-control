@@ -704,6 +704,18 @@ test('a change main rejects pauses GO, fire, standby and Save until it is undone
   await page.keyboard.press('Escape')
   await expect(instance(page, 'cue-house-music')).toHaveAttribute('data-state', 'fading-out')
 
+  // Cancel New and Open without losing the rejected cue edit.
+  await sizeControl(1100, 700)
+  const confirmation = page.getByTestId('confirm')
+  for (const action of ['new-show', 'open']) {
+    await page.getByTestId(action).click()
+    await expect(confirmation).toContainText('Drop the changes that were not applied?')
+    if (action === 'new-show') await page.screenshot({ path: test.info().outputPath('rejected-edit-discard.png') })
+    await confirmation.getByRole('button', { name: 'Cancel' }).click()
+    await expect(confirmation).toHaveCount(0)
+    await expect(row(page, 'Never applied')).toHaveCount(1)
+  }
+
   // Undo back to the last applied version recovers; the next change is accepted.
   await setReject(a, false)
   await page.getByTestId('sync-undo').click()

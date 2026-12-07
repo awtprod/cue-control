@@ -215,16 +215,19 @@ export class ShowSession {
       if (retryMediaPaths && rebase.running === null) this.runRebase(rebase)
       if (!(await this.settled())) return false
     }
-    if (this.timer !== null) {
-      this.deps.clearTimer(this.timer)
-      this.timer = null
-      this.send()
-    } else if (this.hasUnsent() && this.inFlight.size === 0) {
+    if (this.timer === null && this.hasUnsent() && this.inFlight.size === 0) {
       // Not accepted yet (a rejected edit): try once more.
       this.send()
     }
-    while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight])
-    return this.inSync()
+    while (true) {
+      if (this.timer !== null) {
+        this.deps.clearTimer(this.timer)
+        this.timer = null
+        this.send()
+      }
+      if (this.inFlight.size === 0) return this.inSync()
+      await Promise.allSettled([...this.inFlight])
+    }
   }
 
   /** Run a New / Open / Save action. `show.changed` events during it are treated accordingly. */
@@ -347,10 +350,6 @@ export class ShowSession {
     // Main's copy knows nothing of the MIDI ports connected here: check again when we do.
     this.problems = this.problemContext.midiOutputs != null ? findProblems(state.show, this.problemContext) : state.problems
     this.store.set(this.derive(createHistory(state.show), { filePath: state.filePath, mainDirty: state.dirty, syncError: null }))
-  }
-
-  dismissSyncError(): void {
-    this.patch({ syncError: null })
   }
 
   private setHistory(history: History<Show>, immediate = false): void {

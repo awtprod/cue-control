@@ -193,6 +193,49 @@ describe('the controller refuses to act on a show main has not accepted (blocker
     expect(c.ui.get().toasts.filter((t) => t.kind === 'error' && /Set standby/.test(t.text))).toEqual([])
   })
 
+  it('does not dispatch GO, Fire, or Standby after the show changes during a flush', async () => {
+    let finish: (result: ReplaceResult) => void = () => undefined
+    const { api, calls } = fakeApi(() => new Promise((resolve) => { finish = resolve }))
+    const c = new Controller(api, stateOf(demo()))
+    c.connect()
+    await Promise.resolve()
+    c.change(rename('Pending'))
+    const transport = [c.go(), c.fire('cue-house-music'), c.setStandby('cue-bows')]
+    c.session.onShowChanged({ ...stateOf(demo(), '/shows/other.cueshow'), cause: 'open' })
+    finish({ ok: true })
+    await Promise.all(transport)
+    expect(calls.filter((ch) => ['transport.go', 'transport.fire', 'transport.setPlayhead'].includes(ch))).toEqual([])
+    await c.fire('cue-house-music')
+    expect(calls).toContain('transport.fire')
+  })
+
+  it.each(['new', 'open'] as const)('asks before discarding when the final %s flush rejects', async (kind) => {
+    let finish: (result: ReplaceResult) => void = () => undefined
+    const { api, calls } = fakeApi(() => new Promise((resolve) => { finish = resolve }))
+    const c = new Controller(api, stateOf(demo()))
+    c.change(badEnttec)
+    const swapping = kind === 'new' ? c.newShow() : c.openShow()
+    finish({ ok: false, error: 'Invalid output' })
+    await swapping
+    expect(calls).not.toContain(`show.${kind}`)
+    const confirm = c.ui.get().confirm
+    expect(confirm?.title).toBe('Drop the changes that were not applied?')
+    confirm?.onConfirm()
+    expect(calls).toContain(`show.${kind}`)
+  })
+
+  it('does not delete a scene from a newly opened copy of the same show', () => {
+    const { api, calls } = fakeApi(() => ({ ok: true }))
+    const c = new Controller(api, stateOf(demo()))
+    c.deleteScene('scene-preshow')
+    const confirmation = c.ui.get().confirm
+    expect(confirmation).not.toBeNull()
+    c.session.onShowChanged({ ...stateOf(demo(), '/shows/copy.cueshow'), cause: 'open' })
+    confirmation?.onConfirm()
+    expect(c.session.show.scenes.some((scene) => scene.id === 'scene-preshow')).toBe(true)
+    expect(calls).not.toContain('show.replace')
+  })
+
   it('New and Open are refused in Show mode (item 3)', async () => {
     const { api, calls } = fakeApi(() => ({ ok: true }))
     const c = new Controller(api, stateOf(demo()))
@@ -210,6 +253,20 @@ describe('the controller refuses to act on a show main has not accepted (blocker
 describe('replies out of order (item 11)', () => {
   beforeEach(() => vi.useFakeTimers())
   afterEach(() => vi.useRealTimers())
+
+  it('flush sends an edit debounced while an earlier replace is in flight', async () => {
+    let finish: (result: ReplaceResult) => void = () => undefined
+    const replace = vi.fn((_show: Show) => Promise.resolve<ReplaceResult>({ ok: true }))
+    replace.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const session = new ShowSession(stateOf(demo()), { replace })
+    session.edit(rename('First'))
+    const flushing = session.flush()
+    session.edit(rename('While waiting'), 'draft')
+    finish({ ok: true })
+    expect(await flushing).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(2)
+    expect(E.findCue(replace.mock.calls[1]![0], 'cue-house-music')?.name).toBe('While waiting')
+  })
 
   it('only the newest answer moves the acknowledged state', async () => {
     const resolvers: Array<(r: ReplaceResult) => void> = []

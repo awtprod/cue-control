@@ -25,7 +25,11 @@ export async function checkMedia(show: Show, deps: MediaCheckDeps): Promise<Medi
   const missing: MediaCheckResult['missing'] = []
   // One stat per distinct file, however many cues use it.
   const byPath = new Map<string, Array<{ cueId: string; path: string }>>()
-  for (const r of refs) byPath.set(r.path, [...(byPath.get(r.path) ?? []), r])
+  for (const ref of refs) {
+    const group = byPath.get(ref.path)
+    if (group) group.push(ref)
+    else byPath.set(ref.path, [ref])
+  }
   const paths = [...byPath.keys()]
   let next = 0
   let timedOut = false
