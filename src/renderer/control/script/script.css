@@ -78,3 +78,14 @@
 .side-tabs { display: flex; gap: 4px; padding: 6px 10px 0; border-bottom: 1px solid var(--line); }
 .side-tabs button { border-bottom-left-radius: 0; border-bottom-right-radius: 0; border-bottom: 0; font-size: 14px; }
 .side-tabs button.on { background: var(--select); border-color: var(--select-line); }
+
+/* High-contrast operator layout. The underlying line coordinates and cue targets are unchanged. */
+.script-operator { background: #fffdf7; color: #101820; font-family: system-ui, sans-serif; font-size: calc(21px * var(--script-zoom)); line-height: 1.48; font-weight: 520; padding: 20px 24px 26px; }
+.script-operator .op-heading { font-weight: 850; color: #142849; margin-bottom: 0.28em; }
+.script-operator .op-dialogue { padding: 0.1em 0 0.45em 0.85em; }
+.script-operator .op-gap { min-height: 0; line-height: 0.48; }
+.script-operator .op-character { color: #1a2635; background: #f8db82; border: 1px solid #a87d18; border-radius: 4px; padding: 0.06em 0.45em; font: inherit; font-weight: 850; white-space: normal; text-align: left; }
+.script-operator .op-character:hover:not(:disabled), .script-operator .op-character:focus-visible, .script-operator .op-active .op-character { color: #fff; background: #174270; border-color: #0e3054; }
+.script-operator .op-stage, .script-operator .op-lights, .script-operator .op-journal { padding: 0.22em 0.45em; margin-block: 0.2em; font-size: 0.86em; font-weight: 660; border-left: 4px solid #376271; color: #164250; background: #e5f0f3; }
+.script-operator .op-lights { border-color: #714682; background: #f0e8f3; color: #502f61; }
+.script-operator .op-journal { border-color: #6b5630; background: #f2ecdf; color: #51401e; }

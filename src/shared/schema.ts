@@ -303,8 +303,17 @@ export const FixtureProfileSchema = z.object({
 export type FixtureProfile = z.infer<typeof FixtureProfileSchema>
 
 /** The show's script document (PDF, Word, text or image), stored like a media path. */
+/** Inclusive start / exclusive end in the source text's zero-based line coordinates. */
+export const ScriptSceneRangeSchema = z.object({
+  start: z.number().int().min(0).max(1_000_000),
+  end: z.number().int().min(1).max(1_000_000),
+}).refine(({ start, end }) => start < end, 'script scene range must not be empty')
+export type ScriptSceneRange = z.infer<typeof ScriptSceneRangeSchema>
+
 export const ScriptRefSchema = z.object({
   path: z.string().min(1, 'script path must not be empty'),
+  /** Optional text-only display sections by scene ID. Cue anchors stay document-relative. */
+  sceneRanges: z.record(z.string(), ScriptSceneRangeSchema).optional(),
 })
 export type ScriptRef = z.infer<typeof ScriptRefSchema>
 

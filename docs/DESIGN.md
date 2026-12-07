@@ -87,7 +87,10 @@ interface CueBase {
   script: ScriptAnchor | null       // where the cue is marked in the show's script (3.4). null = not marked
 }
 
-interface ScriptRef { path: string }  // stored like MediaRef.path
+interface ScriptRef {
+  path: string                      // stored like MediaRef.path
+  sceneRanges?: Record<string, { start: number; end: number }> // optional text line ranges by scene ID
+}
 interface ScriptAnchor {
   block: number                     // 0-based: PDF page, image (0), text line or Word paragraph. 0..1 000 000
   y: number                         // how far down that block the cue line is, 0..1. default 0
@@ -239,6 +242,17 @@ cue's colour (else blue) otherwise. Marks within a tag's height of each other sh
 - **Following.** With *Follow standby* on (the default), the pane scrolls whenever standby moves to
   put the standby cue's mark (or the next marked cue after it in show order) about a third of the
   way down. Not while cues are being marked. *Go to standby* does it on demand.
+- **Scene sections (text only).** A show file can include `script.sceneRanges`, e.g.
+  `{ "opening-scene-id": { "start": 0, "end": 24 } }`. These are zero-based, start-inclusive,
+  end-exclusive source line numbers. The pane shows the selected scene's section, retaining
+  its source line IDs so marks and edits still address the original script. *Show full script*
+  displays every section together. With ranges defined, a scene without one has an empty
+  script view. With no ranges, the whole document is shown as before.
+- **Operator text.** In a text script with a line prefixed by `▸ STAGE  ` or `◆ LIGHTS  `,
+  the pane uses larger high-contrast text. Name lines such as `ANNOUNCER:` are highlighted;
+  click a name to mark your place without changing standby or firing a cue. Indented lines
+  are dialogue; stage and lighting directions have distinct backgrounds. This is a reading
+  view only and does not request microphone access.
 - **Marking (Edit mode).** *Mark cues*, then each click on the script marks the selected cue there
   and selects the next cue in its scene. A mark can be dragged to move it (with every cue on its
   tag). Right-click offers "Mark <selected cue> here" and "Add a light / audio / video / MIDI cue here",
