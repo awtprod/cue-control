@@ -15,7 +15,7 @@ import { CUE_DRAG_TYPE, readDraggedCues } from './drag'
 import { MiniEnvelope } from './Envelope'
 import { FireButton } from './FireButton'
 import { ReadingTheFile } from './MediaFields'
-import { PlayIcon, StandbyIcon, TypeIcon, WarnIcon } from './icons'
+import { PlayIcon, TypeIcon, WarnIcon } from './icons'
 
 const ROW_H = { edit: 56, show: 68 } as const
 const OVERSCAN = 8
@@ -97,6 +97,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
   const { cue } = p
   const standby = useStatus((s) => s.status?.playhead?.cueId === cue.id)
   const live = useStatus((s) => s.byCue.has(cue.id))
+  const playing = useStatus((s) => s.byCue.get(cue.id)?.some((i) => i.state !== 'prewait') ?? false)
   const errors = p.problems.filter((x) => x.severity === 'error').length
   const problemText = p.problems.map((x) => x.message).join('\n')
   return (
@@ -115,6 +116,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
         p.focused ? 'focused' : '',
         standby ? 'standby' : '',
         live ? 'live' : '',
+        playing ? 'playing' : '',
         cue.enabled ? '' : 'disabled',
         p.dropEdge ? `drop-${p.dropEdge}` : '',
       ].join(' ')}
@@ -123,6 +125,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
       data-cue-id={cue.id}
       data-standby={standby ? 'true' : 'false'}
       data-live={live ? 'true' : 'false'}
+      data-playing={playing ? 'true' : 'false'}
       data-selected={p.selected ? 'true' : 'false'}
       draggable={p.editable}
       onClick={(e) => p.onRowClick(e, cue)}
@@ -137,8 +140,8 @@ const CueRow = memo(function CueRow(p: RowProps) {
           type="button"
           tabIndex={-1}
           className={`standby-btn ${standby ? 'on' : ''}`}
-          aria-label={standby ? 'Standby is here' : `Set standby to ${cue.number} ${cue.name}`}
-          title={standby ? 'GO fires this step next' : 'Set standby here (Enter)'}
+          aria-label={standby ? 'Next cue on GO' : `Queue ${cue.number} ${cue.name} for GO`}
+          title={standby ? 'Next cue. Press GO to start it.' : 'Queue this cue for GO. Does not play it.'}
           data-testid="set-standby"
           onClick={(e) => {
             e.stopPropagation()
@@ -147,8 +150,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
             void c.setStandby(cue.id)
           }}
         >
-          <StandbyIcon filled={standby} />
-          {standby && <span className="standby-tag">Standby</span>}
+          {standby ? 'NEXT' : 'Queue'}
         </button>
       </div>
       <div className="cell num" role="gridcell" data-testid="cue-number">
@@ -168,6 +170,7 @@ const CueRow = memo(function CueRow(p: RowProps) {
           <span className="cue-name" data-testid="cue-name">
             {cue.name || 'Untitled'}
           </span>
+          {playing && <span className="playing-row-badge" data-testid="cue-playing">Playing</span>}
           {p.missingPath !== null && (
             <span className="problem-badge error file" title={`File not found: ${p.missingPath}`} data-testid="cue-missing-file" aria-label={`File not found: ${p.missingPath}`}>
               <WarnIcon size={14} /> Missing

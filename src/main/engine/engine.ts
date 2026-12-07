@@ -326,10 +326,10 @@ class CueEngine implements Engine {
     })
   }
 
-  release(instanceId: string): void {
+  release(instanceId: string, manualFade = false): void {
     this.command((t) => {
       const a = this.instances.get(instanceId)
-      if (a) this.releaseInstance(a, t)
+      if (a) this.releaseInstance(a, t, manualFade)
     })
   }
 
@@ -1200,13 +1200,16 @@ class CueEngine implements Engine {
   }
 
   /** Release = start the fade-out now over the cue's own fade-out (or cancel a pending pre-wait). */
-  private releaseInstance(a: Instance, t: number): void {
+  private releaseInstance(a: Instance, t: number, manualFade = false): void {
     if (a.startAt === null) {
       a.suppressFollowers = true // the operator moved on: a cancelled pre-wait does not chain
       this.done(a, t, { sendStop: false })
       return
     }
-    this.beginFadeOut(a, t, a.cue.timing.fadeOutMs, a.cue.timing.fadeOutCurve)
+    const programmed = a.cue.timing.fadeOutMs
+    // Manual Fade out promises an audible/visible fade even on a cut-programmed cue.
+    // Scripted releases, natural ends, the explicit Cut button and MIDI semantics are unchanged.
+    this.beginFadeOut(a, t, manualFade && programmed === 0 ? 750 : programmed, a.cue.timing.fadeOutCurve)
   }
 
   /** The instance leaves: its own envelope fades and its held keys fade from where they are held. */

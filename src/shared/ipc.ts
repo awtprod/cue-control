@@ -170,7 +170,7 @@ export const invokeRequestSchemas = {
   'transport.go': none,
   'transport.fire': cueIdPayload,
   'transport.setPlayhead': z.object({ cueId: z.string().min(1).nullable() }),
-  'transport.release': instanceIdPayload,
+  'transport.release': instanceIdPayload.extend({ manualFade: z.boolean().optional() }),
   'transport.stop': instanceIdPayload,
   'transport.stopAll': none,
   'transport.panic': none,

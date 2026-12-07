@@ -10,7 +10,7 @@ import { cueLabel } from '../model/describe'
 import { inShowOrder } from '../model/edits'
 import { describeAnchor, followTarget, groupMarks, markLabel, outOfOrder, scriptMarks, type ScriptMark } from '../model/script'
 import { useController, useScript, useSession, useStatus, useUi } from '../state/hooks'
-import { ZOOM_MAX, ZOOM_MIN, type ScriptDoc } from '../state/script'
+import { PROMPT_MAX, PROMPT_MIN, ZOOM_MAX, ZOOM_MIN, type ScriptDoc } from '../state/script'
 import { CloseIcon } from '../components/icons'
 import { anchorAt, scrollTopFor } from './geometry'
 import { ImageView, PdfView, TextView, WordView, type BlockExtras } from './views'
@@ -250,6 +250,8 @@ export function ScriptPane() {
   const doc = useScript((s) => s.doc)
   const zoom = useScript((s) => s.zoom)
   const follow = useScript((s) => s.follow)
+  const speed = useScript((s) => s.promptSpeed)
+  const autoStart = useScript((s) => s.promptAutoStart)
   const placing = useScript((s) => s.placing)
   const reveal = useScript((s) => s.reveal)
   const editable = useUi((u) => u.mode === 'edit')
@@ -275,9 +277,61 @@ export function ScriptPane() {
   const ranges = format === 'text' ? show.script?.sceneRanges : undefined
   const sceneRange = sceneId === null ? undefined : ranges?.[sceneId]
   const [wholeScript, setWholeScript] = useState(false)
+  const [prompter, setPrompter] = useState(false)
+  const [scrollRun, setScrollRun] = useState<{ doc: ScriptDoc; sceneId: string | null; wholeScript: boolean; reveal: number | undefined } | null>(null)
+  const matchingRun = scrollRun !== null && scrollRun.doc === doc && scrollRun.sceneId === sceneId && scrollRun.wholeScript === wholeScript && scrollRun.reveal === reveal?.seq && !placing
+  if (scrollRun !== null && !matchingRun) setScrollRun(null)
+  const scrolling = matchingRun
+  const speedRef = useRef(speed)
+  useLayoutEffect(() => { speedRef.current = speed }, [speed])
+  useEffect(() => {
+    if (!prompter || !scrolling || placing) return
+    const el = scrollRef.current
+    if (el === null) return
+    let last: number | null = null
+    let remain = 0
+    let frame = 0
+    const step = (now: number) => {
+      if (el.getClientRects().length === 0) {
+        setScrollRun(null)
+        return
+      }
+      const max = Math.max(0, el.scrollHeight - el.clientHeight)
+      if (el.scrollTop >= max - 1) {
+        setScrollRun(null)
+        return
+      }
+      if (last !== null) {
+        // Carry subpixels between frames; cap elapsed time after the window is suspended.
+        remain += Math.min(50, now - last) * speedRef.current / 1_000
+        const delta = Math.floor(remain)
+        if (delta > 0) {
+          remain -= delta
+          el.scrollTop = Math.min(max, el.scrollTop + delta)
+        }
+      }
+      last = now
+      frame = requestAnimationFrame(step)
+    }
+    frame = requestAnimationFrame(step)
+    return () => cancelAnimationFrame(frame)
+  }, [prompter, scrolling, placing])
   const visibleRange = wholeScript ? undefined : sceneRange
   const sceneName = show.scenes.find((s) => s.id === sceneId)?.name
   const unmapped = !wholeScript && ranges !== undefined && ranges[sceneId ?? ''] === undefined
+  const firstCue = show.scenes.find((s) => s.id === sceneId)?.cues.find((cue) => cue.enabled)?.id
+  const firstLive = useStatus((s) => firstCue === undefined ? null : s.byCue.get(firstCue)?.find((i) => i.state !== 'prewait')?.instanceId ?? null)
+  const lastFirst = useRef({ sceneId, doc, firstLive, fired: firstLive !== null })
+  useEffect(() => {
+    const prior = lastFirst.current
+    const same = prior.sceneId === sceneId && prior.doc === doc
+    // No retroactive start when opening a scene that already has its first cue running.
+    const justStarted = same && !prior.fired && firstLive !== null && prior.firstLive !== firstLive
+    lastFirst.current = { sceneId, doc, firstLive, fired: firstLive !== null || (same && prior.fired) }
+    if (!justStarted || !prompter || !autoStart || placing || unmapped || format === null) return
+    const frame = requestAnimationFrame(() => setScrollRun((run) => run ?? { doc, sceneId, wholeScript, reveal: reveal?.seq }))
+    return () => cancelAnimationFrame(frame)
+  }, [sceneId, doc, firstLive, prompter, autoStart, placing, unmapped, format, wholeScript, reveal])
   useLayoutEffect(() => {
     if (ranges === undefined || wholeScript) return
     if (scrollRef.current) scrollRef.current.scrollTop = 0
@@ -412,9 +466,9 @@ export function ScriptPane() {
   // Follow standby: whenever it moves, and once the document is laid out. Not while cues are being
   // marked: the script must stay where the operator is clicking.
   useEffect(() => {
-    if (!follow || standbyId === null || laidOut === 0 || c.scripts.store.get().placing) return
+    if (prompter || !follow || standbyId === null || laidOut === 0 || c.scripts.store.get().placing) return
     scrollToCue(standbyId, true)
-  }, [follow, standbyId, laidOut, scrollToCue, c])
+  }, [prompter, follow, standbyId, laidOut, scrollToCue, c])
 
   useEffect(() => {
     if (reveal === null || laidOut === 0) return
@@ -475,9 +529,13 @@ export function ScriptPane() {
               {wholeScript ? 'Show selected scene only' : 'Show full script'}
             </button>
           )}
-          <button type="button" aria-pressed={follow} className={follow ? 'on' : ''} onClick={() => c.scripts.setPrefs({ follow: !follow })} data-testid="script-follow" title="Scroll to the standby cue's mark whenever standby moves">
-            Follow standby
+          <button type="button" aria-pressed={prompter} className={prompter ? 'on' : ''} data-testid="teleprompter-mode"
+            onClick={() => { setScrollRun(null); setPrompter((current) => !current) }}>
+            Teleprompter
           </button>
+          {!prompter && <button type="button" aria-pressed={follow} className={follow ? 'on' : ''} onClick={() => c.scripts.setPrefs({ follow: !follow })} data-testid="script-follow" title="Scroll to the standby cue's mark whenever standby moves">
+            Follow standby
+          </button>}
           <button type="button" onClick={() => c.scripts.revealStandby()} data-testid="script-jump" title="Scroll to the standby cue's mark now">
             Go to standby
           </button>
@@ -507,10 +565,35 @@ export function ScriptPane() {
           {doc.content.format === 'word' && doc.content.warnings.length > 0 && <span className="script-hint muted" title={doc.content.warnings.join('\n')}>Some formatting could not be shown</span>}
         </div>
       )}
+      {ready && prompter && (
+        <div className="prompt-controls" role="group" aria-label="Teleprompter controls">
+          <button type="button" data-testid="prompt-start-pause" aria-pressed={scrolling} disabled={unmapped || placing}
+            onClick={() => setScrollRun(scrolling ? null : { doc, sceneId, wholeScript, reveal: reveal?.seq })}>
+            {scrolling ? 'Pause scroll' : 'Start scroll'}
+          </button>
+          <button type="button" data-testid="prompt-reset" disabled={unmapped} onClick={() => {
+            setScrollRun(null)
+            if (scrollRef.current) scrollRef.current.scrollTop = 0
+          }}>Back to top</button>
+          <label className="prompt-pace" htmlFor="prompt-pace">
+            <span className="prompt-dial" aria-hidden="true" style={{ '--dial-turn': `${-130 + 260 * (speed - PROMPT_MIN) / (PROMPT_MAX - PROMPT_MIN)}deg` } as React.CSSProperties} />
+            Speed
+          </label>
+          <input id="prompt-pace" data-testid="prompt-speed" aria-label="Teleprompter scroll speed" aria-valuetext={`${speed} pixels per second`}
+            type="range" min={PROMPT_MIN} max={PROMPT_MAX} step={5} value={speed} onChange={(e) => c.scripts.setPrefs({ promptSpeed: Number(e.currentTarget.value) })} />
+          <output htmlFor="prompt-pace">{speed} px/s</output>
+          <label className="prompt-auto">
+            <input type="checkbox" checked={autoStart} data-testid="prompt-auto" onChange={(e) => c.scripts.setPrefs({ promptAutoStart: e.currentTarget.checked })} />
+            Start on first cue
+          </label>
+        </div>
+      )}
       <div
         ref={scrollRef}
         className="script-scroll"
         data-testid="script-scroll"
+        onWheel={() => { if (scrolling) setScrollRun(null) }}
+        onTouchStart={() => { if (scrolling) setScrollRun(null) }}
         onPointerMove={(e) => {
           if (!placing) return
           const a = hit(e)

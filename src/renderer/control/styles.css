@@ -677,3 +677,17 @@ button:disabled:has(.busy-note) { opacity: 0.9; }
 .midi-setting { display: flex; flex-direction: column; gap: 6px; }
 .midi-setting-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
 .midi-indicator { font-size: 13px; padding: 4px 8px; }
+
+/* The two transport cards describe independent states; next is not an active cue. */
+.transport-cue-panels { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr); gap: 8px; min-width: 0; }
+.current-panel { border: 2px solid var(--live); border-radius: 10px; background: var(--live-tint); padding: 7px 12px; min-width: 0; display: flex; flex-direction: column; gap: 3px; justify-content: center; }
+.current-label { color: var(--live); font-weight: 750; font-size: 13px; }
+.current-panel .standby-lead, .transport-cue-panels .standby-lead { font-size: clamp(14px, 1.4vw, 22px); }
+.current-chip { border: 1px solid var(--live); border-radius: 999px; font-size: 12px; padding: 1px 7px; }
+.standby-btn { min-width: 32px; height: 27px; border-radius: 5px; font-size: 9px; font-weight: 750; border-color: var(--line); color: var(--muted); }
+
+/* Playing is distinct from yellow Next. The Queue/NEXT control keeps its own meaning. */
+.cue-row.playing { background: #491c29; box-shadow: inset 4px 0 #ff526f; }
+.cue-row.playing.selected { background: linear-gradient(90deg, #491c29 30%, var(--select)); }
+.cue-row.playing .live-cell.on { color: #ff9baa; }
+.playing-row-badge { flex: none; border: 1px solid #ff526f; color: #ffdce3; background: #751f35; border-radius: 4px; padding: 0 4px; font-size: 10px; font-weight: 750; }

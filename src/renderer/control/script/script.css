@@ -89,3 +89,14 @@
 .script-operator .op-stage, .script-operator .op-lights, .script-operator .op-journal { padding: 0.22em 0.45em; margin-block: 0.2em; font-size: 0.86em; font-weight: 660; border-left: 4px solid #376271; color: #164250; background: #e5f0f3; }
 .script-operator .op-lights { border-color: #714682; background: #f0e8f3; color: #502f61; }
 .script-operator .op-journal { border-color: #6b5630; background: #f2ecdf; color: #51401e; }
+
+.prompt-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 6px 10px; background: var(--raised); border-bottom: 1px solid var(--line); }
+.prompt-controls button { padding: 5px 8px; }
+.prompt-pace { display: flex; align-items: center; gap: 6px; }
+.prompt-controls input { width: clamp(65px, 12vw, 135px); }
+.prompt-controls output { min-width: 52px; font-variant-numeric: tabular-nums; }
+.prompt-dial { position: relative; display: inline-block; width: 18px; height: 18px; border: 1px solid var(--standby); border-radius: 50%; transform: rotate(var(--dial-turn)); }
+.prompt-dial::before { position: absolute; content: ''; left: 7px; top: 1px; width: 2px; height: 6px; border-radius: 1px; background: var(--standby); }
+
+.prompt-auto { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.prompt-controls .prompt-auto input { width: auto; }

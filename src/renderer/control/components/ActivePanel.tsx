@@ -14,6 +14,7 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
   const words = describeInstance(inst)
   const held = words.short === 'Held'
   const fading = inst.state === 'fading-out' && !held
+  const releaseLabel = inst.state === 'prewait' ? 'Cancel wait' : inst.type === 'midi' ? 'End MIDI' : 'Fade out'
   return (
     <li
       className={`instance t-${inst.type} s-${inst.state} ${held ? 'held' : ''}`}
@@ -46,10 +47,10 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
           type="button"
           onClick={() => void c.release(inst.instanceId)}
           disabled={fading}
-          title={fading ? 'Already fading out. Cut removes it now.' : 'Fade out over its own fade-out time'}
+          title={fading ? 'Already fading out. Cut removes it now.' : releaseLabel === 'Fade out' ? 'Uses the programmed fade, or 0.75 s if it is set to zero.' : releaseLabel}
           data-testid="instance-release"
         >
-          Fade out
+          {releaseLabel}
         </button>
         <button type="button" className="cut" onClick={() => void c.stop(inst.instanceId)} data-testid="instance-stop">
           Cut
