@@ -8,7 +8,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
-import { createLightCue, createShow } from '../../src/shared/defaults'
+import { createLightCue, createScene, createShow } from '../../src/shared/defaults'
 import type { CueApi } from '../../src/shared/ipc'
 
 type CueWindow = Window & { cue: CueApi }
@@ -464,4 +464,52 @@ test('distant cue marks stay separate on a wrapped script line', async () => {
   expect(result?.[0]).toBe(result?.[1])
   expect(result?.[2]).toBeGreaterThan(result?.[0] as number)
   await expect(tags).toHaveCount(2)
+})
+
+test('scene script ranges are scoped, high contrast, and keep global cue anchors', async () => {
+  const show = createShow('Script sections')
+  const a = createScene('Observatory')
+  const b = createScene('Lighthouse')
+  const c = createScene('Curtain call')
+  const first = createLightCue({ name: 'Observatory cue', script: { block: 3, y: 0 } })
+  const second = createLightCue({ name: 'Lighthouse cue', script: { block: 7, y: 0 } })
+  a.cues.push(first)
+  b.cues.push(second)
+  show.scenes = [a, b, c]
+  show.script = { path: 'operator.txt', sceneRanges: { [a.id]: { start: 0, end: 4 }, [b.id]: { start: 4, end: 8 } } }
+  writeFileSync(join(dir, 'operator.txt'), [
+    'OBSERVATORY SCENE', 'ASTRONOMER:', '▸ STAGE  Opens the dome.', '    The stars are out.',
+    'LIGHTHOUSE SCENE', 'KEEPER:', '◆ LIGHTS  Bring up the lantern.', '    The tide is coming in.',
+  ].join('\n'))
+  const file = join(dir, 'scenes.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+  const page = await launch(file)
+  await page.getByTestId('toggle-script').click()
+  const pane = page.getByTestId('script-pane')
+  const text = pane.getByTestId('script-text')
+  const choose = (sceneId: string) => page.locator(`[data-testid="scene"][data-scene-id="${sceneId}"] [data-testid="scene-name"]`).click()
+  const line = (block: number) => text.locator(`[data-block="${block}"]`)
+  await choose(a.id)
+  await expect(text).toContainText('OBSERVATORY SCENE')
+  await expect(text).not.toContainText('LIGHTHOUSE SCENE')
+  await expect(text).toHaveCSS('font-size', '21px')
+  await expect(line(3).getByTestId('script-mark')).toHaveAttribute('data-cue-id', first.id)
+  await expect(line(2)).toHaveClass(/op-stage/)
+  const speaker = text.getByRole('button', { name: 'ASTRONOMER' })
+  await expect(speaker).toHaveCSS('font-weight', '850')
+  await speaker.click()
+  await expect(speaker).toHaveAttribute('aria-pressed', 'true')
+  await expect(line(3).getByTestId('script-mark')).toHaveAttribute('data-standby', 'true')
+  await choose(b.id)
+  await expect(text).not.toContainText('OBSERVATORY SCENE')
+  await expect(text).toContainText('LIGHTHOUSE SCENE')
+  await expect(line(6)).toHaveClass(/op-lights/)
+  await expect(line(7).getByTestId('script-mark')).toHaveAttribute('data-cue-id', second.id)
+  await choose(c.id)
+  await expect(pane).toContainText('No script section for this scene.')
+  await pane.getByTestId('script-whole').click()
+  await expect(text).toContainText('OBSERVATORY SCENE')
+  await expect(text).toContainText('LIGHTHOUSE SCENE')
+  await pane.getByTestId('script-whole').click()
+  await expect(text).toHaveCount(0)
 })

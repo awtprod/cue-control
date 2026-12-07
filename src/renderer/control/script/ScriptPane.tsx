@@ -4,7 +4,7 @@
 // selected cue, a mark can be dragged, and right-click adds a new cue at that point of the script.
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
-import type { CueType, ScriptAnchor } from '../../../shared/schema'
+import type { CueType, ScriptAnchor, ScriptSceneRange } from '../../../shared/schema'
 import type { ScriptFormat } from '../../../shared/script'
 import { cueLabel } from '../model/describe'
 import { inShowOrder } from '../model/edits'
@@ -171,7 +171,7 @@ function AddMenu({ menu, selectedLabel, onClose, onMarkSelected, onAdd }: { menu
   )
 }
 
-function Body({ doc, width, scroller, extras, onLayout }: { doc: ScriptDoc; width: number; scroller: HTMLElement | null; extras: BlockExtras; onLayout: (n: number) => void }) {
+function Body({ doc, width, scroller, extras, onLayout, range }: { doc: ScriptDoc; width: number; scroller: HTMLElement | null; extras: BlockExtras; onLayout: (n: number) => void; range?: ScriptSceneRange | undefined }) {
   if (doc.status !== 'ready' || !doc.ok) return null
   const c = doc.content
   switch (c.format) {
@@ -180,7 +180,7 @@ function Body({ doc, width, scroller, extras, onLayout }: { doc: ScriptDoc; widt
     case 'image':
       return <ImageView bytes={c.bytes} mime={c.mime} width={width} extras={extras} onLayout={onLayout} />
     case 'text':
-      return <TextView text={c.text} extras={extras} onLayout={onLayout} />
+      return <TextView text={c.text} extras={extras} onLayout={onLayout} range={range} />
     case 'word':
       return <WordView html={c.html} extras={extras} onLayout={onLayout} />
   }
@@ -270,7 +270,18 @@ export function ScriptPane() {
   const onLayout = useCallback(() => setLayout((l) => ({ doc, n: l !== null && l.doc === doc ? l.n + 1 : 1 })), [doc])
   const laidOut = layout !== null && layout.doc === doc ? layout.n : 0
 
+  const sceneId = useUi((u) => u.sceneId)
   const format = formatOf(doc)
+  const ranges = format === 'text' ? show.script?.sceneRanges : undefined
+  const sceneRange = sceneId === null ? undefined : ranges?.[sceneId]
+  const [wholeScript, setWholeScript] = useState(false)
+  const visibleRange = wholeScript ? undefined : sceneRange
+  const sceneName = show.scenes.find((s) => s.id === sceneId)?.name
+  const unmapped = !wholeScript && ranges !== undefined && ranges[sceneId ?? ''] === undefined
+  useLayoutEffect(() => {
+    if (ranges === undefined || wholeScript) return
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }, [ranges, sceneId, wholeScript])
   const fixedWidth = format === 'pdf' || format === 'image'
   const contentWidth = Math.max(120, Math.round((paneWidth - GUTTER - 24) * (fixedWidth ? zoom : 1)))
 
@@ -290,7 +301,7 @@ export function ScriptPane() {
   }, [editable, c])
 
   // ---- marks
-  const marks = useMemo(() => scriptMarks(show), [show])
+  const marks = useMemo(() => scriptMarks(show).filter((m) => visibleRange === undefined || m.sceneId === sceneId), [show, sceneId, visibleRange])
   const [blockHeights, setBlockHeights] = useState<ReadonlyMap<number, number>>(() => new Map())
   useEffect(() => {
     const root = docRef.current
@@ -433,7 +444,7 @@ export function ScriptPane() {
     <section className={`script-pane ${placing ? 'placing' : ''}`} aria-label="Script" data-testid="script-pane" data-format={format ?? 'none'}>
       <header className="script-head">
         <h2 className="script-title" title={'path' in doc ? doc.path : undefined}>
-          Script{name !== null && <span className="script-file"> · {name}</span>}
+          Script{(visibleRange ? sceneName : name) && <span className="script-file"> · {visibleRange ? sceneName : name}</span>}
         </h2>
         <div className="script-tools">
           {doc.status !== 'none' && (
@@ -459,6 +470,11 @@ export function ScriptPane() {
       </header>
       {ready && (
         <div className="script-bar">
+          {ranges !== undefined && (
+            <button type="button" aria-pressed={wholeScript} onClick={() => setWholeScript((v) => !v)} data-testid="script-whole">
+              {wholeScript ? 'Show selected scene only' : 'Show full script'}
+            </button>
+          )}
           <button type="button" aria-pressed={follow} className={follow ? 'on' : ''} onClick={() => c.scripts.setPrefs({ follow: !follow })} data-testid="script-follow" title="Scroll to the standby cue's mark whenever standby moves">
             Follow standby
           </button>
@@ -516,7 +532,7 @@ export function ScriptPane() {
         }}
       >
         <div ref={docRef} className="script-doc" style={{ ['--gutter' as string]: `${GUTTER}px`, ['--script-zoom' as string]: String(zoom), ['--page-w' as string]: `${contentWidth}px` }}>
-          {ready ? <Body key={'path' in doc ? `${doc.path}:${loadKey(doc)}` : 'none'} doc={doc} width={contentWidth} scroller={scroller} extras={extras} onLayout={onLayout} /> : <Empty doc={doc} editable={editable} />}
+          {ready && unmapped ? <p className="script-note">No script section for this scene.</p> : ready ? <Body key={'path' in doc ? `${doc.path}:${loadKey(doc)}:${visibleRange?.start ?? 'all'}` : 'none'} doc={doc} width={contentWidth} scroller={scroller} extras={extras} onLayout={onLayout} range={visibleRange} /> : <Empty doc={doc} editable={editable} />}
         </div>
         {menu !== null && editable && (
           <AddMenu

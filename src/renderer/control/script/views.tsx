@@ -155,17 +155,32 @@ export function ImageView({ bytes, mime, width, extras, onLayout }: { bytes: Uin
 
 // ---------- text ----------
 
-export function TextView({ text, extras, onLayout }: { text: string; extras: BlockExtras; onLayout: (blocks: number) => void }) {
+export function TextView({ text, extras, onLayout, range }: { text: string; extras: BlockExtras; onLayout: (blocks: number) => void; range?: { start: number; end: number } | undefined }) {
   const lines = useMemo(() => text.split('\n'), [text])
-  useEffect(() => onLayout(lines.length), [lines, onLayout])
+  const first = range?.start ?? 0
+  const visible = useMemo(() => lines.slice(first, range?.end), [lines, first, range?.end])
+  const operator = useMemo(() => lines.some((line) => line.startsWith('▸ STAGE  ') || line.startsWith('◆ LIGHTS  ')), [lines])
+  const [markedSpeaker, setMarkedSpeaker] = useState<number | null>(null)
+  useEffect(() => onLayout(visible.length), [visible, onLayout])
   return (
-    <div className="script-flow script-text" data-testid="script-text">
-      {lines.map((line, i) => (
-        <div key={i} className="script-block script-line" data-block={i}>
-          {line === '' ? ' ' : line}
-          {extras(i)}
-        </div>
-      ))}
+    <div className={`script-flow script-text${operator ? ' script-operator' : ''}`} data-testid="script-text">
+      {visible.map((line, index) => {
+        const block = first + index
+        const speaker = operator && /^[A-Z][A-Z .'’()-]{1,40}:$/.test(line)
+        const role = !operator ? '' : speaker ? ' op-speaker' : line.startsWith('▸ STAGE  ') ? ' op-stage' : line.startsWith('◆ LIGHTS  ') ? ' op-lights' : line.startsWith('◷ JOURNAL  ') ? ' op-journal' : line.startsWith('    ') ? ' op-dialogue' : line === '' ? ' op-gap' : ' op-heading'
+        const active = role === ' op-speaker' && block === markedSpeaker
+        return (
+          <div key={block} className={`script-block script-line${role}${active ? ' op-active' : ''}`} data-block={block}>
+            {speaker ? (
+              <button type="button" className="op-character" data-testid="script-character" aria-pressed={active}
+                onClick={(event) => { event.stopPropagation(); setMarkedSpeaker((current) => current === block ? null : block) }}>
+                {line.slice(0, -1)}
+              </button>
+            ) : role === ' op-dialogue' ? line.trimStart() : line === '' ? '\u00a0' : line}
+            {extras(block)}
+          </div>
+        )
+      })}
     </div>
   )
 }
