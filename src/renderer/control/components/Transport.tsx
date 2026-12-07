@@ -114,6 +114,11 @@ export function TransportBar() {
   const blackout = useStatus((s) => s.status?.blackout ?? false)
   const show = useSession((s) => s.show)
   const releaseLabels = useStatus((s) => nextGoReleaseLabels(s.status?.instances ?? []), shallowArrayEqual)
+  const liveLabels = useStatus((s) => (s.status?.instances ?? [])
+    .filter((instance) => instance.state !== 'prewait')
+    .map((instance) => [instance.number, instance.name || 'Untitled'].filter(Boolean).join(' ')), shallowArrayEqual)
+  const waiting = useStatus((s) => (s.status?.instances ?? []).filter((instance) => instance.state === 'prewait').length)
+  const current = liveLabels.at(-1)
   // Exactly what GO will do (DESIGN.md 4.1): the GO button, Space and this panel all use it.
   const plan = useMemo(() => goPlan(show, playhead, releaseLabels), [show, playhead, releaseLabels])
   const step = plan.target
@@ -139,50 +144,66 @@ export function TransportBar() {
         <span className="go-word">GO</span>
         <span className="go-key">Space</span>
       </button>
-      <div className="standby-panel" aria-live="polite">
-        <div className="standby-head">
-          <span className="standby-label">Standby</span>
-          {step && <span className="standby-scene">{step.scene.name || 'Untitled scene'}</span>}
-        </div>
-        {step && lead ? (
-          <>
-            <div className="standby-lead" data-testid="playhead">
-              {cueLabel(lead)}
-            </div>
-            {step.skipped && (
-              <div className="standby-skip" data-testid="standby-skipped">
-                “{cueLabel(step.skipped)}” is off, so GO runs this step instead.
-              </div>
-            )}
-            <ul className="standby-step" aria-label={`GO fires ${step.cues.length} cue${step.cues.length === 1 ? '' : 's'}`}>
-              {step.cues.map((cue, i) => (
-                <StepCue key={cue.id} cue={cue} lead={i === 0} />
-              ))}
+      <div className="transport-cue-panels">
+        <div className="current-panel" aria-label="Now running">
+          <div className="standby-head"><span className="current-label">Now running</span>
+            {liveLabels.length > 1 && <span className="standby-scene">{liveLabels.length} cues</span>}
+          </div>
+          <div className={`standby-lead${current ? '' : ' none'}`} data-testid="now-running">
+            {current ?? 'Nothing playing'}
+          </div>
+          {liveLabels.length > 1 && (
+            <ul className="standby-step" aria-label="Also running">
+              {liveLabels.slice(0, -1).map((label, index) => <li key={index} className="current-chip">{label}</li>)}
             </ul>
-          </>
-        ) : (
-          <div className="standby-parked">
-            <div className="standby-lead none" data-testid="playhead">
-              {playhead ? `End of ${sceneName || 'the scene'}` : 'Nothing to stand by on'}
+          )}
+          {waiting > 0 && <span className="standby-scene">{waiting} in pre-wait</span>}
+        </div>
+        <div className="standby-panel" aria-live="polite">
+          <div className="standby-head">
+            <span className="standby-label">Next on GO</span>
+            {step && <span className="standby-scene">{step.scene.name || 'Untitled scene'}</span>}
+          </div>
+          {step && lead ? (
+            <>
+              <div className="standby-lead" data-testid="playhead">
+                {cueLabel(lead)}
+              </div>
+              {step.skipped && (
+                <div className="standby-skip" data-testid="standby-skipped">
+                  “{cueLabel(step.skipped)}” is off, so GO runs this step instead.
+                </div>
+              )}
+              <ul className="standby-step" aria-label={`GO fires ${step.cues.length} cue${step.cues.length === 1 ? '' : 's'}`}>
+                {step.cues.map((cue, i) => (
+                  <StepCue key={cue.id} cue={cue} lead={i === 0} />
+                ))}
+              </ul>
+            </>
+          ) : (
+            <div className="standby-parked">
+              <div className="standby-lead none" data-testid="playhead">
+                {playhead ? `End of ${sceneName || 'the scene'}` : 'Nothing to stand by on'}
+              </div>
+              {scene && firstEnabledStepIndex(scene) >= 0 && (
+                <button type="button" onClick={() => c.standbyToTop(scene.id)} data-testid="standby-top">
+                  Back to the top of {sceneName || 'the scene'}
+                </button>
+              )}
+              {!playhead && <span className="muted">Add a cue to get started.</span>}
             </div>
-            {scene && firstEnabledStepIndex(scene) >= 0 && (
-              <button type="button" onClick={() => c.standbyToTop(scene.id)} data-testid="standby-top">
-                Back to the top of {sceneName || 'the scene'}
-              </button>
-            )}
-            {!playhead && <span className="muted">Add a cue to get started.</span>}
-          </div>
-        )}
-        {missingInStep.length > 0 && (
-          <div className="standby-missing" data-testid="standby-missing" role="alert">
-            Missing file: {missingInStep.map((cue) => cueLabel(cue)).join(', ')}. GO will run the rest of the step without it.
-          </div>
-        )}
-        {plan.ends.length > 0 && (
-          <div className="standby-ends" data-testid="standby-ends">
-            GO also ends: {plan.ends.join(', ')}
-          </div>
-        )}
+          )}
+          {missingInStep.length > 0 && (
+            <div className="standby-missing" data-testid="standby-missing" role="alert">
+              Missing file: {missingInStep.map((cue) => cueLabel(cue)).join(', ')}. GO will run the rest of the step without it.
+            </div>
+          )}
+          {plan.ends.length > 0 && (
+            <div className="standby-ends" data-testid="standby-ends">
+              GO also ends: {plan.ends.join(', ')}
+            </div>
+          )}
+        </div>
       </div>
       <div className="stop-buttons">
         <button type="button" className="fade-all" onClick={() => void c.fadeAll()} data-testid="stop-all" title="Fade every running cue out (Esc)">

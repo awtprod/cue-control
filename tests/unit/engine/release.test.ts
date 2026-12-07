@@ -2,6 +2,26 @@ import { describe, expect, it } from 'vitest'
 import { afterPrev, audio, light, look, makeShow, rig, withPrev } from './harness'
 
 describe('release rules (4.4)', () => {
+  it('uses a 750 ms fallback only when the operator explicitly asks to fade a zero-fade cue', () => {
+    const r = rig(makeShow([{ id: 's1', cues: [
+      audio('default'), audio('programmed', { timing: { fadeOutMs: 250 } }),
+      audio('scripted'), audio('hard-cut'),
+    ] }]))
+    for (const id of ['default', 'programmed', 'scripted', 'hard-cut']) r.engine.fire(id)
+    r.engine.release(r.instance('default')!.instanceId, true)
+    r.engine.release(r.instance('programmed')!.instanceId, true)
+    r.engine.release(r.instance('scripted')!.instanceId)
+    r.engine.stop(r.instance('hard-cut')!.instanceId)
+    expect(r.instance('default')?.state).toBe('fading-out')
+    expect(r.instance('scripted')).toBeUndefined()
+    expect(r.instance('hard-cut')).toBeUndefined()
+    r.advance(375)
+    expect(r.instance('default')?.level).toBeCloseTo(0.5, 6)
+    expect(r.instance('programmed')).toBeUndefined()
+    r.advance(375)
+    expect(r.live()).toEqual([])
+  })
+
   it('next-go: the next GO starts the fade-out over the cue\'s own fadeOutMs', () => {
     const show = makeShow([
       { id: 's1', cues: [audio('bed', { release: { on: 'next-go' }, timing: { fadeOutMs: 2_000 } }), audio('voice')] },

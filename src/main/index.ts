@@ -281,7 +281,7 @@ async function main(): Promise<void> {
   ipc.handle('transport.go', () => engine.go())
   ipc.handle('transport.fire', ({ cueId }) => engine.fire(cueId))
   ipc.handle('transport.setPlayhead', ({ cueId }) => engine.setPlayhead(cueId))
-  ipc.handle('transport.release', ({ instanceId }) => engine.release(instanceId))
+  ipc.handle('transport.release', ({ instanceId, manualFade }) => engine.release(instanceId, manualFade))
   ipc.handle('transport.stop', ({ instanceId }) => engine.stop(instanceId))
   ipc.handle('transport.stopAll', () => engine.stopAll())
   ipc.handle('transport.panic', () => engine.panic())

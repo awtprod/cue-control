@@ -394,7 +394,7 @@ export class Controller {
   }
 
   release(instanceId: string): Promise<void> {
-    return this.run(this.api.invoke('transport.release', { instanceId }), 'Could not fade the cue out')
+    return this.run(this.api.invoke('transport.release', { instanceId, manualFade: true }), 'Could not fade the cue out')
   }
 
   stop(instanceId: string): Promise<void> {

@@ -389,6 +389,42 @@ function expectFollowerAtEnd(run: LateRun): void {
 
 // ---------------------------------------------------------------- tests
 
+test('operator: Queue changes Next without playing; manual Fade out ramps a zero-fade cue', async () => {
+  const { control } = await launch()
+  const audio = await windowFor('audio')
+  const next = control.getByTestId('playhead')
+  const current = control.getByTestId('now-running')
+  const queue = (id: string) => control.locator(`[data-testid="cue-row"][data-cue-id="${id}"] [data-testid="set-standby"]`)
+  await expect(current).toHaveText('Nothing playing')
+  await expect(queue('a-short-tone')).toHaveText('Queue')
+  await queue('a-short-tone').click()
+  await expect(queue('a-short-tone')).toHaveText('NEXT')
+  await expect(next).toContainText('a-short-tone')
+  await expect(current).toHaveText('Nothing playing')
+  await control.getByTestId('go').click()
+  const id = await instanceOf(control, 'a-short-tone')
+  await expect(current).toContainText('a-short-tone')
+  await expect(next).toContainText('a-soundtrack')
+  await expect.poll(async () => (await hooks(audio, (h) => h.events())).some((e) => e.instanceId === id && e.kind === 'started')).toBe(true)
+  const recording = trace(audio, id, 1_300)
+  await sleep(240)
+  const instance = control.locator(`[data-testid="instance"][data-instance-id="${id}"]`)
+  await instance.getByTestId('instance-release').click()
+  await expect(instance).toHaveAttribute('data-state', 'fading-out')
+  const samples = (await recording).filter((x) => x.now !== null)
+  const start = (await hooks(audio, (h) => h.commands())).find((x) => x.kind === 'fade-out' && x.instanceId === id)?.at
+  expect(start).toBeDefined()
+  const before = samples.filter((x) => x.at < (start as number) - 20).map((x) => x.now as number)
+  const mid = samples.filter((x) => x.at > (start as number) + 300 && x.at < (start as number) + 530).map((x) => x.now as number)
+  expect(before.length).toBeGreaterThan(0)
+  expect(mid.length).toBeGreaterThan(0)
+  expect(Math.max(...mid)).toBeGreaterThan(0)
+  expect(Math.max(...mid)).toBeLessThan(Math.max(...before) * 0.8)
+  await expect(instance).toHaveCount(0)
+  await expect(current).toHaveText('Nothing playing')
+  await expect(next).toContainText('a-soundtrack')
+})
+
 test('audio: the measured level follows the fade-in, holds, and reaches silence at the end of the fade-out', async () => {
   // FIXME(macOS): on GitHub's macOS runners the in-page trace below (a 5 ms setTimeout chain in the
   // hidden audio window) only gets a sample every ~25 ms (24-33 samples over the 600 ms fade-out,

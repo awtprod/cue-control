@@ -16,7 +16,7 @@ export interface Engine {
   go(): void
   fire(cueId: string): void
   setPlayhead(cueId: string | null): void
-  release(instanceId: string): void
+  release(instanceId: string, manualFade?: boolean): void
   stop(instanceId: string): void
   stopAll(): void
   panic(): void
