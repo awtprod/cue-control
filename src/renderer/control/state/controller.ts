@@ -390,6 +390,7 @@ export class Controller {
 
   panic(): Promise<void> {
     this.launchEpoch++
+    this.scripts.stopScroll()
     return this.run(this.api.invoke('transport.panic'), 'Panic cut failed')
   }
 

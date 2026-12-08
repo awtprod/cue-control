@@ -550,6 +550,20 @@ test('teleprompter scrolls at the selected speed, pauses on scene changes and ne
   await expect(start).toHaveText('Start scroll')
   await expect.poll(top).toBe(0)
   await expect(page.getByTestId('now-running')).toHaveText('Nothing playing')
+
+  // Panic freezes the current line, whether invoked by button or shortcut.
+  for (const panic of [() => page.getByTestId('panic').click(), () => page.keyboard.press('Shift+Escape')]) {
+    const from = await top()
+    await start.click()
+    await expect.poll(top).toBeGreaterThan(from)
+    await panic()
+    await expect(start).toHaveText('Start scroll')
+    const afterPanic = await top()
+    expect(afterPanic).toBeGreaterThan(from)
+    await page.waitForTimeout(200)
+    expect(await top()).toBe(afterPanic)
+    await expect(page.getByTestId('teleprompter-mode')).toHaveAttribute('aria-pressed', 'true')
+  }
 })
 
 test('teleprompter only auto-starts after the first running cue, with manual Start still available', async () => {
@@ -582,4 +596,49 @@ test('teleprompter only auto-starts after the first running cue, with manual Sta
   await start.click()
   await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(before)
   await expect(page.getByTestId('playhead')).toContainText('Next cue')
+
+  // Replay the first cue without leaving the scene. Queue alone must not start scrolling.
+  await page.getByTestId('prompt-reset').click()
+  await page.evaluate(() => (window as unknown as CueWindow).cue.invoke('transport.stopAll'))
+  await expect(page.getByTestId('now-running')).toHaveText('Nothing playing')
+  await page.locator(`[data-testid="cue-row"][data-cue-id="${tone.id}"] [data-testid="set-standby"]`).click()
+  await expect(start).toHaveText('Start scroll')
+  await page.getByTestId('go').click()
+  await expect(page.getByTestId('now-running')).toContainText('Background bed')
+  await expect(start).toHaveText('Pause scroll')
+})
+
+test('teleprompter remembers on and off between launches without resuming scroll', async () => {
+  const show = createShow('Remember operator view')
+  const scene = createScene('First')
+  scene.cues.push(createLightCue({ name: 'First look' }))
+  show.scenes = [scene]
+  show.script = { path: 'operator.txt' }
+  writeFileSync(join(dir, 'operator.txt'), Array.from({ length: 180 }, (_, n) => `Operator line ${n + 1}`).join('\n'))
+  const file = join(dir, 'operator.cueshow')
+  writeFileSync(file, JSON.stringify(show))
+
+  let page = await launch(file)
+  await page.getByTestId('toggle-script').click()
+  const mode = () => page.getByTestId('teleprompter-mode')
+  const start = () => page.getByTestId('prompt-start-pause')
+  const top = () => page.getByTestId('script-scroll').evaluate((el) => el.scrollTop)
+  await expect(mode()).toHaveAttribute('aria-pressed', 'false')
+  await mode().click()
+  await start().click()
+  await expect.poll(top).toBeGreaterThan(0)
+  await app?.close()
+
+  page = await launch(file)
+  await expect(mode()).toHaveAttribute('aria-pressed', 'true')
+  await expect(start()).toHaveText('Start scroll')
+  await expect.poll(top).toBe(0)
+  await expect(page.getByTestId('now-running')).toHaveText('Nothing playing')
+  await mode().click()
+  await expect(start()).toHaveCount(0)
+  await app?.close()
+
+  page = await launch(file)
+  await expect(mode()).toHaveAttribute('aria-pressed', 'false')
+  await expect(start()).toHaveCount(0)
 })

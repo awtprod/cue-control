@@ -250,8 +250,10 @@ export function ScriptPane() {
   const doc = useScript((s) => s.doc)
   const zoom = useScript((s) => s.zoom)
   const follow = useScript((s) => s.follow)
+  const prompter = useScript((s) => s.promptEnabled)
   const speed = useScript((s) => s.promptSpeed)
   const autoStart = useScript((s) => s.promptAutoStart)
+  const scrollStopSeq = useScript((s) => s.scrollStopSeq)
   const placing = useScript((s) => s.placing)
   const reveal = useScript((s) => s.reveal)
   const editable = useUi((u) => u.mode === 'edit')
@@ -277,9 +279,8 @@ export function ScriptPane() {
   const ranges = format === 'text' ? show.script?.sceneRanges : undefined
   const sceneRange = sceneId === null ? undefined : ranges?.[sceneId]
   const [wholeScript, setWholeScript] = useState(false)
-  const [prompter, setPrompter] = useState(false)
-  const [scrollRun, setScrollRun] = useState<{ doc: ScriptDoc; sceneId: string | null; wholeScript: boolean; reveal: number | undefined } | null>(null)
-  const matchingRun = scrollRun !== null && scrollRun.doc === doc && scrollRun.sceneId === sceneId && scrollRun.wholeScript === wholeScript && scrollRun.reveal === reveal?.seq && !placing
+  const [scrollRun, setScrollRun] = useState<{ doc: ScriptDoc; sceneId: string | null; wholeScript: boolean; reveal: number | undefined; scrollStopSeq: number } | null>(null)
+  const matchingRun = scrollRun !== null && scrollRun.doc === doc && scrollRun.sceneId === sceneId && scrollRun.wholeScript === wholeScript && scrollRun.reveal === reveal?.seq && scrollRun.scrollStopSeq === scrollStopSeq && !placing
   if (scrollRun !== null && !matchingRun) setScrollRun(null)
   const scrolling = matchingRun
   const speedRef = useRef(speed)
@@ -292,6 +293,7 @@ export function ScriptPane() {
     let remain = 0
     let frame = 0
     const step = (now: number) => {
+      if (c.scripts.store.get().scrollStopSeq !== scrollStopSeq) return
       if (el.getClientRects().length === 0) {
         setScrollRun(null)
         return
@@ -315,23 +317,29 @@ export function ScriptPane() {
     }
     frame = requestAnimationFrame(step)
     return () => cancelAnimationFrame(frame)
-  }, [prompter, scrolling, placing])
+  }, [c, prompter, scrolling, placing, scrollStopSeq])
   const visibleRange = wholeScript ? undefined : sceneRange
   const sceneName = show.scenes.find((s) => s.id === sceneId)?.name
   const unmapped = !wholeScript && ranges !== undefined && ranges[sceneId ?? ''] === undefined
   const firstCue = show.scenes.find((s) => s.id === sceneId)?.cues.find((cue) => cue.enabled)?.id
-  const firstLive = useStatus((s) => firstCue === undefined ? null : s.byCue.get(firstCue)?.find((i) => i.state !== 'prewait')?.instanceId ?? null)
-  const lastFirst = useRef({ sceneId, doc, firstLive, fired: firstLive !== null })
+  const liveFirstIds = useStatus((s) => firstCue === undefined ? '' : (s.byCue.get(firstCue) ?? [])
+    .filter((i) => i.state !== 'prewait').map((i) => i.instanceId).join(' '))
+  const lastFirst = useRef({ sceneId, doc, firstCue, live: liveFirstIds.split(' ') })
   useEffect(() => {
     const prior = lastFirst.current
-    const same = prior.sceneId === sceneId && prior.doc === doc
-    // No retroactive start when opening a scene that already has its first cue running.
-    const justStarted = same && !prior.fired && firstLive !== null && prior.firstLive !== firstLive
-    lastFirst.current = { sceneId, doc, firstLive, fired: firstLive !== null || (same && prior.fired) }
+    const live = liveFirstIds.split(' ')
+    const same = prior.sceneId === sceneId && prior.doc === doc && prior.firstCue === firstCue
+    // Watch each new start, not just the first rehearsal pass. Entering a scene or stopping
+    // an older instance is not a start; only an instance newly past prewait counts.
+    const justStarted = same && live.some((id) => id !== '' && !prior.live.includes(id))
+    lastFirst.current = { sceneId, doc, firstCue, live }
     if (!justStarted || !prompter || !autoStart || placing || unmapped || format === null) return
-    const frame = requestAnimationFrame(() => setScrollRun((run) => run ?? { doc, sceneId, wholeScript, reveal: reveal?.seq }))
+    const frame = requestAnimationFrame(() => {
+      if (c.scripts.store.get().scrollStopSeq !== scrollStopSeq) return
+      setScrollRun((run) => run ?? { doc, sceneId, wholeScript, reveal: reveal?.seq, scrollStopSeq })
+    })
     return () => cancelAnimationFrame(frame)
-  }, [sceneId, doc, firstLive, prompter, autoStart, placing, unmapped, format, wholeScript, reveal])
+  }, [c, sceneId, doc, firstCue, liveFirstIds, prompter, autoStart, placing, unmapped, format, wholeScript, reveal, scrollStopSeq])
   useLayoutEffect(() => {
     if (ranges === undefined || wholeScript) return
     if (scrollRef.current) scrollRef.current.scrollTop = 0
@@ -530,7 +538,7 @@ export function ScriptPane() {
             </button>
           )}
           <button type="button" aria-pressed={prompter} className={prompter ? 'on' : ''} data-testid="teleprompter-mode"
-            onClick={() => { setScrollRun(null); setPrompter((current) => !current) }}>
+            onClick={() => { setScrollRun(null); c.scripts.setPrefs({ promptEnabled: !prompter }) }}>
             Teleprompter
           </button>
           {!prompter && <button type="button" aria-pressed={follow} className={follow ? 'on' : ''} onClick={() => c.scripts.setPrefs({ follow: !follow })} data-testid="script-follow" title="Scroll to the standby cue's mark whenever standby moves">
@@ -568,7 +576,7 @@ export function ScriptPane() {
       {ready && prompter && (
         <div className="prompt-controls" role="group" aria-label="Teleprompter controls">
           <button type="button" data-testid="prompt-start-pause" aria-pressed={scrolling} disabled={unmapped || placing}
-            onClick={() => setScrollRun(scrolling ? null : { doc, sceneId, wholeScript, reveal: reveal?.seq })}>
+            onClick={() => setScrollRun(scrolling ? null : { doc, sceneId, wholeScript, reveal: reveal?.seq, scrollStopSeq })}>
             {scrolling ? 'Pause scroll' : 'Start scroll'}
           </button>
           <button type="button" data-testid="prompt-reset" disabled={unmapped} onClick={() => {
