@@ -19,6 +19,8 @@ export interface ScriptPrefs {
   zoom: number
   /** Scroll to the standby cue's mark when standby moves. */
   follow: boolean
+  /** Remember the selected script view on this computer, not whether scrolling is active. */
+  promptEnabled: boolean
   /** Teleprompter speed in CSS pixels per second. Playback never persists. */
   promptSpeed: number
   /** When Teleprompter mode is active, start at the first running cue in the scene. */
@@ -44,7 +46,7 @@ export const ZOOM_MIN = 0.5
 export const ZOOM_MAX = 3
 export const PROMPT_MIN = 10
 export const PROMPT_MAX = 160
-export const DEFAULT_SCRIPT_PREFS: ScriptPrefs = { open: false, width: 520, zoom: 1, follow: true, promptSpeed: 40, promptAutoStart: true }
+export const DEFAULT_SCRIPT_PREFS: ScriptPrefs = { open: false, width: 520, zoom: 1, follow: true, promptEnabled: false, promptSpeed: 40, promptAutoStart: true }
 const KEY = 'cue-control.script'
 
 function loadPrefs(): ScriptPrefs {
@@ -55,7 +57,7 @@ function loadPrefs(): ScriptPrefs {
     const num = (x: unknown, d: number) => (typeof x === 'number' && Number.isFinite(x) ? x : d)
     const bool = (x: unknown, d: boolean) => (typeof x === 'boolean' ? x : d)
     const d = DEFAULT_SCRIPT_PREFS
-    return { open: bool(v.open, d.open), width: num(v.width, d.width), zoom: Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, num(v.zoom, d.zoom))), follow: bool(v.follow, d.follow), promptSpeed: Math.min(PROMPT_MAX, Math.max(PROMPT_MIN, num(v.promptSpeed, d.promptSpeed))), promptAutoStart: bool(v.promptAutoStart, d.promptAutoStart) }
+    return { open: bool(v.open, d.open), width: num(v.width, d.width), zoom: Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, num(v.zoom, d.zoom))), follow: bool(v.follow, d.follow), promptEnabled: bool(v.promptEnabled, d.promptEnabled), promptSpeed: Math.min(PROMPT_MAX, Math.max(PROMPT_MIN, num(v.promptSpeed, d.promptSpeed))), promptAutoStart: bool(v.promptAutoStart, d.promptAutoStart) }
   } catch {
     return DEFAULT_SCRIPT_PREFS
   }
@@ -63,7 +65,7 @@ function loadPrefs(): ScriptPrefs {
 
 function savePrefs(s: ScriptPrefs): void {
   try {
-    globalThis.localStorage?.setItem(KEY, JSON.stringify({ open: s.open, width: s.width, zoom: s.zoom, follow: s.follow, promptSpeed: s.promptSpeed, promptAutoStart: s.promptAutoStart }))
+    globalThis.localStorage?.setItem(KEY, JSON.stringify({ open: s.open, width: s.width, zoom: s.zoom, follow: s.follow, promptEnabled: s.promptEnabled, promptSpeed: s.promptSpeed, promptAutoStart: s.promptAutoStart }))
   } catch {
     // Storage can be unavailable; these are only conveniences.
   }

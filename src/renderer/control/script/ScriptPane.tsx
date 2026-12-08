@@ -250,6 +250,7 @@ export function ScriptPane() {
   const doc = useScript((s) => s.doc)
   const zoom = useScript((s) => s.zoom)
   const follow = useScript((s) => s.follow)
+  const prompter = useScript((s) => s.promptEnabled)
   const speed = useScript((s) => s.promptSpeed)
   const autoStart = useScript((s) => s.promptAutoStart)
   const placing = useScript((s) => s.placing)
@@ -277,7 +278,6 @@ export function ScriptPane() {
   const ranges = format === 'text' ? show.script?.sceneRanges : undefined
   const sceneRange = sceneId === null ? undefined : ranges?.[sceneId]
   const [wholeScript, setWholeScript] = useState(false)
-  const [prompter, setPrompter] = useState(false)
   const [scrollRun, setScrollRun] = useState<{ doc: ScriptDoc; sceneId: string | null; wholeScript: boolean; reveal: number | undefined } | null>(null)
   const matchingRun = scrollRun !== null && scrollRun.doc === doc && scrollRun.sceneId === sceneId && scrollRun.wholeScript === wholeScript && scrollRun.reveal === reveal?.seq && !placing
   if (scrollRun !== null && !matchingRun) setScrollRun(null)
@@ -530,7 +530,7 @@ export function ScriptPane() {
             </button>
           )}
           <button type="button" aria-pressed={prompter} className={prompter ? 'on' : ''} data-testid="teleprompter-mode"
-            onClick={() => { setScrollRun(null); setPrompter((current) => !current) }}>
+            onClick={() => { setScrollRun(null); c.scripts.setPrefs({ promptEnabled: !prompter }) }}>
             Teleprompter
           </button>
           {!prompter && <button type="button" aria-pressed={follow} className={follow ? 'on' : ''} onClick={() => c.scripts.setPrefs({ follow: !follow })} data-testid="script-follow" title="Scroll to the standby cue's mark whenever standby moves">

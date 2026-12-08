@@ -448,6 +448,8 @@ async function main(): Promise<void> {
       (ok) => {
         asking = false
         if (!ok || control.isDestroyed()) return
+        // Persist renderer preferences even if the operator quits right after changing one.
+        control.webContents.session.flushStorageData()
         closeConfirmed = true
         control.close()
       },
