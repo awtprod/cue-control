@@ -253,6 +253,7 @@ export function ScriptPane() {
   const prompter = useScript((s) => s.promptEnabled)
   const speed = useScript((s) => s.promptSpeed)
   const autoStart = useScript((s) => s.promptAutoStart)
+  const scrollStopSeq = useScript((s) => s.scrollStopSeq)
   const placing = useScript((s) => s.placing)
   const reveal = useScript((s) => s.reveal)
   const editable = useUi((u) => u.mode === 'edit')
@@ -278,8 +279,8 @@ export function ScriptPane() {
   const ranges = format === 'text' ? show.script?.sceneRanges : undefined
   const sceneRange = sceneId === null ? undefined : ranges?.[sceneId]
   const [wholeScript, setWholeScript] = useState(false)
-  const [scrollRun, setScrollRun] = useState<{ doc: ScriptDoc; sceneId: string | null; wholeScript: boolean; reveal: number | undefined } | null>(null)
-  const matchingRun = scrollRun !== null && scrollRun.doc === doc && scrollRun.sceneId === sceneId && scrollRun.wholeScript === wholeScript && scrollRun.reveal === reveal?.seq && !placing
+  const [scrollRun, setScrollRun] = useState<{ doc: ScriptDoc; sceneId: string | null; wholeScript: boolean; reveal: number | undefined; scrollStopSeq: number } | null>(null)
+  const matchingRun = scrollRun !== null && scrollRun.doc === doc && scrollRun.sceneId === sceneId && scrollRun.wholeScript === wholeScript && scrollRun.reveal === reveal?.seq && scrollRun.scrollStopSeq === scrollStopSeq && !placing
   if (scrollRun !== null && !matchingRun) setScrollRun(null)
   const scrolling = matchingRun
   const speedRef = useRef(speed)
@@ -292,6 +293,7 @@ export function ScriptPane() {
     let remain = 0
     let frame = 0
     const step = (now: number) => {
+      if (c.scripts.store.get().scrollStopSeq !== scrollStopSeq) return
       if (el.getClientRects().length === 0) {
         setScrollRun(null)
         return
@@ -315,7 +317,7 @@ export function ScriptPane() {
     }
     frame = requestAnimationFrame(step)
     return () => cancelAnimationFrame(frame)
-  }, [prompter, scrolling, placing])
+  }, [c, prompter, scrolling, placing, scrollStopSeq])
   const visibleRange = wholeScript ? undefined : sceneRange
   const sceneName = show.scenes.find((s) => s.id === sceneId)?.name
   const unmapped = !wholeScript && ranges !== undefined && ranges[sceneId ?? ''] === undefined
@@ -332,9 +334,12 @@ export function ScriptPane() {
     const justStarted = same && live.some((id) => id !== '' && !prior.live.includes(id))
     lastFirst.current = { sceneId, doc, firstCue, live }
     if (!justStarted || !prompter || !autoStart || placing || unmapped || format === null) return
-    const frame = requestAnimationFrame(() => setScrollRun((run) => run ?? { doc, sceneId, wholeScript, reveal: reveal?.seq }))
+    const frame = requestAnimationFrame(() => {
+      if (c.scripts.store.get().scrollStopSeq !== scrollStopSeq) return
+      setScrollRun((run) => run ?? { doc, sceneId, wholeScript, reveal: reveal?.seq, scrollStopSeq })
+    })
     return () => cancelAnimationFrame(frame)
-  }, [sceneId, doc, firstCue, liveFirstIds, prompter, autoStart, placing, unmapped, format, wholeScript, reveal])
+  }, [c, sceneId, doc, firstCue, liveFirstIds, prompter, autoStart, placing, unmapped, format, wholeScript, reveal, scrollStopSeq])
   useLayoutEffect(() => {
     if (ranges === undefined || wholeScript) return
     if (scrollRef.current) scrollRef.current.scrollTop = 0
@@ -571,7 +576,7 @@ export function ScriptPane() {
       {ready && prompter && (
         <div className="prompt-controls" role="group" aria-label="Teleprompter controls">
           <button type="button" data-testid="prompt-start-pause" aria-pressed={scrolling} disabled={unmapped || placing}
-            onClick={() => setScrollRun(scrolling ? null : { doc, sceneId, wholeScript, reveal: reveal?.seq })}>
+            onClick={() => setScrollRun(scrolling ? null : { doc, sceneId, wholeScript, reveal: reveal?.seq, scrollStopSeq })}>
             {scrolling ? 'Pause scroll' : 'Start scroll'}
           </button>
           <button type="button" data-testid="prompt-reset" disabled={unmapped} onClick={() => {

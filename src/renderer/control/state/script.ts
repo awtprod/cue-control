@@ -34,6 +34,8 @@ export type ScriptDoc =
 
 export interface ScriptState extends ScriptPrefs {
   doc: ScriptDoc
+  /** Invalidates active or about-to-start scrolling without changing preferences. */
+  scrollStopSeq: number
   /** Clicking the script marks the selected cue there (Edit mode). */
   placing: boolean
   /** Bumped to ask the pane to scroll to a cue's mark now (Show in script, Jump to standby). */
@@ -72,7 +74,7 @@ function savePrefs(s: ScriptPrefs): void {
 }
 
 export function createScriptStore(): Store<ScriptState> {
-  return createStore<ScriptState>({ ...loadPrefs(), doc: { status: 'none' }, placing: false, reveal: null, sideTab: 'script' })
+  return createStore<ScriptState>({ ...loadPrefs(), doc: { status: 'none' }, scrollStopSeq: 0, placing: false, reveal: null, sideTab: 'script' })
 }
 
 
@@ -104,6 +106,10 @@ export class ScriptController {
   setPrefs(patch: Partial<ScriptPrefs>): void {
     this.store.set((s) => ({ ...s, ...patch }))
     savePrefs(this.store.get())
+  }
+
+  stopScroll(): void {
+    this.store.set((s) => ({ ...s, scrollStopSeq: s.scrollStopSeq + 1 }))
   }
 
   toggleOpen(open = !this.store.get().open): void {
@@ -141,7 +147,7 @@ export class ScriptController {
     const seq = ++this.loadSeq
     const path = this.c.session.show.script?.path ?? null
     if (path === null) {
-      this.store.set((s) => ({ ...s, doc: { status: 'none' }, placing: false }))
+      this.store.set((s) => ({ ...s, doc: { status: 'none' }, scrollStopSeq: 0, placing: false }))
       return
     }
     this.store.set((s) => ({ ...s, doc: { status: 'loading', path } }))

@@ -209,7 +209,7 @@ export function TransportBar() {
         <button type="button" className="fade-all" onClick={() => void c.fadeAll()} data-testid="stop-all" title="Fade every running cue out (Esc)">
           Fade all out <kbd>Esc</kbd>
         </button>
-        <button type="button" className="panic" onClick={() => void c.panic()} data-testid="panic" title="Cut everything now and black out (Shift+Esc)">
+        <button type="button" className="panic" onClick={() => void c.panic()} data-testid="panic" title="Cut cues, black out, and pause script scrolling (Shift+Esc)">
           Panic cut <kbd>Shift+Esc</kbd>
         </button>
       </div>

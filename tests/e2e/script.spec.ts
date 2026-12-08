@@ -550,6 +550,20 @@ test('teleprompter scrolls at the selected speed, pauses on scene changes and ne
   await expect(start).toHaveText('Start scroll')
   await expect.poll(top).toBe(0)
   await expect(page.getByTestId('now-running')).toHaveText('Nothing playing')
+
+  // Panic freezes the current line, whether invoked by button or shortcut.
+  for (const panic of [() => page.getByTestId('panic').click(), () => page.keyboard.press('Shift+Escape')]) {
+    const from = await top()
+    await start.click()
+    await expect.poll(top).toBeGreaterThan(from)
+    await panic()
+    await expect(start).toHaveText('Start scroll')
+    const afterPanic = await top()
+    expect(afterPanic).toBeGreaterThan(from)
+    await page.waitForTimeout(200)
+    expect(await top()).toBe(afterPanic)
+    await expect(page.getByTestId('teleprompter-mode')).toHaveAttribute('aria-pressed', 'true')
+  }
 })
 
 test('teleprompter only auto-starts after the first running cue, with manual Start still available', async () => {
