@@ -582,6 +582,16 @@ test('teleprompter only auto-starts after the first running cue, with manual Sta
   await start.click()
   await expect.poll(() => scroll.evaluate((el) => el.scrollTop)).toBeGreaterThan(before)
   await expect(page.getByTestId('playhead')).toContainText('Next cue')
+
+  // Replay the first cue without leaving the scene. Queue alone must not start scrolling.
+  await page.getByTestId('prompt-reset').click()
+  await page.evaluate(() => (window as unknown as CueWindow).cue.invoke('transport.stopAll'))
+  await expect(page.getByTestId('now-running')).toHaveText('Nothing playing')
+  await page.locator(`[data-testid="cue-row"][data-cue-id="${tone.id}"] [data-testid="set-standby"]`).click()
+  await expect(start).toHaveText('Start scroll')
+  await page.getByTestId('go').click()
+  await expect(page.getByTestId('now-running')).toContainText('Background bed')
+  await expect(start).toHaveText('Pause scroll')
 })
 
 test('teleprompter remembers on and off between launches without resuming scroll', async () => {
