@@ -171,7 +171,12 @@ type Hooks = {
   events(): Array<{ kind: string; instanceId: string; at: number; index?: number; count?: number; name?: string; message?: string }>
 }
 
-/** Sample one playlist instance every 10 ms inside the audio window for `ms` (no IPC jitter). */
+/**
+ * Sample one playlist instance inside the audio window for `ms` (no IPC jitter). It asks for a sample
+ * every 10 ms, but the rate is up to the platform: macOS runners fire that timer every 35-40 ms, with
+ * gaps of up to ~90 ms. So no assertion counts on a rate; they ask for coverage over time
+ * (expectCoverage) and read values at the sample nearest a moment (nearest).
+ */
 const sample = (audio: Page, instanceId: string, ms: number): Promise<Sample[]> =>
   audio.evaluate(
     ([id, d]) =>
@@ -204,31 +209,73 @@ const instanceRow = (control: Page, cueId: string) => control.locator(`[data-tes
  */
 type LiveSample = Sample & { playlist: PlaylistInfo; level: number }
 
+const describeSamples = (xs: Sample[]) => xs.map((s) => `${Math.round(s.at)}:${s.level === null ? '-' : s.level.toFixed(3)}`).join(' ')
+
+/**
+ * The samples in [from, to] cover that stretch of time: at least `min` of them, at least one in each
+ * third, and no gap (edges included) of `maxGapMs` or more. Whatever the platform's sampling rate.
+ */
+function expectCoverage<T extends Sample>(xs: T[], from: number, to: number, what: string, min = 8, maxGapMs = 150): T[] {
+  const inside = xs.filter((s) => s.at >= from && s.at <= to)
+  const report = `${what} ${Math.round(from)}..${Math.round(to)} ms: ${describeSamples(inside)}`
+  expect(inside.length, report).toBeGreaterThanOrEqual(min)
+  const third = (to - from) / 3
+  for (let k = 0; k < 3; k++) {
+    expect(
+      inside.some((s) => s.at >= from + k * third && s.at <= from + (k + 1) * third),
+      `no sample in third ${k + 1} of ${report}`,
+    ).toBe(true)
+  }
+  let prev = from
+  for (const s of inside) {
+    expect(s.at - prev, `gap before ${Math.round(s.at)} in ${report}`).toBeLessThan(maxGapMs)
+    prev = s.at
+  }
+  expect(to - prev, `gap at the end of ${report}`).toBeLessThan(maxGapMs)
+  return inside
+}
+
+/** The sample nearest `t`, which must be within `tolMs` of it (expectCoverage keeps gaps under 150 ms). */
+function nearest<T extends Sample>(xs: T[], t: number, tolMs = 75): T {
+  const best = xs.reduce<T | null>((b, s) => (b === null || Math.abs(s.at - t) < Math.abs(b.at - t) ? s : b), null)
+  expect(best, `no samples near ${Math.round(t)} ms`).not.toBeNull()
+  expect(Math.abs((best as T).at - t), `nearest sample to ${Math.round(t)} ms: ${describeSamples(xs)}`).toBeLessThanOrEqual(tolMs)
+  return best as T
+}
+
+const meanLevel = (xs: LiveSample[]) => xs.reduce((a, s) => a + s.level, 0) / xs.length
+
+/**
+ * A release fade measured on the real audio graph (the analyser after the cue envelope), using only
+ * samples taken while the voice is still live: after teardown the probes report null, which proves
+ * nothing. The voice must live through the fade, its level must fall from third to third of it, the
+ * last stretch before teardown must be quieter still, and the last live sample (taken at most one
+ * sampling gap before teardown) must be all but silent.
+ */
 function expectFadeToSilence(samples: Sample[], fadeMs: number): LiveSample[] {
   const live = samples.filter((s): s is LiveSample => s.playlist !== null && s.level !== null)
-  const report = live.map((s) => `${Math.round(s.at)}:${s.level.toFixed(3)}`).join(' ')
-  expect(live.length, `live samples ${report}`).toBeGreaterThanOrEqual(Math.floor(fadeMs / 10 / 2))
-  const last = live.at(-1) as Sample
+  const report = `live samples ${describeSamples(live)}`
+  expect(live.length, report).toBeGreaterThanOrEqual(8)
+  const last = live.at(-1) as LiveSample
   // Torn down at the end of the fade, not before (a cut) and not long after.
   expect(last.at, report).toBeGreaterThan(fadeMs * 0.85)
   expect(last.at, report).toBeLessThan(fadeMs + 400)
   const end = last.at
-  const mean = (from: number, to: number) => {
-    const xs = live.filter((s) => s.at >= from && s.at < to).map((s) => s.level)
-    expect(xs.length, `samples in ${Math.round(from)}..${Math.round(to)} ms: ${report}`).toBeGreaterThanOrEqual(5)
-    return xs.reduce((a, b) => a + b, 0) / xs.length
-  }
-  const early = mean(0, 150)
-  const middle = mean(end / 2 - 75, end / 2 + 75)
-  const late = mean(end - 210, end - 110)
+  expectCoverage(live, 0, end, 'live samples over the fade')
+  const third = (k: number) => live.filter((s) => s.at >= (k * end) / 3 && s.at < ((k + 1) * end) / 3)
+  const [early, middle, late] = [meanLevel(third(0)), meanLevel(third(1)), meanLevel(third(2))]
   expect(early, report).toBeGreaterThan(0.05)
   expect(middle, report).toBeLessThan(early * 0.8) // falling: a fade, not a hold
   expect(middle, report).toBeGreaterThan(0.005) // and not a cut
-  expect(late, report).toBeLessThan(middle)
-  // In the ~200 ms before teardown there are live samples, and the last ones are silent.
-  const tail = live.filter((s) => s.at >= end - 200)
-  expect(tail.length, report).toBeGreaterThanOrEqual(10)
-  for (const s of tail.slice(-3)) expect(s.level, report).toBeLessThan(0.01)
+  expect(late, report).toBeLessThan(middle * 0.8)
+  // The last stretch before teardown: a few samples, quieter than the late third, and silent at the
+  // end. The last sample can be one sampling gap (up to ~40 ms) before the fade ends, where a
+  // linear fade from ~0.25 is still up to ~0.012, hence 0.015 and a tenth of the starting level.
+  const tail = live.filter((s) => s.at >= end - 150)
+  expect(tail.length, report).toBeGreaterThanOrEqual(2)
+  expect(meanLevel(tail), report).toBeLessThan(late)
+  expect(last.level, report).toBeLessThan(0.015)
+  expect(last.level, report).toBeLessThan(early * 0.1)
   return live
 }
 
@@ -279,9 +326,14 @@ test('GO plays the first track, then crossfades into the second', async () => {
 
   // Through the first track and the crossfade into the second (starts ~3.4 s in, lasts 0.6 s).
   const samples = await sample(audio, id, TRACK_MS + 600)
-  const withPlaylist = samples.filter((s) => s.playlist !== null)
-  expect(withPlaylist.length).toBeGreaterThan(100)
-  // Sound all the way through: no gap at the change (10 ms windows, a -30 dB floor).
+  const withPlaylist = expectCoverage(
+    samples.filter((s) => s.playlist !== null),
+    0,
+    TRACK_MS + 600,
+    'samples through track 1 and the change',
+    30,
+  )
+  // Sound all the way through: no gap at the change (10 ms level windows, a -30 dB floor).
   const quiet = withPlaylist.filter((s) => (s.level ?? 0) < 0.03)
   expect(quiet.length, `quiet samples at ${quiet.map((s) => Math.round(s.at)).join(', ')}`).toBeLessThanOrEqual(2)
 
@@ -292,7 +344,7 @@ test('GO plays the first track, then crossfades into the second', async () => {
     const b = p.tracks.find((t) => t.name === '02 mid.wav')
     return a && b && !a.current && b.current && a.gain > 0.1 && a.gain < 0.9 && b.gain > 0.1 && b.gain < 0.9
   })
-  expect(mid.length, 'samples with both tracks partly up').toBeGreaterThan(5)
+  expect(mid.length, `samples with both tracks partly up: ${describeSamples(withPlaylist)}`).toBeGreaterThanOrEqual(2)
 
   // Then the second alone, at full gain, and the first released.
   const last = withPlaylist.at(-1)?.playlist as PlaylistInfo
@@ -318,20 +370,22 @@ test('the fade-in runs in full from silence even when the first track is slow to
   await delayAudioLoads(audio, 1_500)
   await go(control)
   const id = await instanceOf(control, 'slow-start')
-  const samples = await sample(audio, id, 3_200)
-  const playing = samples.filter((s) => s.playlist?.current !== null && s.playlist !== null)
-  expect(playing.length).toBeGreaterThan(50)
-  const first = playing[0] as Sample
+  const samples = await sample(audio, id, 4_500)
+  const playing = samples.filter((s): s is Sample & { playlist: PlaylistInfo } => s.playlist !== null && s.playlist.current !== null)
+  const first = playing[0] as Sample & { playlist: PlaylistInfo }
+  expect(first, describeSamples(samples)).toBeDefined()
   expect(first.at).toBeGreaterThan(1_400) // the delay really happened
-  // The envelope starts at silence and rises over the whole 2 s.
-  expect((first.playlist as PlaylistInfo).envelope).toBeLessThan(0.1)
-  const at = (ms: number) => playing.filter((s) => s.at >= first.at + ms - 30 && s.at <= first.at + ms + 30)
-  const envAt = (ms: number) => Math.max(...at(ms).map((s) => (s.playlist as PlaylistInfo).envelope))
+  // Covered from the first track's start through the 2 s fade-in (one sampling gap after the start
+  // at most, so the first sample is still at the very bottom of the fade).
+  expectCoverage(playing, first.at, first.at + 1_800, 'samples over the fade-in')
+  // The envelope starts at silence and rises over the whole 2 s (linear: 0.25 at 0.5 s, 0.5 at 1 s).
+  expect(first.playlist.envelope).toBeLessThan(0.1)
+  const envAt = (ms: number) => nearest(playing, first.at + ms).playlist.envelope
   expect(envAt(500)).toBeLessThan(0.5)
   expect(envAt(1_000)).toBeGreaterThan(envAt(500))
   expect(envAt(1_000)).toBeLessThan(0.85)
   // On the real audio graph: quiet at first, loud once the fade is done.
-  const level = (ms: number) => Math.max(...at(ms).map((s) => s.level ?? 0))
+  const level = (ms: number) => nearest(playing, first.at + ms).level ?? 0
   expect(level(100)).toBeLessThan(level(1_700))
   expect(level(100)).toBeLessThan(0.1)
 })
@@ -356,7 +410,8 @@ test('a release in the middle of a crossfade takes both tracks to silence by the
     expect(t.gain).toBeGreaterThan(0.05)
     expect(t.gain).toBeLessThan(0.95)
   }
-  expect(live.filter((s) => s.at > 400 && s.playlist.tracks.length === 2).length).toBeGreaterThan(5)
+  const bothOpen = live.filter((s) => s.playlist.tracks.length === 2)
+  expect(bothOpen.filter((s) => s.at > 400).length, describeSamples(live)).toBeGreaterThanOrEqual(2)
   await expect.poll(async () => (await status(control)).instances.some((i) => i.instanceId === id), { timeout: 3_000 }).toBe(false)
   expect((await events(audio, id)).map((e) => e.kind)).toContain('stopped')
 })
@@ -382,8 +437,8 @@ test('Skip crossfades to the next track at once', async () => {
   await expect(row.getByTestId('instance-track-name')).toHaveText('02 mid.wav')
 
   // A crossfade, not a cut: sound throughout the change.
-  const samples = await sample(audio, id, CROSSFADE_MS + 200)
-  expect(samples.filter((s) => (s.level ?? 0) < 0.03).length).toBeLessThanOrEqual(2)
+  const samples = expectCoverage(await sample(audio, id, CROSSFADE_MS + 200), 0, CROSSFADE_MS + 200, 'samples over the crossfade')
+  expect(samples.filter((s) => (s.level ?? 0) < 0.03).length, describeSamples(samples)).toBeLessThanOrEqual(2)
   await expect.poll(async () => (await audio.evaluate(() => (window as unknown as { __cueTest: Hooks }).__cueTest.playlists()))[0]?.tracks.length).toBe(1)
 
   // Skip again: on to the third.
