@@ -11,18 +11,23 @@
 // <audio> element (MediaElementAudioSourceNode), so hours of music cost a few MB. Trim and loop of
 // a streamed file are driven by region.ts against the element clock (a few ms of accuracy).
 //
+// Playlists (playlistVoice.ts) use the same chain, device handling and envelope; each track is a
+// streamed <audio> element with its own crossfade gain feeding the envelope gain.
+//
 // Devices: one AudioContext per output device (devices.ts). An unknown, failing or unplugged
 // device falls back to the system default and logs; it never fails a new cue. Cues playing on a
 // device that disappears are reported as errors (they are no longer audible).
 
 import type { MediaEvent } from '../../shared/engine'
 import type { PreloadItem, RendererMediaCommand } from '../../shared/ipc'
-import type { AudioCue, Curve } from '../../shared/schema'
+import type { PlaylistTrack } from '../../shared/playlist'
+import type { AudioCue, Curve, PlaylistCue } from '../../shared/schema'
 import { fitsPerFile, TooBigToBuffer } from './bufferBudget'
 import { AudioBufferCache } from './bufferCache'
 import { DeviceContexts, listAudioOutputs, type ContextLike } from './devices'
 import { dbToGain, fadeIn, fadeOut, lateOffsetMs, regionEndMs, startOffsetSec } from './envelope'
 import { GainEnvelope } from './gainEnvelope'
+import { PlaylistVoice, type TrackHandle } from './playlistVoice'
 import { probeMedia } from './probe'
 import { StreamRegion } from './region'
 
@@ -81,6 +86,10 @@ class Voice {
   startOffset = 0
   startCtxTime = 0
   loopRegion: [number, number] | null = null
+  /** Playlist cues: the tracks and their crossfades (the envelope above is the cue's). */
+  playlist: PlaylistVoice | null = null
+  /** A fade-out has begun: a playlist ignores Skip from then on. */
+  fadingOut = false
   constructor(
     readonly id: string,
     readonly cmd: PlayCommand,
@@ -143,6 +152,11 @@ export class AudioPlayer {
       case 'stop':
         this.stop(cmd.instanceId)
         return
+      case 'skip': {
+        const v = this.voices.get(cmd.instanceId)
+        if (v?.state === 'playing' && !v.fadingOut) v.playlist?.skip()
+        return
+      }
       case 'stop-all':
         for (const v of [...this.voices.values()]) this.release(v)
         return
@@ -159,6 +173,17 @@ export class AudioPlayer {
       this.opts.log('warn', `play for ${cmd.instanceId} which is already playing; ignored`)
       return
     }
+    if (cmd.cue.type === 'playlist') {
+      const tracks = cmd.tracks ?? []
+      if (tracks.length === 0) {
+        this.opts.emit({ kind: 'error', instanceId: cmd.instanceId, message: 'The playlist has no tracks' })
+        return
+      }
+      const voice = new Voice(cmd.instanceId, cmd)
+      this.voices.set(voice.id, voice)
+      this.startPlaylist(voice, cmd.cue, tracks).catch((err: unknown) => this.finish(voice, { kind: 'error', instanceId: voice.id, message: message(err) }))
+      return
+    }
     if (cmd.cue.type !== 'audio' || cmd.url === null) {
       this.opts.emit({ kind: 'error', instanceId: cmd.instanceId, message: cmd.url === null ? 'Media file cannot be played' : 'Not an audio cue' })
       return
@@ -166,6 +191,63 @@ export class AudioPlayer {
     const voice = new Voice(cmd.instanceId, cmd)
     this.voices.set(voice.id, voice)
     this.start(voice, cmd.url).catch((err: unknown) => this.finish(voice, { kind: 'error', instanceId: voice.id, message: message(err) }))
+  }
+
+  /** The per-voice chain every cue here uses: envelope gain -> volume -> panner [-> analyser] -> device. */
+  private chain(voice: Voice, ctx: SinkContext, volumeDb: number, pan: number): GainNode {
+    const env = ctx.createGain()
+    const vol = ctx.createGain()
+    vol.gain.value = dbToGain(volumeDb)
+    const panner = ctx.createStereoPanner()
+    panner.pan.value = Math.max(-1, Math.min(1, pan))
+    env.connect(vol).connect(panner)
+    let tail: AudioNode = panner
+    if (this.opts.analysers) {
+      voice.analyser = ctx.createAnalyser()
+      voice.analyser.fftSize = 2048
+      tail.connect(voice.analyser)
+      tail = voice.analyser
+    }
+    tail.connect(ctx.destination)
+    voice.nodes = [env, vol, panner, ...(voice.analyser ? [voice.analyser] : [])]
+    voice.env = new GainEnvelope(env.gain, () => ctx.currentTime)
+    return env
+  }
+
+  /**
+   * A playlist: the cue's chain and envelope as for an audio cue, then the first track (streamed);
+   * `started` once it sounds. Its length is unknown (it loops, or ends with its last track).
+   */
+  private async startPlaylist(voice: Voice, cue: PlaylistCue, tracks: readonly PlaylistTrack[]): Promise<void> {
+    const { ctx, deviceKey, fallback } = await this.runningContext(cue.outputDeviceId)
+    if (this.abandoned(voice)) return
+    voice.ctx = ctx
+    voice.deviceKey = deviceKey
+    voice.fallback = fallback
+    voice.mode = 'stream'
+    const env = this.chain(voice, ctx, cue.volumeDb, 0)
+    const playlist = new PlaylistVoice(
+      { instanceId: voice.id, tracks, order: cue.order, loop: cue.loop, crossfadeMs: cue.crossfadeMs, rng: Math.random },
+      {
+        open: (track) => openTrack(ctx, env, track),
+        nowS: () => ctx.currentTime,
+        setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+        clearTimeout: (h) => window.clearTimeout(h as number),
+        emit: (e) => {
+          if (!this.abandoned(voice)) this.opts.emit(e)
+        },
+        log: (level, msg, err) => this.opts.log(level, `${cue.name}: ${msg}`, err),
+      },
+      (end) => this.finish(voice, end.kind === 'ended' ? { kind: 'ended', instanceId: voice.id } : { kind: 'error', instanceId: voice.id, message: end.message }),
+    )
+    voice.playlist = playlist
+    if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
+    if (this.abandoned(voice)) return
+    await playlist.start()
+    if (this.abandoned(voice)) return
+    if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
+    if (this.abandoned(voice)) return
+    this.playing(voice, null, voice.lateMs)
   }
 
   /** A running context for the cue's device, else the default (logged); throws when nothing can play. */
@@ -182,22 +264,7 @@ export class AudioPlayer {
     voice.ctx = ctx
     voice.deviceKey = deviceKey
     voice.fallback = fallback
-    const env = ctx.createGain()
-    const vol = ctx.createGain()
-    vol.gain.value = dbToGain(cue.volumeDb)
-    const pan = ctx.createStereoPanner()
-    pan.pan.value = Math.max(-1, Math.min(1, cue.pan))
-    env.connect(vol).connect(pan)
-    let tail: AudioNode = pan
-    if (this.opts.analysers) {
-      voice.analyser = ctx.createAnalyser()
-      voice.analyser.fftSize = 2048
-      tail.connect(voice.analyser)
-      tail = voice.analyser
-    }
-    tail.connect(ctx.destination)
-    voice.nodes = [env, vol, pan, ...(voice.analyser ? [voice.analyser] : [])]
-    voice.env = new GainEnvelope(env.gain, () => ctx.currentTime)
+    const env = this.chain(voice, ctx, cue.volumeDb, cue.pan)
 
     const tryBuffer = this.buffers.has(url) || !this.buffers.mustStream(url)
     if (tryBuffer) {
@@ -339,6 +406,8 @@ export class AudioPlayer {
       this.finish(voice, { kind: 'stopped', instanceId: id })
       return
     }
+    voice.fadingOut = true
+    voice.playlist?.beginFadeOut()
     const env = voice.env
     const seg = fadeOut(curve, env?.level() ?? 0, ms)
     if (env === null || seg.kind === 'hold') {
@@ -374,6 +443,9 @@ export class AudioPlayer {
     voice.timers.clear()
     voice.region?.stop()
     voice.region = null
+    // After the declick below (the envelope ramps every track down together).
+    voice.playlist?.dispose(30)
+    voice.playlist = null
     for (const off of voice.listeners) off()
     voice.listeners = []
     const ctx = voice.ctx
@@ -519,6 +591,11 @@ export class AudioPlayer {
     return a + ((p - a) % (b - a))
   }
 
+  /** Playlist voices: their open tracks and crossfade gains (test hooks). */
+  playlistsInfo() {
+    return [...this.voices.values()].flatMap((v) => (v.playlist ? [{ instanceId: v.id, envelope: v.env?.level() ?? 0, ...v.playlist.info() }] : []))
+  }
+
   voicesInfo() {
     return [...this.voices.values()].map((v) => ({
       instanceId: v.id,
@@ -558,6 +635,56 @@ export class AudioPlayer {
     this.streams.clear()
     this.buffers.clear()
     this.devices.dispose()
+  }
+}
+
+/** One playlist track: a streamed element -> its crossfade gain -> the voice's envelope gain. */
+function openTrack(ctx: SinkContext, env: AudioNode, track: PlaylistTrack): TrackHandle {
+  const el = newAudioElement(track.url)
+  const gain = ctx.createGain()
+  gain.gain.value = 0
+  const source = ctx.createMediaElementSource(el)
+  source.connect(gain).connect(env)
+  const offs: Array<() => void> = []
+  const listen = (type: string, fn: () => void, once = false) => {
+    el.addEventListener(type, fn, { once })
+    offs.push(() => el.removeEventListener(type, fn))
+  }
+  let ready: Promise<void> | null = null
+  let released = false
+  return {
+    gain: gain.gain,
+    ready() {
+      ready ??= withTimeout(
+        new Promise<void>((resolve, reject) => {
+          if (el.error) reject(new Error(describeMediaError(el.error)))
+          else if (el.readyState >= HTMLMediaElement.HAVE_METADATA) resolve()
+          else {
+            listen('loadedmetadata', () => resolve(), true)
+            listen('error', () => reject(new Error(describeMediaError(el.error))), true)
+          }
+        }),
+        LOAD_TIMEOUT_MS,
+        `Loading ${track.name}`,
+      )
+      return ready
+    },
+    play: () => withTimeout(el.play(), LOAD_TIMEOUT_MS, `Starting ${track.name}`),
+    durationMs: () => (Number.isFinite(el.duration) && el.duration > 0 ? el.duration * 1000 : null),
+    positionMs: () => el.currentTime * 1000,
+    onEnded: (fn) => listen('ended', fn),
+    onError: (fn) => listen('error', () => fn(describeMediaError(el.error))),
+    release(deferMs) {
+      if (released) return
+      released = true
+      for (const off of offs) off()
+      offs.length = 0
+      window.setTimeout(() => {
+        releaseElement(el)
+        source.disconnect()
+        gain.disconnect()
+      }, Math.max(0, deferMs))
+    },
   }
 }
 

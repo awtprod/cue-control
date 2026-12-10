@@ -4,7 +4,7 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { extname } from 'node:path'
+import { dirname, extname } from 'node:path'
 import { Readable } from 'node:stream'
 import { isMediaCue, type Cue, type MediaKind, type MediaRef, type Show } from '../shared/schema'
 import { resolveMediaPath } from './show/paths'
@@ -39,7 +39,8 @@ const CONTENT_TYPES: Record<string, string> = {
   '.avif': 'image/avif',
 }
 
-const AUDIO_EXTENSIONS = ['.mp3', '.wav', '.wave', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac', '.aif', '.aiff']
+/** Audio file extensions (a playlist plays only these from its folder). */
+export const AUDIO_EXTENSIONS: readonly string[] = ['.mp3', '.wav', '.wave', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.flac', '.aif', '.aiff']
 const VIDEO_EXTENSIONS = ['.mp4', '.m4v', '.mov', '.webm', '.mkv', '.ogv']
 const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.avif']
 
@@ -70,6 +71,12 @@ interface Entry {
 export class MediaRegistry {
   private readonly secret: Buffer
   private entries = new Map<string, Entry>()
+  /**
+   * Playlist folders the loaded show (or a live instance) names, resolved and allowed, each with the
+   * audio files main listed in it (playlistFiles). Only direct children of an allowed folder with an
+   * audio extension are ever entered; a folder that leaves the show takes its files with it.
+   */
+  private folders = new Map<string, Map<string, Entry>>()
   /** Files allowed outside the show for a short while (probing a file the operator just picked). Refcounted. */
   private readonly temporary = new Map<string, Entry & { count: number }>()
 
@@ -93,9 +100,46 @@ export class MediaRegistry {
       const abs = resolveMediaPath(ref.path, showFilePath)
       if (abs !== null && isServable(abs, ref.kind) && this.allow(abs, showFilePath)) next.set(this.tokenForPath(abs), { absPath: abs, kind: ref.kind })
     }
-    for (const scene of show.scenes) for (const cue of scene.cues) if (isMediaCue(cue)) add(cue.media)
-    for (const cue of extraCues) if (isMediaCue(cue)) add(cue.media)
+    const folders = new Map<string, Map<string, Entry>>()
+    const none = (): Map<string, Entry> => new Map<string, Entry>()
+    const addFolder = (stored: string | null) => {
+      if (stored === null) return
+      const abs = resolveMediaPath(stored, showFilePath)
+      if (abs === null || folders.has(abs) || !this.allow(abs, showFilePath)) return
+      folders.set(abs, this.folders.get(abs) ?? none())
+    }
+    const visit = (cue: Cue) => {
+      if (isMediaCue(cue)) add(cue.media)
+      else if (cue.type === 'playlist') addFolder(cue.folder)
+    }
+    for (const scene of show.scenes) for (const cue of scene.cues) visit(cue)
+    for (const cue of extraCues) visit(cue)
     this.entries = next
+    this.folders = folders
+  }
+
+  /** Whether `absFolder` is a playlist folder of the loaded show (or of a live instance) that may be served. */
+  allowsFolder(absFolder: string): boolean {
+    return this.folders.has(absFolder)
+  }
+
+  /**
+   * Serve these files of an allowed playlist folder (what main just listed in it), replacing what was
+   * listed there before. Files that are not direct children of the folder or not audio are left out.
+   * Returns each file's URL, in the order given; null when the folder is not (or no longer) allowed.
+   */
+  playlistFiles(absFolder: string, absFiles: readonly string[]): Array<{ absPath: string; url: string }> | null {
+    if (!this.folders.has(absFolder)) return null
+    const listed = new Map<string, Entry>()
+    const out: Array<{ absPath: string; url: string }> = []
+    for (const absPath of absFiles) {
+      if (dirname(absPath) !== absFolder || !AUDIO_EXTENSIONS.includes(extname(absPath).toLowerCase())) continue
+      const token = this.tokenForPath(absPath)
+      listed.set(token, { absPath, kind: 'audio' })
+      out.push({ absPath, url: `${MEDIA_SCHEME}://${HOST}/${token}` })
+    }
+    this.folders.set(absFolder, listed)
+    return out
   }
 
   /** The URL a renderer uses for `ref`, or null when it is not allowed or cannot be resolved. */
@@ -130,7 +174,13 @@ export class MediaRegistry {
   }
 
   lookup(token: string): Entry | null {
-    return this.entries.get(token) ?? this.temporary.get(token) ?? null
+    const entry = this.entries.get(token)
+    if (entry) return entry
+    for (const files of this.folders.values()) {
+      const e = files.get(token)
+      if (e) return e
+    }
+    return this.temporary.get(token) ?? null
   }
 
   size(): number {

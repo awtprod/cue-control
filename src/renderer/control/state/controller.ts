@@ -5,7 +5,7 @@ import type { EngineStatus } from '../../../shared/engine'
 import { invokeErrorMessage as message } from './invokeError'
 import type { CueApi, EventPayloads, MenuCommand, MidiStatus, MidiTestResult, ReprobeResult, ShowState } from '../../../shared/ipc'
 import { isTyping } from '../shortcuts'
-import { isMediaCue, type Cue, type CueType, type MediaKind, type MediaRef, type MidiCue, type Scene, type ScriptAnchor, type Show } from '../../../shared/schema'
+import { cuePath, isMediaCue, type Cue, type CueType, type MediaKind, type MediaRef, type MidiCue, type Scene, type ScriptAnchor, type Show } from '../../../shared/schema'
 import { copyCues, pasteCues, readClipboard } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
@@ -14,9 +14,9 @@ import * as E from '../model/edits'
 import { placementFor } from '../model/script'
 import { createFrameFeed, type FrameFeed } from './frames'
 import { ScriptController } from './script'
-import { ShowSession } from './session'
+import { ShowSession, stableJson } from './session'
 import { createStore, type Store } from './store'
-import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type MediaAction, type Mode, type StatusState, type UiState } from './ui'
+import { createStatusStore, createUiStore, indexStatus, saveLayout, type ConfirmRequest, type Layout, type MediaAction, type Mode, type PlaylistListing, type StatusState, type UiState } from './ui'
 
 
 /** A cue added at a point of the script: it goes in the cue list in script order (placementFor). */
@@ -203,6 +203,7 @@ export class Controller {
           this.error(`Could not check the media files: ${message(err)}`)
           return
         }
+        await this.listPlaylists()
       } while (this.checkAgain)
     }
     const p = run().finally(() => {
@@ -210,6 +211,39 @@ export class Controller {
     })
     this.checking = p
     return p
+  }
+
+  /**
+   * Ask main what each playlist cue's folder holds (`playlist.list`, folder taken from main's show),
+   * for the Inspector's track list, the cue row and the problems. Called from checkMedia, so main
+   * already has this window's edits.
+   */
+  private async listPlaylists(): Promise<void> {
+    const cues = this.session.show.scenes.flatMap((s) => s.cues.filter((q) => q.type === 'playlist'))
+    const next: Record<string, PlaylistListing> = {}
+    await Promise.all(
+      cues.map(async (q) => {
+        if (q.type !== 'playlist' || q.folder === null) return
+        try {
+          const r = await this.api.invoke('playlist.list', { cueId: q.id })
+          // A main without playlists (older test doubles) answers nothing.
+          if (r === undefined || r.folder === null) return
+          next[q.id] = r.ok ? { folder: r.folder, tracks: r.tracks, truncated: r.truncated, error: null } : { folder: r.folder, tracks: [], truncated: false, error: r.error }
+        } catch (err) {
+          next[q.id] = { folder: q.folder, tracks: [], truncated: false, error: message(err) }
+        }
+      }),
+    )
+    const before = this.ui.get().playlists
+    if (stableJson(before) !== stableJson(next)) this.ui.set((u) => ({ ...u, playlists: next }))
+    // Problems only for answers about the folder each cue has now.
+    const counts: Record<string, { tracks: number } | { error: string }> = {}
+    for (const q of cues) {
+      const l = next[q.id]
+      if (q.type !== 'playlist' || l === undefined || l.folder !== q.folder) continue
+      counts[q.id] = l.error !== null ? { error: l.error } : { tracks: l.tracks.length }
+    }
+    this.session.setProblemContext({ playlists: counts })
   }
 
   private afterReset(): void {
@@ -399,6 +433,11 @@ export class Controller {
 
   stop(instanceId: string): Promise<void> {
     return this.run(this.api.invoke('transport.stop', { instanceId }), 'Could not cut the cue')
+  }
+
+  /** A playlist's Skip: crossfade to its next track (ignored once it is fading out). */
+  skip(instanceId: string): Promise<void> {
+    return this.run(this.api.invoke('transport.skip', { instanceId }), 'Could not skip the track')
   }
 
   /** Light master, throttled to ~30 updates a second while a fader is dragged. */
@@ -733,6 +772,18 @@ export class Controller {
       return
     }
     const generation = this.session.generation
+    if (type === 'playlist') {
+      // A playlist starts with the folder picker; cancelling it adds nothing.
+      void this.whileBusy('add', 'add-playlist', async () => {
+        const r = await this.pickFolder()
+        if (this.session.generation !== generation) return
+        if (r.ok && r.path !== null) {
+          this.insertCue(type, null, target, at, r.path)
+          void this.checkMedia()
+        } else if (!r.ok) this.insertCue(type, null, target, at)
+      })
+      return
+    }
     void this.whileBusy('add', type === 'audio' ? 'add-audio' : 'add-video', async () => {
       const r = await this.pick(mediaKind ?? type)
       if (this.session.generation !== generation) return
@@ -766,7 +817,7 @@ export class Controller {
     }
   }
 
-  private insertCue(type: CueType, media: MediaRef | null, target: { sceneId: string; afterCueId?: string | undefined }, placement?: CuePlacement): void {
+  private insertCue(type: CueType, media: MediaRef | null, target: { sceneId: string; afterCueId?: string | undefined }, placement?: CuePlacement, folder?: string): void {
     // Script placements use the current script order, with the originating scene as a fallback.
     const origin = this.session.show.scenes.find((scene) => scene.id === target.sceneId)
     if (!origin) return
@@ -778,7 +829,8 @@ export class Controller {
     const index = spot !== null ? spot.index : at >= 0 ? at + 1 : scene.cues.length
     let cue: Cue | null = null
     const ok = this.edit((s) => {
-      const r = E.addCue(s, type, { sceneId: scene.id, index }, media)
+      const r0 = E.addCue(s, type, { sceneId: scene.id, index }, media)
+      const r = folder === undefined ? r0 : { show: E.updateCue(r0.show, r0.cue.id, (q) => E.withFolder(q, folder)), cue: E.withFolder(r0.cue, folder) }
       cue = r.cue
       if (placement === undefined) return r.show
       const placed = placement.script
@@ -818,6 +870,37 @@ export class Controller {
       this.error(`The file picker failed: ${message(err)}`)
       return { ok: false }
     }
+  }
+
+  /** The folder picker through main (playlist.pick), stored like a media path. Never throws. */
+  private async pickFolder(): Promise<{ ok: true; path: string | null } | { ok: false }> {
+    try {
+      const picked = await this.api.invoke('playlist.pick')
+      if (picked === null) return { ok: true, path: null }
+      return { ok: true, path: await this.pathForPickedFile(picked.path) }
+    } catch (err) {
+      this.error(`The folder picker failed: ${message(err)}`)
+      return { ok: false }
+    }
+  }
+
+  /** "Choose folder…" in the inspector. Cancelling keeps the old folder. */
+  async replaceFolder(cueId: string): Promise<void> {
+    const generation = this.session.generation
+    await this.whileBusy(`cue:${cueId}`, 'folder', async () => {
+      const r = await this.pickFolder()
+      if (this.session.generation !== generation) return
+      if (r.ok && r.path !== null) this.setPlaylistFolder(cueId, r.path)
+    })
+  }
+
+  setPlaylistFolder(cueId: string, folder: string): void {
+    if (this.edit((s) => E.updateCue(s, cueId, (c) => E.withFolder(c, folder)))) void this.checkMedia()
+  }
+
+  /** The playlist's folder read again (after files were added to it, say). */
+  refreshPlaylist(): Promise<void> {
+    return this.checkMedia()
   }
 
   /** "Replace file…" in the inspector: the picker again, for an existing cue. Cancelling keeps the old file. */
@@ -965,7 +1048,7 @@ export class Controller {
 
     let paths: Record<string, string> = {}
     if (clipboard.filePath !== filePath) {
-      const media = new Set(readClipboard(clipboard.text)?.flatMap((c) => isMediaCue(c) && c.media ? [c.media.path] : []))
+      const media = new Set(readClipboard(clipboard.text)?.flatMap((c) => cuePath(c) ?? []))
       if (media.size > 0) {
         try {
           paths = await this.api.invoke('show.mapMediaPaths', { paths: [...media], from: clipboard.filePath, to: filePath })

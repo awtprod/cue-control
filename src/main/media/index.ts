@@ -22,14 +22,48 @@ const CONTROL_WAIT_MS = 10_000
  */
 const QUIT_CLOSE_MS = 1_000
 
+/**
+ * playlist.pick / playlist.list: a playlist cue's folder. The path comes from the native dialog or
+ * from main's copy of the show, never from a renderer. Registered with real and simulated players.
+ */
+function registerPlaylistIpc(ctx: MainContext): Array<() => void> {
+  return [
+    ctx.ipc.handle('playlist.pick', async (_payload, sender) => {
+      const parent = ctx.windows.get('control')
+      const opts = { title: 'Choose the playlist folder', properties: ['openDirectory' as const] }
+      const owner = parent && parent.webContents === sender ? parent : null
+      const picked = owner ? await dialog.showOpenDialog(owner, opts) : await dialog.showOpenDialog(opts)
+      const path = picked.canceled ? undefined : picked.filePaths[0]
+      return path === undefined ? null : { path }
+    }),
+    ctx.ipc.handle('playlist.list', async ({ cueId }) => {
+      await ctx.mediaPaths.settled()
+      let folder: string | null | undefined
+      for (const scene of ctx.show.current().scenes) {
+        const cue = scene.cues.find((q) => q.id === cueId)
+        if (cue) folder = cue.type === 'playlist' ? cue.folder : null
+      }
+      if (folder === undefined) return { ok: false, folder: null, error: 'The cue is not in the loaded show' }
+      if (folder === null) return { ok: false, folder: null, error: 'No folder chosen' }
+      const r = await ctx.media.playlistTracks(folder)
+      return r.ok ? { ok: true, folder, tracks: r.tracks.map((t) => t.name), truncated: r.truncated } : { ok: false, folder, error: r.error }
+    }),
+  ]
+}
+
 export const register: SliceRegister = (ctx: MainContext) => {
   if (process.env['CUE_MEDIA'] === 'simulated') {
-    return startSimulatedPlayer({
+    const offPlaylist = registerPlaylistIpc(ctx)
+    const offSim = startSimulatedPlayer({
       onCommand: (l) => ctx.media.onCommand(l),
       emit: (e) => ctx.engine.handleMediaEvent(e),
       paths: ctx.mediaPaths,
       log: ctx.log.child('media-sim'),
     })
+    return () => {
+      for (const off of offPlaylist) off()
+      offSim()
+    }
   }
   const log = ctx.log.child('media')
   const testHooks = process.env['CUE_TEST_HOOKS'] === '1'
@@ -204,6 +238,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
     displays,
     show: () => ctx.show.current(),
     urlFor: (ref) => ctx.media.urlFor(ref),
+    playlistTracks: (folder) => ctx.media.playlistTracks(folder),
     emit: (e) => ctx.engine.handleMediaEvent(e),
     log,
     clock: { now: () => performance.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (h) => clearTimeout(h as NodeJS.Timeout) },
@@ -275,6 +310,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
     ),
   )
   disposers.push(offPick)
+  disposers.push(...registerPlaylistIpc(ctx))
+
 
   // ---- start once the control window has loaded, painted and gone idle. It stays the app's
   // first window (the OS, and test tools, treat the first window as the main one), and the

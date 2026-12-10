@@ -162,7 +162,7 @@ function Trims({ cue, change }: { cue: AudioCue | VideoCue; change: (fn: (q: Cue
   )
 }
 
-function VolumeControl({ cue, change }: { cue: AudioCue | VideoCue; change: (fn: (q: Cue) => Cue, key?: string) => void }) {
+export function VolumeControl({ cue, change }: { cue: Pick<AudioCue, 'id' | 'volumeDb'>; change: (fn: (q: Cue) => Cue, key?: string) => void }) {
   return (
     <div className="volume">
       <Slider

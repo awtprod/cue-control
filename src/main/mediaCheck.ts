@@ -4,7 +4,7 @@
 
 import { access, constants } from 'node:fs/promises'
 import type { MediaCheckResult } from '../shared/ipc'
-import { isMediaCue, type Show } from '../shared/schema'
+import { cuePath, type Show } from '../shared/schema'
 
 export const MEDIA_CHECK_TIMEOUT_MS = 3_000
 const CONCURRENCY = 16
@@ -20,7 +20,13 @@ export interface MediaCheckDeps {
 export async function checkMedia(show: Show, deps: MediaCheckDeps): Promise<MediaCheckResult> {
   const readable = deps.readable ?? ((p: string) => access(p, constants.R_OK))
   const refs: Array<{ cueId: string; path: string }> = []
-  for (const scene of show.scenes) for (const cue of scene.cues) if (isMediaCue(cue) && cue.media !== null) refs.push({ cueId: cue.id, path: cue.media.path })
+  // Media files, and playlist folders (a folder that is not there is missing media too).
+  for (const scene of show.scenes) {
+    for (const cue of scene.cues) {
+      const path = cuePath(cue)
+      if (path !== null) refs.push({ cueId: cue.id, path })
+    }
+  }
 
   const missing: MediaCheckResult['missing'] = []
   // One stat per distinct file, however many cues use it.

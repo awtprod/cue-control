@@ -11,6 +11,7 @@ import type {
   SendChannel,
   SendRequest,
 } from '../shared/ipc'
+import type { PlaylistTrack } from '../shared/playlist'
 import type { MediaKind, MediaRef } from '../shared/schema'
 import type { Engine } from './engine'
 import type { ShowStore } from './show'
@@ -75,7 +76,14 @@ export interface MediaBridge {
   temporaryUrl(absPath: string, kind: MediaKind): { url: string; release: () => void } | null
   /** Media commands from the engine, in order. Returns an unsubscribe function. */
   onCommand(listener: (cmd: MediaCommand) => void): () => void
+  /**
+   * List a playlist folder of the loaded show (or of a live instance), stored like a media path, and
+   * serve exactly the audio files found there. `tracks` are in name order, each with its URL.
+   */
+  playlistTracks(folder: string): Promise<PlaylistTracksResult>
 }
+
+export type PlaylistTracksResult = { ok: true; tracks: PlaylistTrack[]; truncated: boolean } | { ok: false; error: string }
 
 export interface EngineEvents {
   /** Fires after every engine state change and at 10 Hz while anything is live. */

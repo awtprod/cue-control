@@ -1,5 +1,5 @@
 import { dirname, isAbsolute, relative, resolve, sep, type PlatformPath } from 'node:path'
-import { isMediaCue, type Show } from '../../shared/schema'
+import { cuePath, withCuePath, type Show } from '../../shared/schema'
 
 const native = { dirname, isAbsolute, resolve }
 
@@ -25,11 +25,12 @@ export function toStoredMediaPath(absolute: string, showFilePath: string | null)
 export function rebaseMediaPaths(show: Show, fromFile: string | null, toFile: string): Show {
   const next = structuredClone(show)
   for (const scene of next.scenes) {
-    for (const cue of scene.cues) {
-      if (!isMediaCue(cue) || cue.media === null) continue
-      const abs = resolveMediaPath(cue.media.path, fromFile)
-      if (abs !== null) cue.media.path = toStoredMediaPath(abs, toFile)
-    }
+    // Media files and playlist folders follow the same rule.
+    scene.cues = scene.cues.map((cue) => {
+      const stored = cuePath(cue)
+      const abs = stored === null ? null : resolveMediaPath(stored, fromFile)
+      return abs === null ? cue : withCuePath(cue, toStoredMediaPath(abs, toFile))
+    })
   }
   // The script is stored by the same rule as media.
   if (next.script !== null) {

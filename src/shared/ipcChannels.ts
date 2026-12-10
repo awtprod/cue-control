@@ -16,6 +16,7 @@ export const INVOKE_CHANNELS = [
   'transport.setPlayhead',
   'transport.release',
   'transport.stop',
+  'transport.skip',
   'transport.stopAll',
   'transport.panic',
   'transport.setLightMaster',
@@ -34,6 +35,8 @@ export const INVOKE_CHANNELS = [
   'midi.status',
   'midi.refresh',
   'midi.test',
+  'playlist.pick',
+  'playlist.list',
 ] as const
 
 /** Renderer -> main, fire and forget (ipcRenderer.send). */

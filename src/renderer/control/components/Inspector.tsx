@@ -20,6 +20,7 @@ import { TypeIcon } from './icons'
 import { LookEditor } from './LookEditor'
 import { AudioFields, VideoFields } from './MediaFields'
 import { MidiFields } from './MidiFields'
+import { PlaylistFields } from './PlaylistFields'
 import { SCENE_COLORS } from './SceneSidebar'
 
 function ColorSwatches({ value, onChange, label }: { value: string | null; onChange: (v: string | null) => void; label: string }) {
@@ -77,6 +78,10 @@ function LengthControl({ cue, onTiming }: { cue: Cue; onTiming: (p: Partial<CueT
         ? holdsNote(cue)
           ? 'Until it is ended'
           : 'Sends once and finishes'
+        : cue.type === 'playlist'
+          ? cue.loop
+            ? 'Loops the folder until ended'
+            : 'Until the last track ends'
         : cue.media === null
         ? 'Length of the file'
         : natural === null
@@ -205,6 +210,7 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
       {cue.type === 'video' && <VideoFields cue={cue} />}
       {cue.type === 'light' && <LookEditor cue={cue} />}
       {cue.type === 'midi' && <MidiFields cue={cue} />}
+      {cue.type === 'playlist' && <PlaylistFields cue={cue} />}
 
       <ScriptSection cue={cue} />
 

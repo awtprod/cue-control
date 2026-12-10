@@ -4,13 +4,13 @@
 import { describeMidiMessage, midiPortOf } from '../../../shared/midi'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type { ShowProblem } from '../../../shared/problems'
-import { isMediaCue, type Cue, type CueType, type Show } from '../../../shared/schema'
+import { cuePath, isMediaCue, type Cue, type CueType, type Show } from '../../../shared/schema'
 import { describeInstance, endingShort, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatRemaining } from '../model/format'
 import { stepInfo, type StepPosition } from '../model/steps'
 import { useController, useSession, useStatus, useUi } from '../state/hooks'
 import { shallowArrayEqual } from '../state/store'
-import { instancesOf, sameInstances } from '../state/ui'
+import { instancesOf, sameInstances, type PlaylistListing } from '../state/ui'
 import { CUE_DRAG_TYPE, readDraggedCues } from './drag'
 import { MiniEnvelope } from './Envelope'
 import { FireButton } from './FireButton'
@@ -30,7 +30,11 @@ function fileProblemOf(cue: Cue, all: Readonly<Record<string, { path: string; me
 }
 
 /** What a row says the cue acts on. Takes only what it reads, so rows do not re-render on every edit. */
-export function targetText(cue: Cue, show: Pick<Show, 'videoOutputs'> & { settings: Pick<Show['settings'], 'midiOutputName'> }): string {
+export function targetText(
+  cue: Cue,
+  show: Pick<Show, 'videoOutputs'> & { settings: Pick<Show['settings'], 'midiOutputName'> },
+  playlists?: Readonly<Record<string, PlaylistListing>>,
+): string {
   switch (cue.type) {
     case 'audio':
       return cue.media ? basename(cue.media.path) : 'No file'
@@ -46,6 +50,12 @@ export function targetText(cue: Cue, show: Pick<Show, 'videoOutputs'> & { settin
     case 'midi': {
       const port = midiPortOf(cue, show.settings)
       return `${describeMidiMessage(cue.message)} → ${port ?? 'no MIDI output'}`
+    }
+    case 'playlist': {
+      if (cue.folder === null) return 'No folder'
+      const listed = playlists === undefined || !Object.hasOwn(playlists, cue.id) ? undefined : playlists[cue.id]
+      const count = listed === undefined || listed.folder !== cue.folder ? '' : listed.error !== null ? ' (cannot read)' : ` (${listed.tracks.length}${listed.truncated ? '+' : ''} track${listed.tracks.length === 1 ? '' : 's'})`
+      return `${basename(cue.folder)}${count}`
     }
   }
 }
@@ -212,8 +222,8 @@ const CueRow = memo(function CueRow(p: RowProps) {
 
 function AddCueButtons({ big }: { big?: boolean }) {
   const c = useController()
-  const types: CueType[] = ['audio', 'video', 'light', 'midi']
-  const key: Record<CueType, string> = { audio: '1', video: '2', light: '3', midi: '4' }
+  const types: CueType[] = ['audio', 'video', 'light', 'midi', 'playlist']
+  const key: Record<CueType, string> = { audio: '1', video: '2', light: '3', midi: '4', playlist: '5' }
   // Adding an audio or video cue picks and reads a file first (up to 16 s): one at a time.
   const picking = useUi((u) => (Object.hasOwn(u.mediaBusy, 'add') ? (u.mediaBusy['add'] ?? null) : null))
   return (
@@ -223,10 +233,10 @@ function AddCueButtons({ big }: { big?: boolean }) {
           key={t}
           type="button"
           className={`add-cue t-${t}`}
-          disabled={picking !== null && (t === 'audio' || t === 'video')}
+          disabled={picking !== null && (t === 'audio' || t === 'video' || t === 'playlist')}
           onClick={() => c.addCue(t)}
           data-testid={big ? `add-${t}-empty` : `add-${t}`}
-          title={`Add ${t === 'audio' ? 'an' : 'a'} ${t === 'midi' ? 'MIDI' : t} cue (Ctrl+${key[t]})`}
+          title={t === 'playlist' ? `Add a playlist: a folder of music, crossfaded (Ctrl+${key[t]})` : `Add ${t === 'audio' ? 'an' : 'a'} ${t === 'midi' ? 'MIDI' : t} cue (Ctrl+${key[t]})`}
         >
           <TypeIcon type={t} size={16} /> {picking === `add-${t}` ? <ReadingTheFile testId="add-busy" /> : TYPE_LABEL[t]}
         </button>
@@ -266,6 +276,7 @@ export function CueList() {
   const focus = useUi((u) => u.focus)
   const fileProblems = useUi((u) => u.fileProblems)
   const missingMedia = useUi((u) => u.missingMedia)
+  const playlists = useUi((u) => u.playlists)
   const editable = mode === 'edit'
   const rowH = ROW_H[mode]
 
@@ -442,8 +453,8 @@ export function CueList() {
         focused={focus === cue.id}
         problems={problemsByCue.get(cue.id) ?? EMPTY_PROBLEMS}
         fileProblem={fileProblemOf(cue, fileProblems)}
-        missingPath={isMediaCue(cue) && cue.media && Object.hasOwn(missingMedia, cue.id) ? (missingMedia[cue.id] ?? null) : null}
-        target={targetText(cue, targetShow)}
+        missingPath={cuePath(cue) !== null && Object.hasOwn(missingMedia, cue.id) ? (missingMedia[cue.id] ?? null) : null}
+        target={targetText(cue, targetShow, playlists)}
         top={i * rowH}
         height={rowH}
         editable={editable}

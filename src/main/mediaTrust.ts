@@ -8,7 +8,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { win32 } from 'node:path'
 import { z } from 'zod'
-import { isMediaCue, type Show } from '../shared/schema'
+import { cuePath, type Show } from '../shared/schema'
 import { writeFileAtomic } from './show/atomicWrite'
 import { resolveMediaPath } from './show/paths'
 
@@ -110,8 +110,9 @@ export class MediaTrust {
     }
     for (const scene of show.scenes) {
       for (const cue of scene.cues) {
-        if (!isMediaCue(cue) || cue.media === null) continue
-        check(cue.media.path)
+        // Media files and playlist folders alike.
+        const path = cuePath(cue)
+        if (path !== null) check(path)
       }
     }
     // The script is read by main like media, so its computer is asked about too (last: it is not played).

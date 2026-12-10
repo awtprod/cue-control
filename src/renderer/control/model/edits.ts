@@ -1,9 +1,9 @@
 // Pure, immutable edits of a show. Every function returns a new show (or the same object when
 // nothing changed) and never mutates its input. New cues and scenes come from shared/defaults.
 
-import { createAudioCue, createLightCue, createMidiCue, createScene, createVideoCue, createVideoOutput } from '../../../shared/defaults'
+import { createAudioCue, createLightCue, createMidiCue, createPlaylistCue, createScene, createVideoCue, createVideoOutput } from '../../../shared/defaults'
 import { newId } from '../../../shared/ids'
-import { isMediaCue, type Cue, type CueRelease, type CueTiming, type CueTrigger, type CueType, type MediaRef, type Scene, type Show } from '../../../shared/schema'
+import { cuePath, isMediaCue, withCuePath, type Cue, type CueRelease, type CueTiming, type CueTrigger, type CueType, type MediaRef, type Scene, type Show } from '../../../shared/schema'
 
 export interface CueLocation {
   scene: Scene
@@ -215,6 +215,8 @@ export function makeCue(show: Show, type: CueType): Cue {
       return createLightCue()
     case 'midi':
       return createMidiCue()
+    case 'playlist':
+      return createPlaylistCue()
   }
 }
 
@@ -224,13 +226,21 @@ export function nameFromPath(path: string): string {
   return file.replace(/\.[^.]+$/, '') || file
 }
 
-const DEFAULT_NAMES = new Set(['Audio cue', 'Video cue', ''])
+const DEFAULT_NAMES = new Set(['Audio cue', 'Video cue', 'Playlist', ''])
 
 /** Give an audio or video cue a file; a cue still carrying its default name takes the file's name. */
 export function withMedia(cue: Cue, media: MediaRef): Cue {
   if (!isMediaCue(cue)) return cue
   const name = DEFAULT_NAMES.has(cue.name) ? nameFromPath(media.path) || cue.name : cue.name
   return { ...cue, media, name }
+}
+
+/** Give a playlist cue its folder (stored path); a cue still carrying its default name takes the folder's name. */
+export function withFolder(cue: Cue, folder: string): Cue {
+  if (cue.type !== 'playlist') return cue
+  const base = folder.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? ''
+  const name = DEFAULT_NAMES.has(cue.name) ? base || cue.name : cue.name
+  return { ...cue, folder, name }
 }
 
 export function addCue(show: Show, type: CueType, ctx: NewCueContext, media: MediaRef | null = null): { show: Show; cue: Cue } {
@@ -294,11 +304,11 @@ export function remapMediaPaths(show: Show, map: ReadonlyMap<string, string>): S
   return mapScenes(withScript, (scene) => {
     let changed = false
     const cues = scene.cues.map((c) => {
-      if (!isMediaCue(c) || !c.media) return c
-      const to = map.get(c.media.path)
+      const from = cuePath(c)
+      const to = from === null ? undefined : map.get(from)
       if (to === undefined) return c
       changed = true
-      return { ...c, media: { ...c.media, path: to } }
+      return withCuePath(c, to)
     })
     return changed ? { ...scene, cues } : scene
   })

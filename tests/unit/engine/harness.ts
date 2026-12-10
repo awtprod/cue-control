@@ -1,7 +1,7 @@
 import { createEngine, type Engine } from '../../../src/main/engine'
-import { createAudioCue, createLightCue, createMidiCue, createShow, createVideoCue } from '../../../src/shared/defaults'
+import { createAudioCue, createLightCue, createMidiCue, createPlaylistCue, createShow, createVideoCue } from '../../../src/shared/defaults'
 import type { FixtureState, MediaCommand, MidiCommand } from '../../../src/shared/engine'
-import type { AudioCue, Cue, Fixture, LightCue, LookEntry, MidiCue, Scene, Show, VideoCue } from '../../../src/shared/schema'
+import type { AudioCue, Cue, Fixture, LightCue, LookEntry, MidiCue, PlaylistCue, Scene, Show, VideoCue } from '../../../src/shared/schema'
 
 export const OUT = 'out-1'
 
@@ -45,6 +45,11 @@ export function video(id: string, o: Over<VideoCue> = {}): VideoCue {
 export function midi(id: string, o: Over<MidiCue> = {}): MidiCue {
   const base = createMidiCue()
   return createMidiCue({ ...o, id, name: o.name ?? id, timing: { ...base.timing, ...o.timing } })
+}
+
+export function playlist(id: string, o: Over<PlaylistCue> = {}): PlaylistCue {
+  const base = createPlaylistCue()
+  return createPlaylistCue({ folder: `${id}-music`, ...o, id, name: o.name ?? id, timing: { ...base.timing, ...o.timing } })
 }
 
 export const go = { trigger: 'go' } as const

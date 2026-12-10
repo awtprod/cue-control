@@ -5,7 +5,7 @@
 
 import { fadeInLevel, fadeOutLevel } from '../../shared/curves'
 import { HANDOFF_SAFETY_MS, lateOffsetMs } from '../../shared/mediaTiming'
-import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent, MidiCommand } from '../../shared/engine'
+import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent, MidiCommand, TrackInfo } from '../../shared/engine'
 import { holdsNote, midiBytes, midiNoteKey, midiPortOf, midiSlot } from '../../shared/midi'
 import { own } from '../../shared/own'
 import type { Cue, Curve, MidiCue, Scene, Show, VideoCue } from '../../shared/schema'
@@ -95,6 +95,8 @@ interface Instance {
   midiPort: string | null
   /** MIDI only: the held note (port, channel, note) while the cue holds it; its off goes out when the cue ends. */
   noteKey: string | null
+  /** Playlist only: the track the player last reported playing. */
+  track: TrackInfo | null
 }
 
 interface DoneOptions {
@@ -111,9 +113,20 @@ function deepFreeze<T>(value: T): T {
 }
 
 type MediaCue = Extract<Cue, { type: 'audio' | 'video' }>
+/** Cues a player window plays: media files and playlists. */
+type PlayedCue = Extract<Cue, { type: 'audio' | 'video' | 'playlist' }>
 
 function isMedia(cue: Readonly<Cue>): cue is Readonly<MediaCue> {
   return cue.type === 'audio' || cue.type === 'video'
+}
+
+function isPlayed(cue: Readonly<Cue>): cue is Readonly<PlayedCue> {
+  return isMedia(cue) || cue.type === 'playlist'
+}
+
+/** The media replacement slot (4.5): audio files and playlists share the audio slot; video has its own. */
+function mediaSlot(cue: Readonly<Cue>): 'audio' | 'video' | null {
+  return cue.type === 'audio' || cue.type === 'playlist' ? 'audio' : cue.type === 'video' ? 'video' : null
 }
 
 /**
@@ -125,6 +138,8 @@ export function naturalLiveMs(cue: Readonly<Cue>, reportedDurationMs: number | n
   if (cue.type === 'light') return null
   // A MIDI cue that holds a note lives until something ends it; any other MIDI cue is one message.
   if (cue.type === 'midi') return holdsNote(cue) ? null : 0
+  // A playlist loops until released, or (not looping) ends with its last track: the player's `ended`.
+  if (cue.type === 'playlist') return null
   const media = cue.media
   if (media === null || media.kind === 'image') return null
   if (cue.type === 'video' && cue.holdLastFrame) return null
@@ -469,7 +484,21 @@ class CueEngine implements Engine {
           this.log('warn', `cue "${a.cue.name}" (${a.cue.id}): ${e.message}`)
           this.changed()
           return
+        case 'track':
+          if (a.cue.type !== 'playlist') return
+          a.track = { name: e.name, number: e.index + 1, count: e.count }
+          this.changed()
+          return
       }
+    })
+  }
+
+  skip(instanceId: string): void {
+    this.command(() => {
+      const a = this.instances.get(instanceId)
+      // Only a playlist that is playing and not leaving: a skip during its fade-out is ignored.
+      if (!a || a.cue.type !== 'playlist' || a.startAt === null || a.fadeOut !== null || !a.playSent || a.exitSent) return
+      this.outbox.push({ kind: 'skip', instanceId })
     })
   }
 
@@ -713,6 +742,7 @@ class CueEngine implements Engine {
           exitSent: false,
           midiPort: null,
           noteKey: null,
+          track: null,
         }
         this.instances.set(inst.id, inst)
         indexAdd(this.byCue, cue.id, inst)
@@ -884,6 +914,10 @@ class CueEngine implements Engine {
       this.fail(i, 'No media file', t)
       return
     }
+    if (cue.type === 'playlist' && cue.folder === null) {
+      this.fail(i, 'No folder chosen', t)
+      return
+    }
     // A video that ends with its media is scheduled when its first frame is reported.
     i.awaitsFirstFrame = endsWithItsPicture(cue)
     this.plan(i, naturalLiveMs(cue), !i.awaitsFirstFrame)
@@ -898,11 +932,12 @@ class CueEngine implements Engine {
         if (givesWay) indexAdd(this.replaceable, f, i)
       }
       this.takeOverLights(i, t)
-    } else if (givesWay && isMedia(i.cue)) {
-      indexAdd(this.replacedMedia[i.cue.type], i.launchId, i)
+    } else if (givesWay) {
+      const slot = mediaSlot(i.cue)
+      if (slot !== null) indexAdd(this.replacedMedia[slot], i.launchId, i)
     }
 
-    if (isMedia(cue)) {
+    if (isPlayed(cue)) {
       // Only a video is ever held under another instance (replace()).
       const replaces =
         cue.type !== 'video'
@@ -917,7 +952,7 @@ class CueEngine implements Engine {
       this.outbox.push({
         kind: 'play',
         instanceId: i.id,
-        cue: cue as MediaCue,
+        cue: cue as PlayedCue,
         fadeInMs: i.fadeInMs,
         fadeInCurve: cue.timing.fadeInCurve,
         lateByMs: i.lateByMs,
@@ -1059,8 +1094,9 @@ class CueEngine implements Engine {
     const out: Instance[] = []
     for (const [sceneId, set] of this.sceneChange) if (sceneId !== b.sceneId) for (const a of set) out.push(a)
     for (const a of this.cueStart.get(b.cue.id) ?? []) out.push(a)
-    if (b.cue.type === 'video' || (b.cue.type === 'audio' && b.cue.release.on === 'replaced')) {
-      for (const [launchId, set] of this.replacedMedia[b.cue.type]) if (launchId !== b.launchId) for (const a of set) out.push(a)
+    const slot = mediaSlot(b.cue)
+    if (slot === 'video' || (slot === 'audio' && b.cue.release.on === 'replaced')) {
+      for (const [launchId, set] of this.replacedMedia[slot]) if (launchId !== b.launchId) for (const a of set) out.push(a)
     }
     if (b.cue.type === 'midi' && b.midiPort !== null) {
       for (const a of this.replaceableMidi.get(midiSlot(b.midiPort, b.cue.message.channel)) ?? []) if (a.launchId !== b.launchId) out.push(a)
@@ -1076,8 +1112,10 @@ class CueEngine implements Engine {
     else if (r.on !== 'replaced') return
     else if (a.cue.type === 'midi') {
       if (a.midiPort !== null) indexDrop(this.replaceableMidi, midiSlot(a.midiPort, a.cue.message.channel), a)
-    } else if (a.cue.type !== 'light') indexDrop(this.replacedMedia[a.cue.type], a.launchId, a)
-    else for (const f of a.owned) indexDrop(this.replaceable, f, a)
+    } else if (a.cue.type !== 'light') {
+      const slot = mediaSlot(a.cue)
+      if (slot !== null) indexDrop(this.replacedMedia[slot], a.launchId, a)
+    } else for (const f of a.owned) indexDrop(this.replaceable, f, a)
   }
 
   /**
@@ -1106,7 +1144,7 @@ class CueEngine implements Engine {
       if (a.midiPort === b.midiPort && ac.message.channel === bc.message.channel) this.done(a, t, { sendStop: true })
       return
     }
-    if (ac.type === 'audio' && bc.type === 'audio') {
+    if (mediaSlot(ac) === 'audio' && mediaSlot(bc) === 'audio') {
       if (bc.release.on === 'replaced') this.beginFadeOut(a, t, ac.timing.fadeOutMs, ac.timing.fadeOutCurve)
       return
     }
@@ -1232,7 +1270,7 @@ class CueEngine implements Engine {
       touched = true
     }
     if (!touched) return
-    if (isMedia(a.cue)) {
+    if (isPlayed(a.cue)) {
       if (ms <= 0) {
         this.done(a, t, { sendStop: true })
         return
@@ -1370,7 +1408,17 @@ class CueEngine implements Engine {
   }
 
   private instanceStatus(i: Instance, t: number): InstanceStatus {
-    const base = { instanceId: i.id, cueId: i.cue.id, sceneId: i.sceneId, type: i.cue.type, name: i.cue.name, number: i.cue.number, releaseOnNextGo: i.cue.release.on === 'next-go', error: null }
+    const base = {
+      instanceId: i.id,
+      cueId: i.cue.id,
+      sceneId: i.sceneId,
+      type: i.cue.type,
+      name: i.cue.name,
+      number: i.cue.number,
+      releaseOnNextGo: i.cue.release.on === 'next-go',
+      error: null,
+      ...(i.cue.type === 'playlist' ? { track: i.track === null ? null : { ...i.track } } : {}),
+    }
     if (i.startAt === null) {
       const startsAt = i.triggerAt + i.cue.timing.preWaitMs
       return { ...base, state: 'prewait', level: 0, elapsedMs: Math.max(0, t - i.triggerAt), remainingMs: Math.max(0, startsAt - t) }

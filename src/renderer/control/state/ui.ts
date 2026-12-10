@@ -27,7 +27,16 @@ export interface Layout {
 }
 
 /** A media action waiting on main: the button that was pressed. */
-export type MediaAction = 'add-audio' | 'add-video' | 'file' | 'image' | 'reprobe'
+export type MediaAction = 'add-audio' | 'add-video' | 'add-playlist' | 'file' | 'image' | 'reprobe' | 'folder'
+
+/** What main found in a playlist cue's folder (`playlist.list`), for the stored `folder` it was asked about. */
+export interface PlaylistListing {
+  folder: string
+  tracks: string[]
+  truncated: boolean
+  /** Why the folder could not be read; null when it was. */
+  error: string | null
+}
 
 export interface UiState {
   mode: Mode
@@ -61,6 +70,8 @@ export interface UiState {
   mediaBusy: Readonly<Record<string, MediaAction>>
   /** cueId -> why "Read length again" still could not read the length of the file at `path`. */
   mediaReadErrors: Readonly<Record<string, { path: string; error: string }>>
+  /** cueId -> its playlist folder's tracks as main last listed them (refreshed with media.check). */
+  playlists: Readonly<Record<string, PlaylistListing>>
 }
 
 export const DEFAULT_LAYOUT: Layout = { sidebar: 200, inspector: 400, dock: 170 }
@@ -104,6 +115,7 @@ export function createUiStore() {
     missingMedia: {},
     mediaBusy: {},
     mediaReadErrors: {},
+    playlists: {},
   })
 }
 
@@ -166,7 +178,9 @@ export function sameCard(a: InstanceStatus, b: InstanceStatus): boolean {
     a.state === b.state &&
     a.level.toFixed(3) === b.level.toFixed(3) &&
     Math.round(a.level * 100) === Math.round(b.level * 100) &&
-    left(a) === left(b)
+    left(a) === left(b) &&
+    a.track?.name === b.track?.name &&
+    a.track?.number === b.track?.number
   )
 }
 
