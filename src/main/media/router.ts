@@ -322,7 +322,8 @@ export class MediaRouter {
   /**
    * A playlist: list its folder first (main allows exactly the files it finds), then send the play
    * with the tracks to the audio window. The instance counts as routed meanwhile, so a fade-out or
-   * stop cancels it and a window that dies fails it; the wait is added to its `lateByMs`.
+   * stop cancels it and a window that dies fails it. The wait is not added to its `lateByMs`: a
+   * playlist never seeks, and its fade-in always runs in full from silence (DESIGN.md 4.8).
    */
   private playPlaylist(cmd: Extract<MediaCommand, { kind: 'play' }>, cue: PlaylistCue): void {
     const { instanceId } = cmd
@@ -342,14 +343,13 @@ export class MediaRouter {
     this.live.set(instanceId, AUDIO_KEY)
     e.live.add(instanceId)
     this.listing.set(instanceId, AUDIO_KEY)
-    const at = this.deps.clock.now()
     void this.deps.playlistTracks(cue.folder).then(
-      (r) => this.listed(cmd, cue, at, r),
-      (err: unknown) => this.listed(cmd, cue, at, { ok: false, error: err instanceof Error ? err.message : String(err) }),
+      (r) => this.listed(cmd, cue, r),
+      (err: unknown) => this.listed(cmd, cue, { ok: false, error: err instanceof Error ? err.message : String(err) }),
     )
   }
 
-  private listed(cmd: Extract<MediaCommand, { kind: 'play' }>, cue: PlaylistCue, at: number, r: { ok: true; tracks: PlaylistTrack[] } | { ok: false; error: string }): void {
+  private listed(cmd: Extract<MediaCommand, { kind: 'play' }>, cue: PlaylistCue, r: { ok: true; tracks: PlaylistTrack[] } | { ok: false; error: string }): void {
     const { instanceId } = cmd
     // Stopped, faded, failed with its window or swept by stop-all while the folder was read.
     if (this.disposed || !this.listing.delete(instanceId) || this.live.get(instanceId) !== AUDIO_KEY) return
@@ -359,8 +359,7 @@ export class MediaRouter {
       this.failInstance(e, instanceId, !r.ok ? `Playlist folder: ${r.error}` : `The playlist folder has no audio files: ${cue.folder ?? ''}`)
       return
     }
-    const waited = Math.max(0, this.deps.clock.now() - at)
-    this.deliver(e, { ...cmd, cue: this.effectiveCue(cue), url: null, tracks: r.tracks, lateByMs: cmd.lateByMs + waited })
+    this.deliver(e, { ...cmd, cue: this.effectiveCue(cue), url: null, tracks: r.tracks })
   }
 
   /** A playlist still being listed is stopped: nothing played, so it is simply over. */

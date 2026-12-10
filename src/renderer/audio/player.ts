@@ -247,7 +247,10 @@ export class AudioPlayer {
     if (this.abandoned(voice)) return
     if (!(await this.devices.ensureRunning(ctx))) throw new Error('The audio output stopped')
     if (this.abandoned(voice)) return
-    this.playing(voice, null, voice.lateMs)
+    // No late offset: a playlist never seeks (its first track starts at 0:00), so time spent
+    // listing the folder or opening the first file must not eat into the fade-in. It always runs in
+    // full from silence.
+    this.playing(voice, null, 0)
   }
 
   /** A running context for the cue's device, else the default (logged); throws when nothing can play. */

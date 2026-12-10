@@ -55,15 +55,17 @@ beforeEach(() => {
 })
 
 describe('media router: playlists', () => {
-  it('lists the folder, then sends the play with the tracks, the show device and the wait added to lateByMs', async () => {
+  it('lists the folder, then sends the play with the tracks and the show device; a slow listing does not count as late', async () => {
     router.handle(play(cue, 'i1', 10))
     expect(pending.map((p) => p.folder)).toEqual(['music'])
     expect(audioWin().sent).toEqual([])
-    clock.advance(120)
+    // A folder that takes 2 s to list: the playlist never seeks, so the wait must not make it
+    // "late" (that would shorten its fade-in, DESIGN.md 4.8).
+    clock.advance(2_000)
     pending[0]!.resolve({ ok: true, tracks })
     await flush()
     const sent = audioWin().sent[0] as Extract<RendererMediaCommand, { kind: 'play' }>
-    expect(sent).toMatchObject({ kind: 'play', instanceId: 'i1', url: null, tracks, lateByMs: 130 })
+    expect(sent).toMatchObject({ kind: 'play', instanceId: 'i1', url: null, tracks, lateByMs: 10 })
     expect(sent.cue).toMatchObject({ type: 'playlist', outputDeviceId: 'show-device' })
     // Events from the audio window reach the engine; a skip is routed there.
     expect(router.onPlayerEvent({ kind: 'track', instanceId: 'i1', index: 0, count: 2, name: 'a.mp3' }, AUDIO_KEY)).toBe(true)

@@ -3,8 +3,8 @@
 
 import { createHmac, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { stat } from 'node:fs/promises'
-import { dirname, extname } from 'node:path'
+import { realpath, stat } from 'node:fs/promises'
+import { dirname, extname, isAbsolute, relative, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { isMediaCue, type Cue, type MediaKind, type MediaRef, type Show } from '../shared/schema'
 import { resolveMediaPath } from './show/paths'
@@ -65,6 +65,33 @@ export function contentTypeFor(path: string): string {
 interface Entry {
   absPath: string
   kind: MediaKind
+  /** A playlist track: the folder it was listed in. Checked again on every request (playlistTrackTarget). */
+  folder?: string
+}
+
+export interface RealpathDeps {
+  realpath(path: string): Promise<string>
+  stat(path: string): Promise<{ isFile(): boolean }>
+}
+const realFs: RealpathDeps = { realpath: (p) => realpath(p), stat: (p) => stat(p) }
+
+/**
+ * Where a playlist track really is, or null when it must not be served: links resolved, it has to
+ * be a regular file with an audio extension inside the folder's own real path. So a link named like
+ * a track (`song.mp3` -> some text file, or a file elsewhere on the disk) is never read through a
+ * playlist. `realFolder`: the folder's real path when the caller already has it.
+ */
+export async function playlistTrackTarget(absFile: string, absFolder: string, realFolder?: string, deps: RealpathDeps = realFs): Promise<string | null> {
+  try {
+    const folder = realFolder ?? (await deps.realpath(absFolder))
+    const target = await deps.realpath(absFile)
+    const rel = relative(folder, target)
+    if (rel === '' || isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return null
+    if (!AUDIO_EXTENSIONS.includes(extname(target).toLowerCase())) return null
+    return (await deps.stat(target)).isFile() ? target : null
+  } catch {
+    return null
+  }
 }
 
 /** Token <-> file registry. Tokens are an HMAC of the absolute path with a per-run secret: stable across edits, unguessable. */
@@ -135,7 +162,7 @@ export class MediaRegistry {
     for (const absPath of absFiles) {
       if (dirname(absPath) !== absFolder || !AUDIO_EXTENSIONS.includes(extname(absPath).toLowerCase())) continue
       const token = this.tokenForPath(absPath)
-      listed.set(token, { absPath, kind: 'audio' })
+      listed.set(token, { absPath, kind: 'audio', folder: absFolder })
       out.push({ absPath, url: `${MEDIA_SCHEME}://${HOST}/${token}` })
     }
     this.folders.set(absFolder, listed)
@@ -225,10 +252,18 @@ export async function handleMediaRequest(request: Request, registry: MediaRegist
   const token = url.pathname.replace(/^\/+/, '')
   const entry = url.protocol === `${MEDIA_SCHEME}:` && url.hostname === HOST && /^[A-Za-z0-9_-]{16,}$/.test(token) ? registry.lookup(token) : null
   if (entry === null || !isServable(entry.absPath, entry.kind)) return plain(404, 'Not found')
+  // A playlist track is checked again now, not only when its folder was listed: the file may have
+  // been swapped for a link to somewhere else since.
+  let path = entry.absPath
+  if (entry.folder !== undefined) {
+    const target = await playlistTrackTarget(entry.absPath, entry.folder)
+    if (target === null) return plain(404, 'Not found')
+    path = target
+  }
 
   let size: number
   try {
-    const st = await stat(entry.absPath)
+    const st = await stat(path)
     if (!st.isFile()) return plain(404, 'Not found')
     size = st.size
   } catch (err) {
@@ -254,6 +289,6 @@ export async function handleMediaRequest(request: Request, registry: MediaRegist
   if (range !== null) headers['content-range'] = `bytes ${start}-${end}/${size}`
   const status = range !== null ? 206 : 200
   if (request.method === 'HEAD' || length === 0) return new Response(null, { status, headers })
-  const stream = createReadStream(entry.absPath, { start, end })
+  const stream = createReadStream(path, { start, end })
   return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status, headers })
 }

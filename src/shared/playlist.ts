@@ -79,13 +79,21 @@ export class TrackSequence {
     return this.pos - 1
   }
 
-  /** Move on and return the new current track; null when the sequence is over. */
+  /**
+   * Move on and return the track to try next; null when the sequence is over. It counts as played
+   * (for the next pass's "never twice in a row") only once `started` says it really began: a track
+   * that fails to open must not keep the one before it from opening the next pass.
+   */
   next(): number | null {
     const i = this.peek()
     if (i === null) return null
     this.pos++
-    this.last = i
     return i
+  }
+
+  /** The track `next` returned is playing. */
+  started(index: number): void {
+    this.last = index
   }
 
   private fill(): void {
@@ -98,13 +106,25 @@ export class TrackSequence {
 }
 
 /**
- * The crossfade to use from a track to the next: the cue's crossfade, but never more than half of
- * the outgoing track (a short track still gets its middle heard). 0 = back to back.
+ * The cue's crossfade capped at half of one track (a short track still gets its middle heard).
+ * 0 = back to back.
  */
 export function effectiveCrossfadeMs(crossfadeMs: number, trackMs: number | null): number {
   const x = Number.isFinite(crossfadeMs) ? Math.max(0, crossfadeMs) : 0
   if (trackMs === null || !Number.isFinite(trackMs)) return x
   return Math.min(x, Math.max(0, trackMs / 2))
+}
+
+/**
+ * The crossfade from one track into the next, the same on both sides: the cue's crossfade, never
+ * longer than what is left of the outgoing track (it has to be gone when it runs out) nor than half
+ * of the incoming one (so a short incoming track reaches full level before its own fade-out).
+ * Unknown lengths (null) do not limit it.
+ */
+export function crossfadeBetween(crossfadeMs: number, outgoingLeftMs: number | null, incomingMs: number | null): number {
+  let x = effectiveCrossfadeMs(crossfadeMs, incomingMs)
+  if (outgoingLeftMs !== null && Number.isFinite(outgoingLeftMs)) x = Math.min(x, Math.max(0, outgoingLeftMs))
+  return x
 }
 
 /**

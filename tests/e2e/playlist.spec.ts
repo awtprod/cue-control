@@ -196,6 +196,42 @@ const current = async (audio: Page, instanceId: string) =>
 
 const instanceRow = (control: Page, cueId: string) => control.locator(`[data-testid="instance"][data-cue-id="${cueId}"]`)
 
+/** Make every <audio> in the audio window load its file `ms` late (a slow disk or network folder). */
+const delayAudioLoads = (audio: Page, ms: number) =>
+  audio.evaluate((delay) => {
+    const src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')
+    if (!src?.set || !src.get) throw new Error('HTMLMediaElement.src is not patchable')
+    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+      configurable: true,
+      enumerable: src.enumerable ?? true,
+      get(this: HTMLMediaElement) {
+        return src.get?.call(this) as string
+      },
+      set(this: HTMLMediaElement, value: string) {
+        if (!(this instanceof HTMLAudioElement)) src.set?.call(this, value)
+        else setTimeout(() => src.set?.call(this, value), delay)
+      },
+    })
+  }, ms)
+
+/** Wait inside the audio window until the playlist is mid-crossfade (two tracks open, both partly up). */
+const untilCrossfading = (audio: Page, instanceId: string, timeoutMs: number) =>
+  audio.evaluate(
+    ([id, timeout]) =>
+      new Promise<PlaylistInfo>((resolve, reject) => {
+        const h = (window as unknown as { __cueTest: Hooks }).__cueTest
+        const end = performance.now() + timeout
+        const tick = () => {
+          const p = h.playlists().find((x) => x.instanceId === id)
+          if (p && p.tracks.length === 2 && p.tracks.every((t) => t.gain > 0.05 && t.gain < 0.95)) resolve(p)
+          else if (performance.now() > end) reject(new Error('no crossfade'))
+          else window.setTimeout(tick, 5)
+        }
+        tick()
+      }),
+    [instanceId, timeoutMs] as const,
+  )
+
 // ---------------------------------------------------------------- tests
 
 test('GO plays the first track, then crossfades into the second', async () => {
@@ -237,6 +273,59 @@ test('GO plays the first track, then crossfades into the second', async () => {
   await expect.poll(async () => (await status(control)).instances.find((i) => i.instanceId === id)?.track).toEqual({ name: '02 mid.wav', number: 2, count: 3 })
   await expect(instanceRow(control, 'walk-in-music').getByTestId('instance-track-name')).toHaveText('02 mid.wav')
   await expect(instanceRow(control, 'walk-in-music').getByTestId('instance-track')).toContainText('2 of 3')
+})
+
+test('the fade-in runs in full from silence even when the first track is slow to open', async () => {
+  const { control } = await launch([playlistCue('slow-start', { timing: timing({ fadeInMs: 2_000, fadeOutMs: 800 }) })])
+  const audio = await audioWindow()
+  // 1.5 s to open each file: a playlist never seeks, so that time must not eat the fade-in.
+  await delayAudioLoads(audio, 1_500)
+  await go(control)
+  const id = await instanceOf(control, 'slow-start')
+  const samples = await sample(audio, id, 3_200)
+  const playing = samples.filter((s) => s.playlist?.current !== null && s.playlist !== null)
+  expect(playing.length).toBeGreaterThan(50)
+  const first = playing[0] as Sample
+  expect(first.at).toBeGreaterThan(1_400) // the delay really happened
+  // The envelope starts at silence and rises over the whole 2 s.
+  expect((first.playlist as PlaylistInfo).envelope).toBeLessThan(0.1)
+  const at = (ms: number) => playing.filter((s) => s.at >= first.at + ms - 30 && s.at <= first.at + ms + 30)
+  const envAt = (ms: number) => Math.max(...at(ms).map((s) => (s.playlist as PlaylistInfo).envelope))
+  expect(envAt(500)).toBeLessThan(0.5)
+  expect(envAt(1_000)).toBeGreaterThan(envAt(500))
+  expect(envAt(1_000)).toBeLessThan(0.85)
+  // On the real audio graph: quiet at first, loud once the fade is done.
+  const level = (ms: number) => Math.max(...at(ms).map((s) => s.level ?? 0))
+  expect(level(100)).toBeLessThan(level(1_700))
+  expect(level(100)).toBeLessThan(0.1)
+})
+
+test('a release in the middle of a crossfade takes both tracks to silence by the end of the fade-out', async () => {
+  // A long crossfade, so the release lands inside it.
+  const { control } = await launch([playlistCue('walk-in-music', { crossfadeMs: 1_600 })])
+  const audio = await audioWindow()
+  await go(control)
+  const id = await instanceOf(control, 'walk-in-music')
+  await expect.poll(() => current(audio, id), { timeout: 5_000 }).toBe('01 low.wav')
+  const crossing = await untilCrossfading(audio, id, TRACK_MS + 2_000)
+  expect(crossing.tracks.map((t) => t.name)).toEqual(['01 low.wav', '02 mid.wav'])
+  await go(control) // release: next-go, an 800 ms fade-out
+  const samples = await sample(audio, id, 1_400)
+  // Released while both tracks were still sounding.
+  const start = samples.find((s) => s.playlist !== null) as Sample
+  expect((start.playlist as PlaylistInfo).tracks).toHaveLength(2)
+  expect(start.level ?? 0).toBeGreaterThan(0.05)
+  // Every open track times the cue's envelope: by the end of the fade-out nothing is audible on the
+  // real graph, whichever track is still crossfading.
+  const tail = samples.filter((s) => s.at > 950)
+  expect(tail.length).toBeGreaterThan(10)
+  expect(tail.every((s) => s.level === null || s.level < 0.005), `tail levels ${tail.map((s) => s.level?.toFixed(3)).join(' ')}`).toBe(true)
+  for (const s of tail) {
+    if (s.playlist === null) continue
+    for (const t of s.playlist.tracks) expect(t.gain * s.playlist.envelope).toBeLessThan(0.005)
+  }
+  await expect.poll(async () => (await status(control)).instances.some((i) => i.instanceId === id), { timeout: 3_000 }).toBe(false)
+  expect((await events(audio, id)).map((e) => e.kind)).toContain('stopped')
 })
 
 test('Skip crossfades to the next track at once', async () => {

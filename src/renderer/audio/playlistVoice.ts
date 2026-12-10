@@ -10,14 +10,14 @@
 // with fake tracks and a fake clock.
 
 import type { MediaEvent } from '../../shared/engine'
-import { effectiveCrossfadeMs, msUntilNextTrack, TrackSequence, type PlaylistTrack, type Rng } from '../../shared/playlist'
+import { crossfadeBetween, effectiveCrossfadeMs, msUntilNextTrack, TrackSequence, type PlaylistTrack, type Rng } from '../../shared/playlist'
 import type { PlaylistOrder } from '../../shared/schema'
 import { fadeIn, fadeOut } from './envelope'
 import { GainEnvelope, type ParamLike } from './gainEnvelope'
 
 /** Back to back (no crossfade): start the next file this long before the current one runs out. */
 export const BACK_TO_BACK_LEAD_MS = 40
-/** A cut between tracks (a skip with no crossfade) still ramps over this, so it does not click. */
+/** A change with no crossfade still ramps the incoming track up (and the outgoing one down) over this, so it does not click. */
 export const TRACK_DECLICK_MS = 8
 /** A skip on the last track of a playlist that does not loop fades it over at least this. */
 export const LAST_SKIP_FADE_MS = 750
@@ -69,6 +69,12 @@ interface Playing {
   env: GainEnvelope
 }
 
+/** What is left of a track, ms; null while its length is unknown. */
+function timeLeftMs(h: TrackHandle): number | null {
+  const d = h.durationMs()
+  return d === null ? null : Math.max(0, d - h.positionMs())
+}
+
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -105,18 +111,17 @@ export class PlaylistVoice {
   skip(): void {
     if (this.done || this.fading || this.moving || this.current === null) return
     if (this.seq.peek() === null) {
-      // The last track of a playlist that does not loop: skipping it ends the cue.
+      // The last track of a playlist that does not loop: skipping it fades the cue out and ends it.
+      // From here on it is fading: a second Skip must not restart the fade under the end timer.
       const p = this.current
       const ms = Math.max(LAST_SKIP_FADE_MS, this.spec.crossfadeMs)
+      this.fading = true
       this.clearCheck()
       p.env.run(fadeOut('ease-in', p.env.level(), ms))
       this.later(ms + 15, () => this.end({ kind: 'ended' }))
       return
     }
-    const p = this.current
-    const left = p.handle.durationMs() === null ? null : Math.max(0, (p.handle.durationMs() as number) - p.handle.positionMs())
-    const x = effectiveCrossfadeMs(this.spec.crossfadeMs, left === null ? null : left * 2)
-    this.move(x, 'skip')
+    this.move(this.spec.crossfadeMs, 'skip')
   }
 
   /** The cue's envelope is fading out: no more skips. Tracks keep crossfading underneath it. */
@@ -202,13 +207,23 @@ export class PlaylistVoice {
           return false
         }
         this.failures = 0
-        const env = new GainEnvelope(handle.gain, () => this.host.nowS())
-        const x = why === 'start' ? 0 : crossfadeMs
-        env.run(x > 0 ? fadeIn('ease-out', x) : { kind: 'hold', level: 1 })
+        this.seq.started(index)
         const prev = this.current
+        // Measured now that the incoming track really starts (opening it may have taken a while):
+        // the same crossfade on both sides, capped by what is left of the outgoing track and by half
+        // of the incoming one. A track that already ran out (`ended`) leaves no time to cross.
+        const prevLeft = prev === null || why === 'ended' ? 0 : timeLeftMs(prev.handle)
+        const x = why === 'start' ? 0 : crossfadeBetween(crossfadeMs, prevLeft, handle.durationMs())
+        const env = new GainEnvelope(handle.gain, () => this.host.nowS())
+        // The first track starts at full (the cue's own fade-in is on the voice envelope); any other
+        // change ramps in, over the crossfade or, with none, over a declick.
+        env.run(why === 'start' ? { kind: 'hold', level: 1 } : x > 0 ? fadeIn('ease-out', x) : fadeIn('linear', TRACK_DECLICK_MS))
         const p: Playing = { index, track, handle, env }
         this.current = p
-        if (prev) this.leave(prev, x, why)
+        // With no crossfade: back to back, the outgoing track ramps down over the overlap left before it
+        // runs out; a skip (or a track that already ended) just declicks.
+        const cutMs = why === 'natural' ? Math.min(Math.max(TRACK_DECLICK_MS, prevLeft ?? 0), BACK_TO_BACK_LEAD_MS) : TRACK_DECLICK_MS
+        if (prev) this.leave(prev, x, cutMs)
         handle.onEnded(() => this.onTrackEnded(p))
         handle.onError((m) => this.onTrackError(p, m))
         this.host.emit({ kind: 'track', instanceId: this.spec.instanceId, index: this.seq.positionInPass, count: this.spec.tracks.length, name: track.name })
@@ -222,19 +237,15 @@ export class PlaylistVoice {
     }
   }
 
-  /** The outgoing track fades under the incoming one (equal-power-ish: ease-in out, ease-out in), then is freed. */
-  private leave(p: Playing, crossfadeMs: number, why: 'start' | 'natural' | 'skip' | 'ended'): void {
+  /**
+   * The outgoing track fades under the incoming one (equal-power-ish: ease-in out, ease-out in), then
+   * is freed. With no crossfade it ramps down linearly over `cutMs` instead of stopping dead.
+   */
+  private leave(p: Playing, crossfadeMs: number, cutMs: number): void {
     this.leaving.add(p)
-    if (crossfadeMs > 0) {
-      p.env.run(fadeOut('ease-in', p.env.level(), crossfadeMs))
-      this.later(crossfadeMs + 30, () => this.drop(p))
-    } else if (why === 'natural') {
-      // Back to back: it runs out by itself in a moment (its `ended` frees it); this is the backstop.
-      this.later(BACK_TO_BACK_LEAD_MS + 1_000, () => this.drop(p))
-    } else {
-      p.env.run(fadeOut('linear', p.env.level(), TRACK_DECLICK_MS))
-      this.later(TRACK_DECLICK_MS + 30, () => this.drop(p))
-    }
+    const ms = crossfadeMs > 0 ? crossfadeMs : cutMs
+    p.env.run(fadeOut(crossfadeMs > 0 ? 'ease-in' : 'linear', p.env.level(), ms))
+    this.later(ms + 30, () => this.drop(p))
   }
 
   private drop(p: Playing): void {
@@ -277,20 +288,30 @@ export class PlaylistVoice {
       // The last track of a playlist that does not loop plays out; its `ended` ends the cue.
       if (this.seq.peek() === null) return
       const lengthMs = p.handle.durationMs()
-      const left = msUntilNextTrack(p.handle.positionMs(), lengthMs, this.spec.crossfadeMs, BACK_TO_BACK_LEAD_MS)
+      const left = msUntilNextTrack(p.handle.positionMs(), lengthMs, this.plannedCrossfadeMs(p), BACK_TO_BACK_LEAD_MS)
       if (left === null) {
         // Length not known yet (it may appear later): look again soon; `ended` is the backstop.
         this.checkTimer = this.host.setTimeout(check, 250)
         return
       }
       if (left <= 4) {
-        const remaining = Math.max(0, (lengthMs as number) - p.handle.positionMs())
-        this.move(Math.min(effectiveCrossfadeMs(this.spec.crossfadeMs, lengthMs), remaining), 'natural')
+        this.move(this.plannedCrossfadeMs(p), 'natural')
         return
       }
       this.checkTimer = this.host.setTimeout(check, Math.max(4, Math.min(250, left - 8)))
     }
     check()
+  }
+
+  /**
+   * The crossfade planned out of `p`: the cue's, capped at half of `p` and, when the preloaded next
+   * track already knows its length, at half of that one. advance() caps it again with the times as
+   * they are when the next track really starts.
+   */
+  private plannedCrossfadeMs(p: Playing): number {
+    const next = this.seq.peek()
+    const incomingMs = next !== null && this.preloaded?.index === next ? this.preloaded.handle.durationMs() : null
+    return crossfadeBetween(effectiveCrossfadeMs(this.spec.crossfadeMs, p.handle.durationMs()), null, incomingMs)
   }
 
   private preloadNext(): void {

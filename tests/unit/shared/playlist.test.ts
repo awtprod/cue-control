@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import { createPlaylistCue, createShow } from '../../../src/shared/defaults'
 import { parseShow, serializeShow } from '../../../src/shared/load'
-import { compareTrackNames, effectiveCrossfadeMs, msUntilNextTrack, shuffledOrder, TrackSequence } from '../../../src/shared/playlist'
+import { compareTrackNames, crossfadeBetween, effectiveCrossfadeMs, msUntilNextTrack, shuffledOrder, TrackSequence } from '../../../src/shared/playlist'
 import { findProblems } from '../../../src/shared/problems'
 import { cuePath, withCuePath, type PlaylistCue, type Show } from '../../../src/shared/schema'
 
@@ -119,12 +119,26 @@ describe('track order', () => {
       const n = 2 + (seed % 6)
       const seq = new TrackSequence(n, 'shuffle', true, seeded(seed))
       const played: number[] = []
-      for (let i = 0; i < n * 6; i++) played.push(seq.next() as number)
+      for (let i = 0; i < n * 6; i++) {
+        const t = seq.next() as number
+        seq.started(t) // every track plays (the player says so once it starts)
+        played.push(t)
+      }
       for (let pass = 0; pass < 6; pass++) {
         expect(new Set(played.slice(pass * n, pass * n + n)).size).toBe(n)
       }
       for (let i = 1; i < played.length; i++) expect(played[i]).not.toBe(played[i - 1])
     }
+  })
+
+  it('a track that fails to open does not count as played: the next pass avoids the one that did play last', () => {
+    // Two tracks; every draw keeps the natural order [0, 1] unless "avoid first" swaps it.
+    const seq = new TrackSequence(2, 'shuffle', true, () => 0.9)
+    expect(seq.next()).toBe(0)
+    seq.started(0)
+    expect(seq.next()).toBe(1) // ...which fails to open: never started
+    // Track 0 was the last one heard, so the next pass must not open with it.
+    expect(seq.next()).toBe(1)
   })
 
   it('peek shows the next track without moving (the player preloads exactly that one)', () => {
@@ -152,6 +166,16 @@ describe('crossfade timing', () => {
     expect(effectiveCrossfadeMs(3_000, 4_000)).toBe(2_000)
     expect(effectiveCrossfadeMs(3_000, null)).toBe(3_000)
     expect(effectiveCrossfadeMs(-5, 10_000)).toBe(0)
+  })
+
+  it('between two tracks the crossfade is capped by what is left of the outgoing one and by half of the incoming one', () => {
+    expect(crossfadeBetween(3_000, 50_000, 60_000)).toBe(3_000)
+    expect(crossfadeBetween(3_000, 50_000, 2_000)).toBe(1_000) // a 2 s track fades in over 1 s at most
+    expect(crossfadeBetween(3_000, 1_500, 60_000)).toBe(1_500) // the outgoing one has 1.5 s left
+    expect(crossfadeBetween(3_000, 1_500, 2_000)).toBe(1_000)
+    expect(crossfadeBetween(3_000, null, null)).toBe(3_000)
+    expect(crossfadeBetween(3_000, 0, 60_000)).toBe(0)
+    expect(crossfadeBetween(0, 50_000, 60_000)).toBe(0)
   })
 
   it('the next track starts crossfadeMs before the end, or a lead before it when back to back', () => {

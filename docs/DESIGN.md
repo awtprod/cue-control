@@ -593,20 +593,32 @@ A playlist plays every audio file directly in one folder (`.mp3 .wav .wave .m4a 
 .opus .flac .aif .aiff`; hidden files skipped, subfolders not read, at most 2000 tracks), one
 after another, in file name order (natural, numbers by value) or shuffled. Shuffle draws a new
 order on every GO, plays every track once before any repeats, and on a loop never plays the same
-track twice in a row.
+track twice in a row (a track that failed to open does not count as played).
 
 - **Listing.** Main reads the folder (`src/main/media/playlist.ts`, bounded at 8 s) when the cue
   starts, after the engine's `play`, and sends the audio window the tracks as `cue-media://` URLs.
-  The time spent reading is added to `lateByMs`. A folder that cannot be read, or holds no audio
-  files, fails the instance like a media error.
+  A folder that cannot be read, or holds no audio files, fails the instance like a media error.
+- **Links.** A symbolic link in the folder is a track only when its real target is a regular file
+  with an audio extension inside the folder's own real path. `cue-media://` checks that again on
+  every request, so a file swapped for a link after listing is not served.
 - **Envelope.** The cue's fade-in, fade-out, duration and release act on the playlist as a whole
-  (the voice's envelope gain). Each track has its own crossfade gain under it: the incoming track
-  rises `ease-out` and the outgoing one falls `ease-in` over `crossfadeMs`, which is capped at half
-  the shorter track's length. With `crossfadeMs: 0` the next track starts 40 ms before the current
-  one ends, with an 8 ms declick. Only the next track is opened ahead of time.
+  (the voice's envelope gain). A playlist never seeks: its first track starts at 0:00 and the
+  fade-in always runs in full from silence, however long listing the folder or opening the first
+  file took (neither counts in `lateByMs`). The engine's own clock still runs from the cue's start,
+  so its level and a `durationMs` deadline are ahead of what is heard by that time.
+- **Crossfades.** Each track has its own crossfade gain under the envelope: the incoming track
+  rises `ease-out` and the outgoing one falls `ease-in`, both over the same time:
+  `min(crossfadeMs, what is left of the outgoing track, half the incoming track)`, measured when
+  the incoming track really starts (a next file that was slow to open shortens the crossfade
+  rather than letting the outgoing track run out under it). The change is planned at
+  `crossfadeMs` (capped at half the outgoing track) before the end. With `crossfadeMs: 0` the next
+  track starts 40 ms before the current one ends and ramps up over 8 ms while the current one ramps
+  down over that 40 ms overlap; a skip with no crossfade ramps both over 8 ms. Only the next track
+  is opened ahead of time.
 - **Skip** (`transport.skip`, the active panel's Skip): crossfade to the next track now. Ignored
   in `prewait`, while fading out, and before the first track has started. On the last track of a
-  playlist that does not loop it fades the playlist out (`max(750 ms, crossfadeMs)`) and ends it.
+  playlist that does not loop it fades the playlist out (`max(750 ms, crossfadeMs)`) and ends it;
+  from then on it counts as fading out, so a second Skip is ignored.
 - A track that cannot be played is skipped with a `warning`; when every track fails in a row the
   instance fails.
 - Problems (before the show): no folder chosen, a folder that cannot be read, a folder with no
@@ -873,7 +885,8 @@ range support so video can seek. URLs look like `cue-media://media/<token>`; the
 of the absolute path with a per-run secret. Files of still-live instances stay allowed after an
 edit removes their cue, so a playing video can keep seeking. A playlist cue's folder (of the
 loaded show or a live instance) allows the audio files directly in it, registered when main lists
-that folder; nothing in subfolders and nothing outside a named folder. Only files whose extension is a known
+that folder; nothing in subfolders and nothing outside a named folder (a link is followed only to
+an audio file inside the folder's real path, checked on every request, 4.8). Only files whose extension is a known
 media type consistent with the ref's `kind` are ever served: audio (`.mp3 .wav .wave .m4a .aac .ogg
 .oga .opus .flac .aif .aiff`, plus the video containers for their soundtrack), video (`.mp4 .m4v
 .mov .webm .mkv .ogv`), image (`.png .jpg .jpeg .gif .webp .bmp .avif`). Anything else is 404,
