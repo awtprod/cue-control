@@ -7,10 +7,10 @@ import { basename, dirname, join } from 'node:path'
  * then fsync the directory (POSIX) so the rename itself is durable. On failure the temp file is
  * removed and the original target is untouched.
  */
-export async function writeFileAtomic(target: string, data: string): Promise<void> {
+export async function writeFileAtomic(target: string, data: string, mode = 0o644): Promise<void> {
   const dir = dirname(target)
   const temp = join(dir, `.${basename(target)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
-  const fh = await open(temp, 'wx', 0o644)
+  const fh = await open(temp, 'wx', mode)
   let renamed = false
   try {
     try {

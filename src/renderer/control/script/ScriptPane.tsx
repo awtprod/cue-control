@@ -168,6 +168,7 @@ function AddMenu({ menu, selectedLabel, onClose, onMarkSelected, onAdd }: { menu
       {item('Add a video cue here…', () => onAdd('video'), 'script-menu-video')}
       {item('Add a MIDI cue here', () => onAdd('midi'), 'script-menu-midi')}
       {item('Add a playlist here', () => onAdd('playlist'), 'script-menu-playlist')}
+      {item('Add a Spotify cue here', () => onAdd('spotify'), 'script-menu-spotify')}
     </div>
   )
 }

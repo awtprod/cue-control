@@ -2,6 +2,7 @@
 // scene of hundreds of cues stays fast; each row subscribes only to its own live instances.
 
 import { describeMidiMessage, midiPortOf } from '../../../shared/midi'
+import { parseSpotifyLink } from '../../../shared/spotify'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react'
 import type { ShowProblem } from '../../../shared/problems'
 import { cuePath, isMediaCue, type Cue, type CueType, type Show } from '../../../shared/schema'
@@ -9,7 +10,7 @@ import { describeInstance, endingShort, triggerShort, TYPE_LABEL } from '../mode
 import { basename, formatRemaining } from '../model/format'
 import { stepInfo, type StepPosition } from '../model/steps'
 import { useController, useSession, useStatus, useUi } from '../state/hooks'
-import { shallowArrayEqual } from '../state/store'
+import { shallowArrayEqual, useStore } from '../state/store'
 import { instancesOf, sameInstances, type PlaylistListing } from '../state/ui'
 import { CUE_DRAG_TYPE, readDraggedCues } from './drag'
 import { MiniEnvelope } from './Envelope'
@@ -34,6 +35,7 @@ export function targetText(
   cue: Cue,
   show: Pick<Show, 'videoOutputs'> & { settings: Pick<Show['settings'], 'midiOutputName'> },
   playlists?: Readonly<Record<string, PlaylistListing>>,
+  spotifyNames: Readonly<Record<string, string | null>> = {},
 ): string {
   switch (cue.type) {
     case 'audio':
@@ -56,6 +58,13 @@ export function targetText(
       const listed = playlists === undefined || !Object.hasOwn(playlists, cue.id) ? undefined : playlists[cue.id]
       const count = listed === undefined || listed.folder !== cue.folder ? '' : listed.error !== null ? ' (cannot read)' : ` (${listed.tracks.length}${listed.truncated ? '+' : ''} track${listed.tracks.length === 1 ? '' : 's'})`
       return `${basename(cue.folder)}${count}`
+    }
+    case 'spotify': {
+      const link = parseSpotifyLink(cue.playlist)
+      const device = cue.deviceName ?? 'active device'
+      if (link === null) return cue.playlist === '' ? 'No playlist' : 'Not a Spotify link'
+      const name = Object.hasOwn(spotifyNames, link.uri) ? spotifyNames[link.uri] : null
+      return `${name ?? `${link.kind} ${link.id}`} → ${device}`
     }
   }
 }
@@ -222,8 +231,8 @@ const CueRow = memo(function CueRow(p: RowProps) {
 
 function AddCueButtons({ big }: { big?: boolean }) {
   const c = useController()
-  const types: CueType[] = ['audio', 'video', 'light', 'midi', 'playlist']
-  const key: Record<CueType, string> = { audio: '1', video: '2', light: '3', midi: '4', playlist: '5' }
+  const types: CueType[] = ['audio', 'video', 'light', 'midi', 'playlist', 'spotify']
+  const key: Record<CueType, string> = { audio: '1', video: '2', light: '3', midi: '4', playlist: '5', spotify: '6' }
   // Adding an audio or video cue picks and reads a file first (up to 16 s): one at a time.
   const picking = useUi((u) => (Object.hasOwn(u.mediaBusy, 'add') ? (u.mediaBusy['add'] ?? null) : null))
   return (
@@ -236,7 +245,7 @@ function AddCueButtons({ big }: { big?: boolean }) {
           disabled={picking !== null && (t === 'audio' || t === 'video' || t === 'playlist')}
           onClick={() => c.addCue(t)}
           data-testid={big ? `add-${t}-empty` : `add-${t}`}
-          title={t === 'playlist' ? `Add a playlist: a folder of music, crossfaded (Ctrl+${key[t]})` : `Add ${t === 'audio' ? 'an' : 'a'} ${t === 'midi' ? 'MIDI' : t} cue (Ctrl+${key[t]})`}
+          title={t === 'playlist' ? `Add a playlist: a folder of music, crossfaded (Ctrl+${key[t]})` : `Add ${t === 'audio' ? 'an' : 'a'} ${t === 'midi' ? 'MIDI' : t === 'spotify' ? 'Spotify' : t} cue (Ctrl+${key[t]})`}
         >
           <TypeIcon type={t} size={16} /> {picking === `add-${t}` ? <ReadingTheFile testId="add-busy" /> : TYPE_LABEL[t]}
         </button>
@@ -323,6 +332,7 @@ export function CueList() {
   }, [problems])
   const selected = useMemo(() => new Set(selection), [selection])
   const midiOutputName = useSession((s) => s.show.settings.midiOutputName)
+  const spotifyNames = useStore(c.spotifyNames, (n) => n)
   const targetShow = useMemo(() => ({ videoOutputs: outputs, settings: { midiOutputName } }), [outputs, midiOutputName])
 
   // Scrolls the list makes itself are told apart from the operator's own scrolling.
@@ -454,7 +464,7 @@ export function CueList() {
         problems={problemsByCue.get(cue.id) ?? EMPTY_PROBLEMS}
         fileProblem={fileProblemOf(cue, fileProblems)}
         missingPath={cuePath(cue) !== null && Object.hasOwn(missingMedia, cue.id) ? (missingMedia[cue.id] ?? null) : null}
-        target={targetText(cue, targetShow, playlists)}
+        target={targetText(cue, targetShow, playlists, spotifyNames)}
         top={i * rowH}
         height={rowH}
         editable={editable}

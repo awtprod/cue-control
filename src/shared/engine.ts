@@ -1,7 +1,7 @@
 // Engine-facing types shared with renderers (DESIGN.md section 5).
 
 import { z } from 'zod'
-import type { AudioCue, Cue, Curve, PlaylistCue, VideoCue } from './schema'
+import type { AudioCue, Cue, Curve, PlaylistCue, SpotifyCue, VideoCue } from './schema'
 
 /** Engine -> media players. Fades are declarative; the renderer executes them. */
 export type MediaCommand =
@@ -47,6 +47,21 @@ export interface MidiCommand {
   port: string
   bytes: number[]
 }
+
+/**
+ * Engine -> the Spotify controller in main (DESIGN.md 4.9), in order. Like media commands, fades
+ * are declarative: the controller steps Spotify's volume itself. Spotify plays one thing at a time
+ * per account, so a starting Spotify cue takes over every live one (`takesOver`): the controller
+ * switches what plays without pausing in between.
+ */
+export type SpotifyCommand =
+  | { kind: 'start'; instanceId: string; cue: SpotifyCue; fadeInMs: number; fadeInCurve: Curve; takesOver: string[] }
+  /** Step the volume down over `fadeOutMs`, pause, then put the device's volume back to the cue's level. */
+  | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve }
+  /** Pause now (then put the volume back). */
+  | { kind: 'stop'; instanceId: string }
+  /** Panic: pause whatever a cue is playing, now. */
+  | { kind: 'stop-all' }
 
 export const MediaEventSchema = z.discriminatedUnion('kind', [
   /**

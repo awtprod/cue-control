@@ -1,7 +1,7 @@
 import { createEngine, type Engine } from '../../../src/main/engine'
-import { createAudioCue, createLightCue, createMidiCue, createPlaylistCue, createShow, createVideoCue } from '../../../src/shared/defaults'
-import type { FixtureState, MediaCommand, MidiCommand } from '../../../src/shared/engine'
-import type { AudioCue, Cue, Fixture, LightCue, LookEntry, MidiCue, PlaylistCue, Scene, Show, VideoCue } from '../../../src/shared/schema'
+import { createAudioCue, createLightCue, createMidiCue, createPlaylistCue, createShow, createSpotifyCue, createVideoCue } from '../../../src/shared/defaults'
+import type { FixtureState, MediaCommand, MidiCommand, SpotifyCommand } from '../../../src/shared/engine'
+import type { AudioCue, Cue, Fixture, LightCue, LookEntry, MidiCue, PlaylistCue, Scene, Show, SpotifyCue, VideoCue } from '../../../src/shared/schema'
 
 export const OUT = 'out-1'
 
@@ -52,6 +52,11 @@ export function playlist(id: string, o: Over<PlaylistCue> = {}): PlaylistCue {
   return createPlaylistCue({ folder: `${id}-music`, ...o, id, name: o.name ?? id, timing: { ...base.timing, ...o.timing } })
 }
 
+export function spotify(id: string, o: Over<SpotifyCue> = {}): SpotifyCue {
+  const base = createSpotifyCue()
+  return createSpotifyCue({ playlist: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M', ...o, id, name: o.name ?? id, timing: { ...base.timing, ...o.timing } })
+}
+
 export const go = { trigger: 'go' } as const
 export const withPrev = { trigger: 'with-previous' } as const
 export const afterPrev = { trigger: 'after-previous' } as const
@@ -75,6 +80,8 @@ export interface Rig {
   commands: MediaCommand[]
   /** Every MIDI message the engine sent, in order. */
   midi: MidiCommand[]
+  /** Every Spotify command the engine sent, in order. */
+  spotify: SpotifyCommand[]
   changes: number
   panics: number
   logs: string[]
@@ -94,11 +101,13 @@ export function rig(show: Show, start = 1_000): Rig {
   let now = start
   const commands: MediaCommand[] = []
   const midiSent: MidiCommand[] = []
+  const spotifySent: SpotifyCommand[] = []
   const logs: string[] = []
   const r: Rig = {
     engine: undefined as unknown as Engine,
     commands,
     midi: midiSent,
+    spotify: spotifySent,
     changes: 0,
     panics: 0,
     logs,
@@ -139,6 +148,7 @@ export function rig(show: Show, start = 1_000): Rig {
     clock: () => now,
     onMediaCommand: (c) => commands.push(c),
     onMidiCommand: (c) => midiSent.push(c),
+    onSpotifyCommand: (c) => spotifySent.push(c),
     onChange: () => {
       r.changes++
     },

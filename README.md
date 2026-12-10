@@ -99,6 +99,9 @@ private file modes; the smoke test checks for this. `npm run icons` regenerates 
   pane beside the cue list. Every cue you mark in it shows as a line with its number; in Show mode
   the script scrolls to the standby cue as you GO. In Edit mode click to mark cues one after another,
   drag a mark to move it, or right-click to add a new cue at that point, in script order.
+- **Spotify**: a Spotify cue starts a playlist or album in your own Spotify app (on this computer,
+  a phone or a speaker) and fades Spotify's volume down and pauses it on the next GO. See
+  [Spotify cues](#spotify-cues).
 - **Show files**: one `.cueshow` JSON file per show, validated on load and saved atomically; media
   and the script next to the show are stored with relative paths.
 
@@ -118,6 +121,25 @@ lighting desk or a house rig. Turning such an output on can black out or overrid
 not yours. Point it at your own node's address, or use a universe nobody else uses, before you
 switch it on. The demo show ships with its output switched off.
 
+## Spotify cues
+
+A Spotify cue remote-controls your Spotify app; Cue Control does not play the sound itself, it
+comes out of whatever device Spotify plays on. Fades are stepped (Spotify takes whole-percent
+volume, at most four changes a second). It needs **Spotify Premium**, and you connect it once per
+computer, not per show:
+
+1. Sign in at <https://developer.spotify.com/dashboard> and create an app (choose the Web API).
+2. Add this exact Redirect URI to the app: `http://127.0.0.1:43819/callback`
+3. While the app is in Development Mode, add the Spotify account you will use under
+   **User Management** (up to five accounts).
+4. In Cue Control open **Setup > Spotify**, paste the app's **Client ID**, press **Connect** and
+   allow access in the browser.
+5. Open Spotify on the device that should play, then add a Spotify cue (Ctrl+6), paste a playlist
+   or album link (Share > Copy link) and use **Test on device**.
+
+Spotify's terms are for personal, non-commercial listening: playing it to an audience in a public
+venue is your responsibility to license.
+
 ## What is not verified yet
 
 Everything above is tested automatically on Linux, Windows and macOS (on Linux in a virtual
@@ -127,6 +149,7 @@ display), with the real players and real network output measured end to end. It 
 - several physical displays and projectors,
 - real DMX fixtures, interfaces or nodes, and real Bluetooth lights (the Bluetooth code has never
   talked to a Neewer light),
+- Spotify cues against the real Spotify service (the tests use a fake Spotify server),
 - a real show on Windows or macOS (the automated tests run there in CI, on virtual machines with
   no sound or lighting hardware).
 

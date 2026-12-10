@@ -6,6 +6,7 @@
 // interfaces in DESIGN.md.
 
 import { z } from 'zod'
+import { normaliseSpotifyLink } from './spotify'
 
 export const SHOW_FILE_VERSION = 1 as const
 export const SHOW_FILE_EXTENSION = '.cueshow'
@@ -208,7 +209,31 @@ export const PlaylistCueSchema = z.object({
 export type PlaylistCue = z.infer<typeof PlaylistCueSchema>
 export type PlaylistOrder = PlaylistCue['order']
 
-export const CueSchema = z.discriminatedUnion('type', [AudioCueSchema, VideoCueSchema, LightCueSchema, MidiCueSchema, PlaylistCueSchema])
+/**
+ * A Spotify cue (DESIGN.md 4.9) remote-controls the operator's Spotify app: it starts a playlist or
+ * album on a Spotify Connect device and fades Spotify's volume. Every field has a default, so a
+ * hand-written file needs only the cue basics and `type`.
+ */
+export const SpotifyCueSchema = z.object({
+  ...cueBaseShape,
+  type: z.literal('spotify'),
+  /**
+   * The playlist or album, stored as `spotify:playlist:<id>` / `spotify:album:<id>` when the text
+   * is a link we understand (pasted web links are normalised on load), else kept as typed so the
+   * problem can be shown. '' = none yet.
+   */
+  playlist: z.string().max(2_000).default('').transform(normaliseSpotifyLink),
+  /** The Spotify Connect device, by name (its id changes). null = whichever device is active. */
+  deviceName: z.string().min(1).max(512).nullable().default(null),
+  shuffle: z.boolean().default(false),
+  /** The volume the cue fades to, 0..100 (Spotify's device volume). */
+  volumePercent: clampedInt(0, 100).default(70),
+  /** 'beginning': from the first track. 'resume': carry on where Spotify was if it is already on this playlist. */
+  startFrom: z.enum(['beginning', 'resume']).default('beginning'),
+})
+export type SpotifyCue = z.infer<typeof SpotifyCueSchema>
+
+export const CueSchema = z.discriminatedUnion('type', [AudioCueSchema, VideoCueSchema, LightCueSchema, MidiCueSchema, PlaylistCueSchema, SpotifyCueSchema])
 export type Cue = z.infer<typeof CueSchema>
 export type CueType = Cue['type']
 /** Fields every cue has, whatever its type. */

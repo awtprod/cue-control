@@ -3,7 +3,7 @@
 import { basename, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { app, dialog, Menu, protocol, screen, type BrowserWindow } from 'electron'
-import type { EngineStatus, MediaCommand, MidiCommand } from '../shared/engine'
+import type { EngineStatus, MediaCommand, MidiCommand, SpotifyCommand } from '../shared/engine'
 import type { ShowState } from '../shared/ipc'
 import { SHOW_FILE_EXTENSION } from '../shared/schema'
 import { absoluteShowPath, isRemotePath, isShowFileName, showPathFromArgs } from './args'
@@ -16,6 +16,7 @@ import { register as registerMedia } from './media'
 import { listPlaylistFolder } from './media/playlist'
 import { register as registerMidi } from './midi'
 import { register as registerScript } from './script'
+import { register as registerSpotify } from './spotify'
 import { handleMediaRequest, MEDIA_SCHEME, MediaRegistry } from './mediaProtocol'
 import { resolveMediaPath, ShowStore, toStoredMediaPath } from './show'
 import { appMenuTemplate } from './appMenu'
@@ -67,6 +68,7 @@ async function main(): Promise<void> {
   const statusEvents = new Emitter<[EngineStatus]>(log.child('status-bus'))
   const panicEvents = new Emitter<[]>(log.child('panic-bus'))
   const midiEvents = new Emitter<[MidiCommand]>(log.child('midi-bus'))
+  const spotifyEvents = new Emitter<[SpotifyCommand]>(log.child('spotify-bus'))
   const engineLog = log.child('engine')
 
   let statusQueued = false
@@ -85,6 +87,7 @@ async function main(): Promise<void> {
     },
     onPanic: () => panicEvents.emit(),
     onMidiCommand: (cmd) => midiEvents.emit(cmd),
+    onSpotifyCommand: (cmd) => spotifyEvents.emit(cmd),
     log: (level, message) => engineLog[level](message),
   })
 
@@ -140,6 +143,7 @@ async function main(): Promise<void> {
       onStatus: (l) => statusEvents.on(l),
       onPanic: (l) => panicEvents.on(l),
       onMidi: (l) => midiEvents.on(l),
+      onSpotify: (l) => spotifyEvents.on(l),
     },
     mediaPaths: {
       resolve: resolveTrustedMedia,
@@ -326,6 +330,7 @@ async function main(): Promise<void> {
     ['media', registerMedia],
     ['midi', registerMidi],
     ['script', registerScript],
+    ['spotify', registerSpotify],
   ]
   for (const [name, register] of slices) {
     try {

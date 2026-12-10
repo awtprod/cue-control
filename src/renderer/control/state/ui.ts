@@ -4,7 +4,7 @@ import type { EngineStatus, InstanceStatus } from '../../../shared/engine'
 import { createStore } from './store'
 
 export type Mode = 'edit' | 'show'
-export type SetupTab = 'outputs' | 'fixtures' | 'profiles' | 'video' | 'show'
+export type SetupTab = 'outputs' | 'fixtures' | 'profiles' | 'video' | 'show' | 'spotify'
 
 export interface Toast {
   id: number

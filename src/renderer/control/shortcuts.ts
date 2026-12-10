@@ -134,8 +134,9 @@ export function handleShortcut(c: Controller, e: KeyboardEvent): void {
       case '3':
       case '4':
       case '5':
+      case '6':
         e.preventDefault()
-        c.addCue(k === '1' ? 'audio' : k === '2' ? 'video' : k === '3' ? 'light' : k === '4' ? 'midi' : 'playlist')
+        c.addCue(k === '1' ? 'audio' : k === '2' ? 'video' : k === '3' ? 'light' : k === '4' ? 'midi' : k === '5' ? 'playlist' : 'spotify')
         return
       case 'd':
         e.preventDefault()

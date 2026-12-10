@@ -1,0 +1,141 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { errorForStatus, REFRESH_MARGIN_MS, retryAfterMs, SpotifyError, SpotifySession, spotifyUrls, type FetchLike } from '../../../src/main/spotify/api'
+import { FakeSpotify } from '../../support/fakeSpotify'
+
+let fake: FakeSpotify
+let now = 1_000_000
+const saved: Array<string | null> = []
+
+const nodeFetch: FetchLike = (url, init) => fetch(url, init)
+
+function session(f: FetchLike = nodeFetch): SpotifySession {
+  return new SpotifySession({ fetch: f, urls: { accounts: fake.accountsUrl, api: fake.apiUrl }, now: () => now, onRefreshToken: (t) => saved.push(t) })
+}
+
+beforeEach(async () => {
+  fake = new FakeSpotify()
+  await fake.start()
+  now = 1_000_000
+  saved.length = 0
+})
+afterEach(async () => {
+  await fake.stop()
+})
+
+describe('test servers', () => {
+  it('honours override URLs only for http://127.0.0.1', () => {
+    const warnings: string[] = []
+    expect(spotifyUrls({}).api).toBe('https://api.spotify.com/v1')
+    expect(spotifyUrls({ CUE_SPOTIFY_API_URL: 'http://127.0.0.1:5000/v1/', CUE_SPOTIFY_ACCOUNTS_URL: 'http://127.0.0.1:5000' })).toEqual({ api: 'http://127.0.0.1:5000/v1', accounts: 'http://127.0.0.1:5000' })
+    const bad = spotifyUrls({ CUE_SPOTIFY_API_URL: 'https://evil.example/v1', CUE_SPOTIFY_ACCOUNTS_URL: 'http://localhost:1' }, (m) => warnings.push(m))
+    expect(bad).toEqual({ api: 'https://api.spotify.com/v1', accounts: 'https://accounts.spotify.com' })
+    expect(warnings).toHaveLength(2)
+  })
+})
+
+describe('tokens', () => {
+  it('restores from a refresh token, refreshes on first use, and keeps a rotated refresh token', async () => {
+    const { refreshToken } = fake.issue()
+    const s = session()
+    s.restore(fake.clientId, refreshToken)
+    const me = await s.call<{ display_name: string }>({ method: 'GET', path: '/me' })
+    expect(me?.display_name).toBe('Test Listener')
+    expect(fake.tokenCalls).toEqual([{ grant: 'refresh_token' }])
+    expect(saved).toHaveLength(1)
+    expect(saved[0]).not.toBe(refreshToken) // rotated
+    expect(fake.refresh.has(saved[0] as string)).toBe(true)
+    expect(fake.refresh.has(refreshToken)).toBe(false)
+    // The new one is used for the next refresh (the old one would now be refused).
+    now += 3600_000
+    await s.call({ method: 'GET', path: '/me' })
+    expect(fake.tokenCalls).toHaveLength(2)
+  })
+
+  it('refreshes proactively before the token runs out, not on every call, and only once for parallel calls', async () => {
+    const s = session()
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    await Promise.all([s.call({ method: 'GET', path: '/me' }), s.call({ method: 'GET', path: '/me' }), s.call({ method: 'GET', path: '/me' })])
+    expect(fake.tokenCalls).toHaveLength(1)
+    now += 3600_000 - REFRESH_MARGIN_MS - 1
+    await s.call({ method: 'GET', path: '/me' })
+    expect(fake.tokenCalls).toHaveLength(1)
+    now += 2
+    await s.call({ method: 'GET', path: '/me' })
+    expect(fake.tokenCalls).toHaveLength(2)
+  })
+
+  it('without rotation keeps the refresh token it has and saves nothing new', async () => {
+    fake.rotateRefresh = false
+    const { refreshToken } = fake.issue()
+    const s = session()
+    s.restore(fake.clientId, refreshToken)
+    await s.call({ method: 'GET', path: '/me' })
+    expect(saved).toEqual([])
+    now += 3600_000
+    await s.call({ method: 'GET', path: '/me' })
+    expect(fake.tokenCalls).toHaveLength(2)
+  })
+
+  it('a 401 (token revoked early) refreshes once and retries', async () => {
+    const s = session()
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    await s.call({ method: 'GET', path: '/me' })
+    fake.access.clear()
+    const me = await s.call<{ product: string }>({ method: 'GET', path: '/me' })
+    expect(me?.product).toBe('premium')
+    expect(fake.tokenCalls).toHaveLength(2)
+  })
+
+  it('a refused refresh (revoked sign-in) disconnects and says to connect again', async () => {
+    const s = session()
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    fake.refreshFails = true
+    const err = await s.call({ method: 'GET', path: '/me' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(SpotifyError)
+    expect((err as SpotifyError).code).toBe('auth')
+    expect((err as SpotifyError).message).toMatch(/Connect again/)
+    expect(s.connected).toBe(false)
+    expect(saved).toEqual([null])
+    const next = await s.call({ method: 'GET', path: '/me' }).catch((e: unknown) => e)
+    expect((next as SpotifyError).code).toBe('not-connected')
+  })
+
+  it('no network keeps the sign-in (it is not the sign-in that failed)', async () => {
+    const s = session(() => Promise.reject(new TypeError('fetch failed')))
+    s.restore(fake.clientId, 'r')
+    const err = (await s.call({ method: 'GET', path: '/me' }).catch((e: unknown) => e)) as SpotifyError
+    expect(err.code).toBe('network')
+    expect(err.message).toBe('Cannot reach Spotify (check the network).')
+    expect(s.connected).toBe(true)
+  })
+
+  it('exchanges an authorization code only with the matching verifier and redirect', async () => {
+    const s = session()
+    await expect(s.exchangeCode(fake.clientId, 'nope', 'v', 'http://127.0.0.1:1/callback')).rejects.toMatchObject({ code: 'auth' })
+    expect(s.connected).toBe(false)
+  })
+})
+
+describe('errors', () => {
+  it('maps Spotify answers to messages an operator can act on', () => {
+    expect(errorForStatus(403, JSON.stringify({ error: { status: 403, message: 'Player command failed: Premium required', reason: 'PREMIUM_REQUIRED' } }), null).code).toBe('premium')
+    expect(errorForStatus(404, JSON.stringify({ error: { status: 404, message: 'Player command failed: No active device found', reason: 'NO_ACTIVE_DEVICE' } }), null)).toMatchObject({
+      code: 'no-device',
+      message: 'No active Spotify device: open Spotify on the device and play something once, or choose a device for the cue.',
+    })
+    expect(errorForStatus(429, '', 3000)).toMatchObject({ code: 'rate-limited', retryAfterMs: 3000, message: 'Spotify is limiting requests (try again in 3 s).' })
+    expect(errorForStatus(502, 'bad gateway', null).code).toBe('server')
+    expect(retryAfterMs('2', 0)).toBe(2000)
+    expect(retryAfterMs(null, 0)).toBeNull()
+  })
+
+  it('Premium required and no device come through from the API', async () => {
+    const s = session()
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    fake.premium = false
+    await expect(s.call({ method: 'PUT', path: '/me/player/play' })).rejects.toMatchObject({ code: 'premium' })
+    fake.premium = true
+    fake.player.deviceId = null
+    await expect(s.call({ method: 'PUT', path: '/me/player/pause' })).rejects.toMatchObject({ code: 'no-device' })
+  })
+})

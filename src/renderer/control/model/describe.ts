@@ -7,7 +7,7 @@ import type { Cue, CueRelease, CueTrigger, CueType, Show } from '../../../shared
 import { endsWithFile, mediaLiveMs } from './envelope'
 import { formatMs, formatRemaining } from './format'
 
-export const TYPE_LABEL: Record<CueType, string> = { audio: 'Audio', video: 'Video', light: 'Light', midi: 'MIDI', playlist: 'Playlist' }
+export const TYPE_LABEL: Record<CueType, string> = { audio: 'Audio', video: 'Video', light: 'Light', midi: 'MIDI', playlist: 'Playlist', spotify: 'Spotify' }
 
 export const TRIGGER_OPTIONS: ReadonlyArray<{ value: CueTrigger; label: string; short: string }> = [
   { value: 'go', label: 'When GO is pressed', short: 'GO' },
@@ -60,6 +60,8 @@ export function replacedWording(type: CueType, layer = 0): string {
       return 'later looks take over its lights'
     case 'midi':
       return 'the next MIDI cue on its output and channel starts'
+    case 'spotify':
+      return 'another Spotify cue starts'
   }
 }
 
@@ -71,7 +73,9 @@ export function releaseOptions(type: CueType): ReadonlyArray<{ value: ReleaseKin
         ? 'Until the next picture on its output and layer starts'
         : type === 'midi'
           ? 'Until the next MIDI cue on its output and channel starts'
-          : 'Until later looks take over its lights'
+          : type === 'spotify'
+            ? 'Until another Spotify cue starts'
+            : 'Until later looks take over its lights'
   return [
     { value: 'none', label: 'Nothing else (only its own end, or by hand)' },
     { value: 'replaced', label: replaced },
@@ -91,6 +95,7 @@ export function describeNaturalEnd(cue: Cue): string {
     if (cue.folder === null) return 'has no folder yet'
     return cue.loop ? 'plays the folder’s tracks over and over' : 'plays every track in the folder once, ending with the last one'
   }
+  if (cue.type === 'spotify') return 'plays its playlist on repeat'
   if (cue.media === null) return 'has no file yet'
   if (cue.media.kind === 'image') return 'stays on screen'
   if (cue.type === 'video' && cue.holdLastFrame) return 'plays, then holds its last frame'
@@ -127,6 +132,7 @@ export function isOpenEnded(cue: Cue): boolean {
   if (cue.type === 'light') return true
   if (cue.type === 'midi') return holdsNote(cue)
   if (cue.type === 'playlist') return cue.folder !== null && cue.loop
+  if (cue.type === 'spotify') return true
   if (cue.media === null || endsWithFile(cue)) return false
   return cue.media.kind === 'image' || (cue.type === 'video' && cue.holdLastFrame) || cue.loop || mediaLiveMs(cue) === null
 }
@@ -139,6 +145,7 @@ const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1)
  */
 export function describeEnding(cue: Cue, show: Show | null): string {
   if (cue.type === 'midi') return describeMidiEnding(cue, show)
+  if (cue.type === 'spotify') return describeSpotifyEnding(cue, show)
   const natural = describeNaturalEnd(cue)
   const layer = cue.type === 'video' ? cue.layer : 0
   const release = describeRelease(cue.release, cue.type, show, layer)
@@ -202,6 +209,21 @@ function describeMidiEnding(cue: Extract<Cue, { type: 'midi' }>, show: Show | nu
     sentence = `Holds its note for ${formatMs(fixed)}${early}.`
   } else sentence = release === null ? 'Holds its note until you end it.' : `Holds its note ${release}.`
   return `${sentence} When it ends, the same note is sent with velocity 0 (off).${where}${fades}`
+}
+
+/**
+ * A Spotify cue's ending (DESIGN.md 4.9): it plays on repeat until something ends it, then steps
+ * Spotify's volume down and pauses. Another Spotify cue starting always takes it over.
+ */
+function describeSpotifyEnding(cue: Extract<Cue, { type: 'spotify' }>, show: Show | null): string {
+  const fixed = cue.timing.durationMs
+  const release = cue.release.on === 'replaced' ? null : describeRelease(cue.release, 'spotify', show)
+  let head: string
+  if (fixed !== null) head = `Plays for ${formatMs(fixed)}${release === null ? '' : `, or ends earlier ${cue.release.on === 'next-go' ? 'at the next GO' : release.replace(/^until /, 'when ')}`}.`
+  else head = release === null ? 'Plays its playlist on repeat until you fade it out or another Spotify cue starts.' : `Plays its playlist on repeat ${release}.`
+  const fo = cue.timing.fadeOutMs
+  const out = fo > 0 ? `Then Spotify’s volume steps down over ${formatMs(fo)} and it pauses.` : 'Then it pauses at once.'
+  return `${head} ${out} Another Spotify cue starting takes over without a pause.`
 }
 
 /** Short ending for a cue row, e.g. "to end · next GO". */

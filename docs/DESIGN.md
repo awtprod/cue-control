@@ -165,7 +165,17 @@ interface PlaylistCue extends CueBase {  // pre-show / walk-in music (4.8)
   outputDeviceId: string | null     // null = show default
 }
 
-type Cue = AudioCue | VideoCue | LightCue | MidiCue | PlaylistCue
+interface SpotifyCue extends CueBase {
+  type: 'spotify'                   // remote-controls the operator's own Spotify app (4.9)
+  playlist: string                  // normalised to 'spotify:playlist:<id>' / 'spotify:album:<id>' on load
+                                    // when it parses; anything else is kept as typed (a cue problem). default ''
+  deviceName: string | null         // Spotify Connect device, matched by name. null = whichever is active. default null
+  shuffle: boolean                  // default false
+  volumePercent: number             // Spotify's volume at full level, 0..100. default 70
+  startFrom: 'beginning' | 'resume' // resume = carry on where Spotify is if it is on this playlist. default 'beginning'
+}
+
+type Cue = AudioCue | VideoCue | LightCue | MidiCue | PlaylistCue | SpotifyCue
 
 interface VideoOutput { id: string; name: string; displayId: number | null; fullscreen: boolean }
 // displayId: null = the primary display; set = that display. fullscreen: true = frameless
@@ -206,7 +216,8 @@ Defaults for a new cue: audio `release none`, fades 0/0. Video `release replaced
 layer 0, fit contain. Light `release replaced`, fades 2000/2000 s-curve, duration null. MIDI
 `release replaced`, fades 0/0, duration null, a note on channel 1, note 1, velocity 127 (note 0 on
 channel 1 is avoided: ShowXpress is reported to treat it as "toggle many buttons"), `offAtEnd` true,
-the show's output.
+the show's output. Spotify `release next-go`, fades 0/5000, duration null, volume 70, from the
+first track, no shuffle, the active device.
 
 Validation rules beyond types: ids unique across the show; `cue-start` and `outputId` and
 `fixtureId` references may dangle (the file must still load) but are reported as cue problems;
@@ -226,12 +237,17 @@ Load details (`src/shared/load.ts`, `src/shared/problems.ts`):
   controller, value and program 0..127, velocity 1..127. `midiOutputName` and a MIDI cue's
   `outputName` default to null (files written before MIDI cues existed load unchanged); an empty
   port name, or a message kind other than the three above, is refused like any other bad field.
+  A Spotify cue's `volumePercent` is 0..100; its `playlist` is at most 2000 characters and its
+  `deviceName`, when set, 1..512.
 - `findProblems(show)` is pure and returns `{ severity, cueId, sceneId, fixtureId, message }[]`:
   dangling `cue-start`, `outputId` and look fixture ids, audio/video cues with no media or the wrong
   media kind, empty trims, light cues with an empty look (they finish as soon as they start), MIDI
   cues with no output at all (neither their own nor the show's: an error, the cue fails when it
   starts), and (with `cueId: null`) fixtures patched to a missing output, with an unknown profile,
-  or running past channel 512. `findProblems(show, { midiOutputs })` also warns about a MIDI cue
+  or running past channel 512. Spotify cues with no playlist or one that is not a Spotify playlist
+  or album link are errors; `findProblems(show, { spotify: { clientId, connected } })` also flags
+  a Spotify cue when this computer has no Client ID or is not connected (the control window passes
+  that; main's copy leaves it out, like the MIDI port check). `findProblems(show, { midiOutputs })` also warns about a MIDI cue
   whose port is not connected, but only when it is given the connected port names: the control
   window passes them once the MIDI host has reported (4.7); main's copy of the problems, which has
   no such knowledge, leaves that check out, and the MIDI status badge shows it instead.
@@ -359,8 +375,8 @@ reached, not from 1.
 - Audio and video: the natural length is the trimmed media length (unknown for a looping cue).
   With `durationMs` set, that wins. The fade-out is timed to **finish at** the natural end, so it
   begins at `end - fadeOutMs`.
-- Video with `holdLastFrame`, images, and lights with `durationMs: null` have no natural end. They
-  live until released.
+- Video with `holdLastFrame`, images, lights with `durationMs: null` and Spotify cues (4.9) have no
+  natural end. They live until released.
 - A video with no `durationMs` is timed from its **first frame on screen** (the output window's
   `started`), not from the cue's start: the time the window takes to load and decode the file is
   not part of the picture, so the cue plays its whole region, with its natural fade-out, and its
@@ -416,7 +432,7 @@ cue B starts and replaces cue A:
 
 - **Slots.** Audio: one slot for all audio and playlist cues with `release: replaced`. Video: one slot per
   `outputId + layer`. Light: per fixture. MIDI: one slot per output port + channel, whatever the
-  message (4.7).
+  message (4.7). Spotify: one slot for the whole computer, whatever the cues' release (4.9).
 - **Light: per-fixture takeover with a floor (tracking).** When light cue C starts, for each
   fixture f that C sets, C takes f over from every older live light instance it replaces there:
   those with `release: replaced` whose own envelope is not already fading out, and any earlier
@@ -627,6 +643,60 @@ track twice in a row (a track that failed to open does not count as played).
 - Problems (before the show): no folder chosen, a folder that cannot be read, a folder with no
   audio files. Folders are trusted, checked and re-pointed on Save As like media paths.
 
+### 4.9 Spotify cues
+
+A Spotify cue does not play sound in Cue Control. It drives the operator's own Spotify app through
+the Spotify Web API (Spotify Connect): GO starts a playlist or album on a device, and the cue's end
+fades Spotify's volume down and pauses. The sound comes out of whatever device Spotify plays on.
+It needs Spotify Premium and a Spotify app the operator registers themselves (README).
+
+- **Connection (per computer, not per show; `src/main/spotify/`).** The Client ID and the refresh
+  token live in `userData/spotify.json` (mode 0600), the token encrypted with Electron
+  `safeStorage`. Where the system offers no encryption the token is kept in memory only and the
+  Setup tab says so. Sign-in is the authorization-code flow with PKCE (S256) and a random `state`:
+  main opens the browser on Spotify's authorize page and listens once on `127.0.0.1:43819`
+  (`SPOTIFY_REDIRECT_URI`, `http://127.0.0.1:43819/callback`; another free port when that one is
+  busy, which Spotify accepts for loopback redirects) for at most 3 minutes. The listener answers
+  only `GET /callback` with `Host: 127.0.0.1:<port>` and the right `state`; a wrong `state` gets a
+  400 and it keeps waiting. Its page ("connected, you can close this tab") has a strict CSP and no
+  scripts, and it closes as soon as one answer has been taken. Scopes: `user-read-playback-state`,
+  `user-modify-playback-state`. Access tokens are refreshed 5 minutes before they expire (one
+  refresh at a time); a refresh that returns a new refresh token replaces the stored one (rotation);
+  a refused refresh clears the sign-in and says "Connect again". A 401 refreshes once and retries.
+- **The engine stays pure.** It emits `SpotifyCommand`s (5) and never waits for the network. A
+  Spotify cue has no natural end (4.3): it lives until its release, a fixed duration, a stop or
+  panic. Its fades are declarative; main's player steps the volume.
+- **Start.** After the pre-wait the player, in order: finds the device (by name, else the active
+  one), transfers playback to it if it is not active, sets shuffle, sets repeat to `context`, sets
+  the volume to 0 (or straight to the target when the fade-in is 0), starts the playlist (from its
+  first track when `startFrom` is `beginning` and shuffle is off; with shuffle on Spotify picks the
+  first track; `resume` carries on when Spotify is already on that playlist), then steps the volume
+  up over the fade-in.
+- **Stepped fades.** Spotify takes the volume as a whole percent, so a fade is a series of
+  `PUT /me/player/volume` calls at most every 250 ms (4 a second), following the cue's curve. A new
+  ramp cancels the one running. A 429 answer waits its `Retry-After` (up to 5 s once per command;
+  longer fails that command); volume steps pause until then. A device with
+  `supports_volume: false` gets no ramps: the cue starts at once, and its end pauses when the
+  fade-out time is over; the cue shows a warning.
+- **End.** Fade-out steps down, then pauses, then puts the volume back to the cue's level so the
+  next manual play is not silent.
+- **Takeover, not replacement.** Spotify plays one thing at a time per account, so a starting
+  Spotify cue takes over every live started Spotify instance (`takesOver`), whatever its release
+  and even mid-fade-out. Those instances end at once without a stop command: the new cue changes
+  what plays without pausing in between. On the same device the volume ramps from where it is; on
+  another device the old device's volume is put back.
+- **Failures never stall the show.** No network, not connected, a failed refresh, 403 (Premium
+  needed), 404 (no active device), or a missing device end the cue cleanly with a clear message
+  through `engine.spotifyProblem(instanceId, message, 'error')`, like a media error; a warning
+  (no volume control, volume steps failing) keeps it running. Every request has an 8 s timeout and
+  commands run one at a time in order; a command for an instance that has since been taken over or
+  ended is dropped.
+- **Test on device.** `spotify.test` plays the Inspector's cue on its device without firing it, and
+  `spotify.testStop` pauses it. Refused while a Spotify cue is live or when not connected.
+- **Quit.** Main pauses a playing Spotify (at most 2 s) when the app quits.
+- **Licensing.** Spotify's consumer terms are for personal, non-commercial use. Cue Control says so
+  in Setup; playing Spotify to an audience is the operator's responsibility.
+
 ## 5. Ports between engine and the rest of main
 
 ```ts
@@ -647,10 +717,11 @@ interface Engine {
   status(): EngineStatus
   handleMediaEvent(e: MediaEvent): void
   midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void  // 4.7
+  spotifyProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void  // 4.9
   activeCues(): readonly Cue[]                    // frozen cues of live instances (media allowlist)
 }
 
-// createEngine(show, { clock, onMediaCommand?, onMidiCommand?, onChange?, onPanic?, log? }).
+// createEngine(show, { clock, onMediaCommand?, onMidiCommand?, onSpotifyCommand?, onChange?, onPanic?, log? }).
 // Callbacks run after the engine state has settled, never mid-update; a callback may call back
 // into the engine. A throwing callback is logged and does not stop the engine.
 
@@ -668,6 +739,14 @@ type MediaCommand =
 
 // engine -> MIDI output (4.7), in order. bytes: one complete channel voice message
 interface MidiCommand { kind: 'send'; instanceId: string | null; port: string; bytes: number[] }
+
+// engine -> Spotify player in main (4.9), in order. fades are declarative, stepped by the player
+type SpotifyCommand =
+  | { kind: 'start'; instanceId: string; cue: SpotifyCue; fadeInMs: number; fadeInCurve: Curve
+      takesOver: string[] }  // live Spotify instances this cue takes over (ended without a stop)
+  | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve } // then pause
+  | { kind: 'stop'; instanceId: string }                                      // pause now
+  | { kind: 'stop-all' }                                                       // panic
 
 type MediaEvent =
   | { kind: 'started'; instanceId: string; durationMs: number | null    // if the cue's media was never
@@ -775,6 +854,13 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   `refresh`, `flush`); audio window -> main: `midi.state`, `midi.ack`, `midi.failed`. Main takes
   `midi.state` only from the audio window, and `midi.ack` / `midi.failed` only from the host it
   adopted.
+- control -> main (Spotify, 4.9): `spotify.status`, `spotify.setClientId({ clientId })`
+  (letters and digits, at most 64), `spotify.connect` (resolves when the sign-in finishes, fails or
+  is cancelled), `spotify.cancelConnect`, `spotify.disconnect`, `spotify.devices` (list again),
+  `spotify.lookup({ uris })` (playlist and album names, at most 200), `spotify.test({ cue })`,
+  `spotify.testStop`. main -> control: `spotify.status { state: 'no-client-id' | 'disconnected' |
+  'connecting' | 'connected', clientId, redirectUri, account, persistent, error, devices,
+  devicesError }` whenever it changes. Only the control window may ask.
 - control -> main (BLE bridge): `ble.state` (connection status per fixture), `ble.chooseDevice`
   (the operator's pick from a `ble.devices` list, or null to cancel; main accepts only a listed id).
 - main -> audio / output windows: `media.command`. They answer with `media.event`.
@@ -903,6 +989,11 @@ connect-src 'self' cue-media:; font-src 'self' data:; object-src 'none'; base-ur
 form-action 'none'`. Only the dev server relaxes it, adding `'unsafe-inline'` to script and style
 and the localhost websocket to `connect-src`, for the Vite client.
 
+Renderers never talk to Spotify: every Spotify request is made by main (`net.fetch`), so the CSP
+above is unchanged. The Spotify sign-in listener (4.9) is the app's only HTTP listener: bound to
+127.0.0.1, one answer, at most 3 minutes. `CUE_SPOTIFY_ACCOUNTS_URL` and `CUE_SPOTIFY_API_URL`
+point main at the tests' fake Spotify server and are honoured only for `http://127.0.0.1` URLs.
+
 ## 7. Lighting output
 
 A 40 Hz loop in main: `engine.lightFrame(now)` -> encode DMX fixtures into one 512-byte buffer per
@@ -1020,6 +1111,7 @@ src/renderer/control/ble/**   Web Bluetooth bridge                              
 src/main/media/**             window management, command routing, probing               media
 src/main/midi/**              MIDI output: engine messages to the host, status, quit flush  midi
 src/main/script/**            script.pick / script.load, Word conversion process        script
+src/main/spotify/**           Spotify sign-in, token store, Web API, stepped-fade player  spotify
                               (CUE_MEDIA=simulated swaps in a simulated player, no windows)
 src/renderer/audio/**         audio player window (and the Web MIDI host, midi.ts)      media (midi.ts: midi)
 src/renderer/output/**        video output window                                       media
@@ -1039,8 +1131,9 @@ bootstrap. A slice that needs a contract change edits `src/shared` and says so i
 most 3 s on quit. `ctx` holds `engine`, `show` (the store), `ipc` (`handle` / `on` with Zod
 validation, `send`, `broadcast`), `windows` (`create(role, page, opts)` with the secure defaults,
 `get`, `roleOf`, `all`), `media` (`urlFor(ref)`, `temporaryUrl(absPath, kind)`, `onCommand(listener)`), `engineEvents`
-(`onStatus`, `onPanic`, `onMidi`), `mediaPaths` (`resolve`, `toStored`, `settled()`: resolves once a pending
-network-computer question has been answered) and `log`. Renderer pages are
+(`onStatus`, `onPanic`, `onMidi`, `onSpotify`), `mediaPaths` (`resolve`, `toStored`, `settled()`: resolves once a pending
+network-computer question has been answered) and `log`. `writeFileAtomic(target, data, mode = 0o644)` (`src/main/show/atomicWrite.ts`)
+takes a file mode, so private files such as `spotify.json` are written 0600. Renderer pages are
 `src/renderer/{control,audio,output}/index.html`; they are already in the build config.
 
 ## 9. Not in v1

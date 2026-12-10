@@ -37,6 +37,15 @@ export const INVOKE_CHANNELS = [
   'midi.test',
   'playlist.pick',
   'playlist.list',
+  'spotify.status',
+  'spotify.setClientId',
+  'spotify.connect',
+  'spotify.cancelConnect',
+  'spotify.disconnect',
+  'spotify.devices',
+  'spotify.lookup',
+  'spotify.test',
+  'spotify.testStop',
 ] as const
 
 /** Renderer -> main, fire and forget (ipcRenderer.send). */
@@ -57,6 +66,7 @@ export const EVENT_CHANNELS = [
   'media.probe',
   'midi.command',
   'midi.status',
+  'spotify.status',
 ] as const
 
 export type InvokeChannel = (typeof INVOKE_CHANNELS)[number]
