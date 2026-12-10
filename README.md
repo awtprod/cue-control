@@ -87,6 +87,9 @@ private file modes; the smoke test checks for this. `npm run icons` regenerates 
   operation throughout (press `?` in the app for the shortcuts).
 - **Audio**: Web Audio playback with sample-accurate fades, volume, pan, trims, loops and a choice
   of output device per cue or per show.
+- **Playlists** (pre-show and walk-in music): point a cue at a folder of music and GO plays its
+  tracks shuffled or in name order, crossfading between them and looping until the next GO fades it
+  out. The running-cues panel shows the track playing and a Skip button.
 - **Video and images**: one window per video output (fullscreen or windowed, on any display),
   background and overlay layers, fit, opacity, loops, holding the last frame, dipless crossfades.
 - **Lighting**: Art-Net, sACN and Enttec DMX USB Pro outputs at 40 Hz; DMX fixtures with built-in
