@@ -86,6 +86,8 @@ export class PlaylistVoice {
   private preloaded: { index: number; handle: TrackHandle } | null = null
   /** A next track is being opened: further transitions wait for it. */
   private moving = false
+  /** The current track ran out while the next one was being opened (its `ended` waited for that). */
+  private currentEnded = false
   private fading = false
   private done = false
   private failures = 0
@@ -159,8 +161,9 @@ export class PlaylistVoice {
   private move(crossfadeMs: number, why: 'natural' | 'skip' | 'ended'): void {
     this.advance(crossfadeMs, why).then(
       (ok) => {
-        // Nothing followed (a sequence that ended while a skip or an `ended` was on its way).
-        if (!ok && !this.done && why === 'ended') this.end({ kind: 'ended' })
+        // Nothing followed (a playlist that does not loop, whose remaining tracks could not be
+        // opened): if the current track has already run out, nothing else will end the cue.
+        if (!ok && !this.done && (why === 'ended' || this.currentEnded)) this.end({ kind: 'ended' })
       },
       (err: unknown) => this.end({ kind: 'error', message: message(err) }),
     )
@@ -220,6 +223,7 @@ export class PlaylistVoice {
         env.run(why === 'start' ? { kind: 'hold', level: 1 } : x > 0 ? fadeIn('ease-out', x) : fadeIn('linear', TRACK_DECLICK_MS))
         const p: Playing = { index, track, handle, env }
         this.current = p
+        this.currentEnded = false
         // With no crossfade: back to back, the outgoing track ramps down over the overlap left before it
         // runs out; a skip (or a track that already ended) just declicks.
         const cutMs = why === 'natural' ? Math.min(Math.max(TRACK_DECLICK_MS, prevLeft ?? 0), BACK_TO_BACK_LEAD_MS) : TRACK_DECLICK_MS
@@ -259,7 +263,11 @@ export class PlaylistVoice {
       this.drop(p)
       return
     }
-    if (this.moving) return // the next one is on its way and will take over
+    if (this.moving) {
+      // The next one is on its way and will take over; if it never comes, move() ends the cue.
+      this.currentEnded = true
+      return
+    }
     this.clearCheck()
     if (this.seq.peek() === null) {
       this.end({ kind: 'ended' })

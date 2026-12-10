@@ -34,8 +34,11 @@ class FakeTrack implements TrackHandle {
     this.opened = clock.t
   }
   ready() {
-    if (this.broken) return Promise.reject(new Error('Media file could not be decoded'))
-    this.readyP ??= this.clock.t >= this.readyAt ? Promise.resolve() : new Promise<void>((resolve) => this.clock.setTimeout(resolve, this.readyAt - this.clock.t))
+    const settle = this.broken ? (_: () => void, reject: (e: Error) => void) => reject(new Error('Media file could not be decoded')) : (resolve: () => void) => resolve()
+    this.readyP ??= new Promise<void>((resolve, reject) => {
+      if (this.clock.t >= this.readyAt) settle(resolve, reject)
+      else this.clock.setTimeout(() => settle(resolve, reject), this.readyAt - this.clock.t)
+    })
     return this.readyP
   }
   play() {
@@ -275,6 +278,17 @@ describe('PlaylistVoice', () => {
     expect(s.trackNames()).toEqual(['t1.mp3'])
     await s.step(8_000)
     expect(s.trackNames()).toEqual(['t1.mp3', 't2.mp3'])
+  })
+
+  it('without loop: when the last track fails to open only after the one before it ran out, the cue still ends', async () => {
+    // t1 crosses into t2 at 0.8 s; t2 fails, but only at 1.1 s, after t1 ran out at 1 s.
+    const s = setup({ lengths: [1_000, 1_000], loop: false, crossfadeMs: 200, broken: ['t2.mp3'], readyAt: { 't2.mp3': 1_100 } })
+    await s.voice.start()
+    await s.step(1_050)
+    expect(s.ends).toEqual([])
+    await s.step(100)
+    expect(s.events.some((e) => e.kind === 'warning')).toBe(true)
+    expect(s.ends).toEqual([{ kind: 'ended' }])
   })
 
   it('Skip on the last track of a playlist that does not loop fades it and ends the cue', async () => {
