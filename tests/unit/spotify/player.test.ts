@@ -741,7 +741,8 @@ describe('moving playback after a pause', () => {
     r.player.handle(start('A', cue({ volumePercent: 70 })))
     await vi.advanceTimersByTimeAsync(2_000)
     const n = r.calls.length
-    r.setFail((req) => (req.path === '/me/player/pause' && req.query?.['device_id'] === undefined ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
+    let pauses = 0
+    r.setFail((req) => (req.path === '/me/player/pause' && pauses++ === 0 ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
     r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' }), 1_000, ['A']))
     await vi.advanceTimersByTimeAsync(4_000)
     const after = r.calls.slice(n).map((c) => `${c.method} ${c.path}`)
@@ -759,11 +760,11 @@ describe('a device’s own level', () => {
     r.player.handle(start('A', cue({ volumePercent: 70 })))
     await vi.advanceTimersByTimeAsync(2_000)
     let restores = 0
-    r.setFail((req) => (req.path === '/me/player/volume' && r.state.playing === false && restores++ === 0 ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
+    r.setFail((req) => (req.path === '/me/player/volume' && r.state.playing === false && restores++ === 0 ? new SpotifyError('forbidden', 'Spotify refused the command.', 403) : null))
     r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 1_000, curve: 'linear' })
     await vi.advanceTimersByTimeAsync(3_000)
     expect(r.state).toMatchObject({ playing: false })
-    expect(r.state.volume['d1']).toBe(0) // the restore after the pause failed
+    expect(r.state.volume['d1']).toBe(0) // the restore after the pause was refused
     // The next cue fails before its music begins: the device goes back to its own level, not to 0.
     r.setFail((req) => (req.path === '/me/player/play' ? new SpotifyError('not-found', 'Spotify could not find it.', 404) : null))
     r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER }), 1_000))
@@ -810,15 +811,68 @@ describe('the Inspector test when quitting', () => {
   })
 })
 
-describe('a pause the device refuses as not playing', () => {
-  it('pauses wherever playback is (it may have moved: a transfer whose answer was lost)', async () => {
+describe('pauses name no device', () => {
+  it('so they pause wherever playback is (it may have moved: a transfer whose answer was lost)', async () => {
     const r = setup(undefined, SLOW)
     r.player.handle(start('A', cue()))
     await vi.advanceTimersByTimeAsync(2_000)
-    r.setFail((req) => (req.path === '/me/player/pause' && req.query?.['device_id'] !== undefined ? new SpotifyError('no-device', 'Device not found', 404) : null))
+    // A device that is not playing refuses a pause aimed at it (403 or 404, depending on Spotify).
+    r.setFail((req) => (req.path === '/me/player/pause' && req.query?.['device_id'] !== undefined ? new SpotifyError('forbidden', 'Spotify refused the command: Player command failed: Restriction violated.', 403) : null))
     r.player.handle({ kind: 'stop', instanceId: 'A' })
     await vi.advanceTimersByTimeAsync(1_000)
     expect(r.state.playing).toBe(false)
     expect(r.player.playing).toBe(false)
+    expect(r.calls.filter((c) => c.path === '/me/player/pause').map((c) => c.query)).toEqual([{}])
+  })
+})
+
+describe('a volume set whose answer was lost', () => {
+  it('a fade-out starts from the lower of the confirmed and the sent level: it never turns up first', async () => {
+    const r = setup(undefined, SLOW)
+    // Every "set 25" takes effect but its answer is lost: Spotify last confirmed 50 (the device list).
+    r.setFailAfter((req) => (req.path === '/me/player/volume' && req.query?.['volume_percent'] === 25 ? new SpotifyError('server', 'Spotify had a problem (HTTP 502). Try again.', 502) : null))
+    r.player.handle(start('A', cue({ volumePercent: 25 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(r.state.volume['d1']).toBe(25)
+    const mark = r.volumes().length
+    r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 2_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(1_000) // mid-fade
+    const steps = r.volumes().slice(mark).map((v) => v.v)
+    expect(steps.length).toBeGreaterThan(0)
+    expect(steps[0]).toBeLessThanOrEqual(25)
+    for (let i = 1; i < steps.length; i++) expect(steps[i]!).toBeLessThanOrEqual(steps[i - 1]!)
+  })
+})
+
+describe('a volume restore held off by a long Retry-After', () => {
+  const longLimit = () => new SpotifyError('rate-limited', 'Spotify is limiting requests (try again in 8 s).', 429, 8_000)
+
+  it('is sent once the Retry-After is over, so the device is not left at 0', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    let limited = 0
+    r.setFail((req) => (req.path === '/me/player/volume' && r.state.playing === false && limited++ === 0 ? longLimit() : null))
+    r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 1_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.state).toMatchObject({ playing: false })
+    expect(r.state.volume['d1']).toBe(0) // the restore met the 429
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(r.state.volume['d1']).toBe(70)
+  })
+
+  it('a newer cue’s volume on that device supersedes it', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    let limited = 0
+    r.setFail((req) => (req.path === '/me/player/volume' && r.state.playing === false && limited++ === 0 ? longLimit() : null))
+    r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 1_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(4_500) // under 5 s of the Retry-After left: B waits it out
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40 }), 1_000))
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(r.state).toMatchObject({ playing: true, context: OTHER })
+    expect(r.state.volume['d1']).toBe(40)
+    expect(r.volumes().filter((v) => v.v === 70).length).toBe(2) // A's level, the restore the 429 refused; never again
   })
 })

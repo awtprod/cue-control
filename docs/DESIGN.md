@@ -693,18 +693,28 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   cancels it. A device with `supports_volume: false` gets no ramps: the cue starts at once, and
   its end pauses when the fade-out time is over; the cue shows a warning.
 - **End.** Fade-out steps down, then pauses, then puts the volume back to the cue's level so the
-  next manual play is not silent. A pause (and that volume restore) is always sent at least once,
-  whatever a `Retry-After` says: silencing the device matters more than another 429. Until Spotify
-  confirms a pause, the music stays tracked as playing: a failed pause is reported on the cue, the
-  volume is not put back (that would make a cue that has just faded out loud again), and Panic,
-  stop-all or quitting try the pause again. The Web API
-  client tries a 5xx answer to a GET or PUT once more after 500 ms, except play (a play that took
-  effect before its 5xx would restart or reshuffle the playlist), and not when a newer command is
-  already waiting (the wait ends and the 5xx is the answer). A play (or a transfer) answered with a
-  5xx, a network error or no answer in time may still have taken effect: the cue fails, but its
-  music is tracked as playing and paused, and no volume is turned up under it; only a definite
-  refusal (4xx) means it did not start. A pause that Spotify refuses because that device is not
-  playing (404) is sent once more without a device, so playback that moved is paused wherever it is.
+  next manual play is not silent. A fade-out (and a takeover's ramp on the same device) starts from
+  the device's level as known: when a volume step's answer was lost (it may or may not have taken
+  effect), the lower of what Spotify last confirmed and what was sent, so it never starts by
+  turning up. A pause names no device: Spotify plays one thing per account, so it pauses that
+  wherever it plays now (it may have moved, a transfer whose answer was lost). A pause (and that
+  volume restore) is always sent at least once, whatever a `Retry-After` says: silencing the
+  device matters more than another 429. A restore that fails for a passing reason (a 429, a 5xx,
+  no answer) is sent again once the `Retry-After` is over (else after 1 s), up to 5 tries, and
+  once more when quitting; a cue setting that device's volume meanwhile supersedes it. Until
+  Spotify confirms a pause, the music stays tracked as playing: a failed pause is reported on the
+  cue, the volume is not put back (that would make a cue that has just faded out loud again), and
+  Panic, Stop All (the engine sends `stop-all` when no Spotify cue is live, else forced fade-outs
+  that end in a pause) or quitting try the pause again. The Web API client tries a 5xx answer to a
+  GET or PUT once more after 500 ms, except play (a play that took effect before its 5xx would
+  restart or reshuffle the playlist), and not when a newer command is already waiting (the wait
+  ends and the 5xx is the answer); when that second try is refused (a 429, a 4xx), the answer stays
+  the 5xx, since the first may have taken effect. A 401 to a request sent before a Disconnect (or a
+  new sign-in) is not refreshed and sent again under the new sign-in: it fails as not connected. A
+  play (or a transfer) answered with a 5xx, a network error or no answer in time may still have
+  taken effect: the cue fails, but its music is tracked as playing (on the new device, after such a
+  transfer) and paused, and no volume is turned up under it; the device it may have left gets its
+  level back once that pause lands. Only a definite refusal (4xx) means it did not start.
 - **Takeover, not replacement.** Spotify plays one thing at a time per account, so a starting
   Spotify cue takes over every live started Spotify instance (`takesOver`), whatever its release
   and even mid-fade-out. Those instances end at once without a stop command: the new cue changes
@@ -719,7 +729,7 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   command decides what becomes of the music, and an error would cut a release's fade-out short.
   When a cue gives a device up early (a start that turned it down and did not play, music moved
   off it, adopted music that is then stopped), the device goes back to its own volume, as Spotify
-  last reported it while no cue played on it (never 0, and never a level the player set itself,
+  last reported it while no cue played on it (never 0, and never a level the player has set there,
   such as a fade's step that a failed restore left behind), or else the newest cue's level. A cue
   that ends normally puts back its own level.
 - **Failures never stall the show.** No network, not connected, a failed refresh, 403 (Premium

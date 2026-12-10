@@ -162,6 +162,19 @@ describe('Spotify cues (4.9)', () => {
     expect(r.live()).toEqual([])
   })
 
+  it('stop all with no Spotify cue live tells the controller to pause what it may still track', () => {
+    const r = rig(makeShow([{ id: 's1', cues: [spotify('pre', { timing: { fadeOutMs: 1_000 } })] }]))
+    r.engine.go()
+    track(r)
+    r.engine.release(r.instance('pre')?.instanceId as string) // it fades out and ends
+    r.advance(1_000)
+    expect(r.live()).toEqual([])
+    sent(r)
+    // Its pause failed (the controller still tracks the music): stop all must reach the controller.
+    r.engine.stopAll()
+    expect(sent(r)).toEqual(['stop-all'])
+  })
+
   it('a fixed duration ends it with its fade-out timed to finish at the end', () => {
     const r = rig(makeShow([{ id: 's1', cues: [spotify('pre', { release: { on: 'none' }, timing: { durationMs: 10_000, fadeOutMs: 2_000 } })] }]))
     r.engine.go()

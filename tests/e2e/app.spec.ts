@@ -17,7 +17,8 @@ import type { CueApi, ShowState } from '../../src/shared/ipc'
 
 type CueWindow = Window & { cue: CueApi }
 interface AudioHooks {
-  traceAll(ms: number): Promise<Array<{ at: number; now: Record<string, number> }>>
+  traceStart(ms: number): number
+  traceResult(): Promise<Array<{ at: number; now: Record<string, number> }>>
   levels(windowSamples?: number): Record<string, number>
 }
 
@@ -174,14 +175,15 @@ async function goAndMeasure(control: Page, ids: { audio: string; video: string; 
   // Sound: sampled in the audio page from before GO, so the voice's first moments are measured from
   // when it became audible, not from whenever the status polls (which back off: 100, 250, 500 ms)
   // tell this test its instance id: on a cold runner that can be most of the way into the fade-in.
-  const tracing = audio.evaluate((ms) => (window as unknown as { __cueTest: AudioHooks }).__cueTest.traceAll(ms), 3_000)
-  await audio.waitForTimeout(50) // the sampling has begun
+  // Returns once the first sample is taken: the sampling runs before GO.
+  expect(await audio.evaluate((ms) => (window as unknown as { __cueTest: AudioHooks }).__cueTest.traceStart(ms), 3_000)).toBe(1)
   await control.keyboard.press('Space')
   const goAt = Date.now()
 
   // The level 'now' over the first moments is well below the level once the 1 s fade-in is done.
   const audioId = await instanceOf(control, ids.audio)
-  const trace = (await tracing).map((t) => ({ at: t.at, now: t.now[audioId] ?? 0 }))
+  const samples = await audio.evaluate(() => (window as unknown as { __cueTest: AudioHooks }).__cueTest.traceResult())
+  const trace = samples.map((t) => ({ at: t.at, now: t.now[audioId] ?? 0 }))
   // By time, not by sample count: the page asks for a sample every 5 ms, but page timers in the
   // hidden audio window can run much coarser (every ~25 ms on macOS runners).
   const start = trace.find((t) => t.now > 0)?.at ?? Number.POSITIVE_INFINITY // first audible

@@ -38,6 +38,9 @@ export const MAX_RETRY_WAIT_MS = 5_000
 const STEP_FAILURES_WARN = 3
 /** Errors after which no further command of the start can work: they end the cue. */
 const FATAL: ReadonlySet<string> = new Set(['premium', 'auth', 'not-connected', 'network'])
+/** A volume restore that failed for a passing reason is tried again: after a Retry-After, else this long. */
+const RESTORE_RETRY_MS = 1_000
+const RESTORE_TRIES = 5
 
 /** A newer command (or quitting) cancelled this one. Not an error of the cue. */
 class Cancelled extends Error {
@@ -114,11 +117,29 @@ interface Playing {
   supportsVolume: boolean
   /** The volume to put back after the pause: the cue's level, or the device's own (pre-cue) one once adopted. */
   restoreTo: number
+  /**
+   * Devices it may have left (a transfer whose answer was lost) whose level goes back once it is
+   * paused: until then it may still be heard there.
+   */
+  restoreAlso: Array<{ deviceId: string; volume: number }>
 }
 
 /** An error after which the request may still have taken effect (a 5xx, no answer, no answer in time). */
 function ambiguous(err: unknown): boolean {
   return err instanceof SpotifyError && (err.code === 'server' || err.code === 'network')
+}
+
+/**
+ * A device's volume: `confirmed` is what Spotify last confirmed (an answered set, or the device
+ * list); `sent` is the last value this player sent. `sure` is false while a set's answer was lost
+ * (it may or may not have taken effect): the level is then somewhere between the two.
+ */
+interface Level {
+  confirmed: number | null
+  sent: number | null
+  sure: boolean
+  /** Every level this player has set there (whole percents, so at most 101): never the device's own. */
+  set: Set<number>
 }
 
 /** The instance the Inspector's test plays as. */
@@ -136,10 +157,11 @@ export class SpotifyPlayer {
   private chain: Promise<void> = Promise.resolve()
   private nextStepAt = Number.NEGATIVE_INFINITY
   private readonly rate: RateGate
-  /** The volume last set on (or reported by) each device. */
-  private readonly volumes = new Map<string, number>()
-  /** The volume this player last sent to each device (a level it set is not the device's own). */
-  private readonly sent = new Map<string, number>()
+  /** Each device's volume as far as this player knows it (see Level). */
+  private readonly levels = new Map<string, Level>()
+  /** Volume restores that failed for a passing reason (a 429, a 5xx, no answer): sent again later. */
+  private readonly pendingRestores = new Map<string, { value: number; tries: number }>()
+  private restoreRetryScheduled = false
   /** Each device's own volume, as Spotify last reported it while no cue was playing on it. */
   private readonly own = new Map<string, number>()
   /** The Inspector's test and test-stop calls not answered yet: answered at once when quitting. */
@@ -211,7 +233,10 @@ export class SpotifyPlayer {
     this.owner = null
     this.disposed = true
     this.answerWaiting()
-    this.enqueue(() => this.pauseCurrent(undefined), true)
+    this.enqueue(async () => {
+      await this.pauseCurrent(undefined)
+      await this.retryRestores(true) // once more each, whatever a Retry-After says
+    }, true)
     await this.chain
   }
 
@@ -310,13 +335,15 @@ export class SpotifyPlayer {
     // A newer command is waiting: this step must not go out after it was cancelled.
     if (signal.aborted) return false
     this.nextStepAt = this.deps.now() + VOLUME_STEP_MS
-    this.sent.set(deviceId, value)
+    this.pendingRestores.delete(deviceId) // a cue sets this device's level now
+    this.noteSent(deviceId, value)
     try {
       await this.deps.api.call({ method: 'PUT', path: '/me/player/volume', query: { volume_percent: value, device_id: deviceId } }, signal)
-      this.volumes.set(deviceId, value)
+      this.noteConfirmed(deviceId, value)
       this.stepFailures = 0
       return true
     } catch (err) {
+      this.noteFailed(deviceId, err)
       if (err instanceof SpotifyError && err.code === 'rate-limited') {
         this.noteRateLimit(err)
         this.deps.log.warn(`spotify: volume steps rate-limited for ${err.retryAfterMs ?? 1_000} ms`)
@@ -348,7 +375,8 @@ export class SpotifyPlayer {
       const now = this.deps.now()
       const last = now >= end
       const value = Math.round(from + (to - from) * (last ? 1 : applyCurve(curve, (now - t0) / ms)))
-      if (value !== this.volumes.get(p.deviceId)) {
+      const known = this.levels.get(p.deviceId)
+      if (!(known?.sure === true && known.confirmed === value)) {
         const notAfter = last ? (land ? Number.POSITIVE_INFINITY : now + VOLUME_STEP_MS) : end
         await this.setVolume(p.deviceId, value, signal, notAfter, p.instanceId)
       }
@@ -363,6 +391,45 @@ export class SpotifyPlayer {
   /** The level to leave a device at when a cue gives it up early: its own volume if known, else `cue`'s. */
   private levelFor(deviceId: string, cue: SpotifyCue): number {
     return this.own.get(deviceId) ?? cue.volumePercent
+  }
+
+  private level(deviceId: string): Level {
+    let l = this.levels.get(deviceId)
+    if (l === undefined) {
+      l = { confirmed: null, sent: null, sure: true, set: new Set() }
+      this.levels.set(deviceId, l)
+    }
+    return l
+  }
+
+  private noteSent(deviceId: string, value: number): void {
+    const l = this.level(deviceId)
+    l.sent = value
+    l.sure = false
+    l.set.add(value)
+  }
+
+  /** Spotify confirmed the level (an answered set, or the device list). */
+  private noteConfirmed(deviceId: string, value: number): void {
+    const l = this.level(deviceId)
+    l.confirmed = value
+    l.sure = true
+  }
+
+  /** A set failed: refused, it did not change the level; with no answer, it may have. */
+  private noteFailed(deviceId: string, err: unknown): void {
+    if (!ambiguous(err)) this.level(deviceId).sure = true
+  }
+
+  /**
+   * The device's level now, as far as known; while a set's answer is lost, the lower of what was
+   * confirmed and what was sent, so a fade-out (or a takeover's ramp) never starts by turning up.
+   */
+  private levelNow(deviceId: string): number | undefined {
+    const l = this.levels.get(deviceId)
+    if (l === undefined) return undefined
+    if (l.sure || l.sent === null) return l.confirmed ?? l.sent ?? undefined
+    return l.confirmed === null ? l.sent : Math.min(l.confirmed, l.sent)
   }
 
   /**
@@ -383,14 +450,51 @@ export class SpotifyPlayer {
     }
   }
 
-  /** Put a device's volume back (best effort, tried even during a Retry-After). */
-  private async restoreVolume(deviceId: string, value: number): Promise<void> {
-    this.sent.set(deviceId, value)
+  /**
+   * Put a device's volume back (tried even during a Retry-After). One that fails for a passing
+   * reason (a 429, a 5xx, no answer) is sent again once the Retry-After is over (else after
+   * RESTORE_RETRY_MS), a few times at most, unless a cue sets that device's volume meanwhile.
+   */
+  private async restoreVolume(deviceId: string, value: number, tries = 0): Promise<void> {
+    this.pendingRestores.delete(deviceId)
+    this.noteSent(deviceId, value)
     try {
       await this.command({ method: 'PUT', path: '/me/player/volume', query: { volume_percent: value, device_id: deviceId } }, null, true)
-      this.volumes.set(deviceId, value)
+      this.noteConfirmed(deviceId, value)
     } catch (err) {
-      this.deps.log.warn(`spotify: could not put the volume back to ${value}: ${(err as Error).message}`)
+      this.noteFailed(deviceId, err)
+      const passing = err instanceof Cancelled || ambiguous(err) || (err instanceof SpotifyError && err.code === 'rate-limited')
+      if (passing && tries + 1 < RESTORE_TRIES) {
+        this.pendingRestores.set(deviceId, { value, tries: tries + 1 })
+        if (!this.disposed) this.scheduleRestores() // quitting: shutdown tries it once more
+      }
+      this.deps.log.warn(`spotify: could not put the volume back to ${value}${passing ? ' (will try again)' : ''}: ${(err as Error).message}`)
+    }
+  }
+
+  private scheduleRestores(): void {
+    if (this.restoreRetryScheduled) return
+    this.restoreRetryScheduled = true
+    const wait = Math.max(this.rate.remaining(), RESTORE_RETRY_MS)
+    void this.deps.sleep(wait, this.quit.signal).then(() => {
+      this.restoreRetryScheduled = false
+      if (this.disposed || this.pendingRestores.size === 0) return
+      // In turn with the commands (never alongside a start on that device), without cancelling one.
+      this.chain = this.chain.then(() => this.retryRestores()).catch((err: unknown) => this.deps.log.warn(`spotify: ${err instanceof Error ? err.message : String(err)}`))
+    })
+  }
+
+  private async retryRestores(quitting = false): Promise<void> {
+    if (this.disposed && !quitting) return
+    if (this.rate.remaining() > 0 && !quitting) return this.scheduleRestores()
+    for (const [deviceId, r] of [...this.pendingRestores]) {
+      if (this.pendingRestores.get(deviceId) !== r) continue // superseded meanwhile
+      // Music of a cue plays there now: its levels apply, not this restore.
+      if (this.current?.deviceId === deviceId) {
+        this.pendingRestores.delete(deviceId)
+        continue
+      }
+      await this.restoreVolume(deviceId, r.value, r.tries)
     }
   }
 
@@ -412,10 +516,10 @@ export class SpotifyPlayer {
     this.deps.devices?.(devices)
     for (const d of devices) {
       if (d.id === null || !d.supportsVolume || d.volumePercent === null) continue
-      this.volumes.set(d.id, d.volumePercent)
-      // The device's own level: not one a cue plays at, not one this player set (a fade's last step,
-      // a restore that did not land), and never 0 (no one leaves a device silent on purpose).
-      if (this.current?.deviceId !== d.id && d.volumePercent > 0 && d.volumePercent !== this.sent.get(d.id)) this.own.set(d.id, d.volumePercent)
+      this.noteConfirmed(d.id, d.volumePercent)
+      // The device's own level: not one a cue plays at, not one this player ever set there (a fade's
+      // step, a restore that did not land), and never 0 (no one leaves a device silent on purpose).
+      if (this.current?.deviceId !== d.id && d.volumePercent > 0 && !this.level(d.id).set.has(d.volumePercent)) this.own.set(d.id, d.volumePercent)
     }
     let device: SpotifyDevice | undefined
     if (cue.deviceName === null) {
@@ -467,12 +571,8 @@ export class SpotifyPlayer {
       if (m !== null) await this.restoreVolume(m.deviceId, m.volume)
     }
     let played = false
-    /** What this start plays (or may play, when Spotify's answer to play was lost). */
+    /** This start's music, once its play goes out. */
     let p: Playing | null = null
-    /** Play failed in a way that may have started it: `p` is tracked as playing until a pause lands. */
-    let maybePlaying = false
-    /** A transfer whose answer was lost: what plays may have moved to this device. */
-    let movedMaybe: string | null = null
     const link = parseSpotifyLink(cue.playlist)
     try {
       if (link === null) {
@@ -492,6 +592,25 @@ export class SpotifyPlayer {
         return ok
       }
       let startSet = false
+      /** The old device got its level back already (right after the pause before the move). */
+      let oldRestored = false
+      /**
+       * `current` is what may be playing, and where: what played is on this device after a
+       * transfer, and also after one whose answer was lost (it may have moved; pauses go to
+       * wherever it plays). Only a transfer that surely went puts the old device's level back.
+       */
+      const follow = (sure: boolean) => {
+        if (prev === null || prev.deviceId === device.id) return
+        // What plays is on this device now (Spotify plays one thing): the old one gets its level back.
+        if (prev.supportsVolume && !oldRestored) {
+          const back = { deviceId: prev.deviceId, volume: this.levelFor(prev.deviceId, cue) }
+          if (sure) movedOff = back
+          else prev.restoreAlso = [...prev.restoreAlso.filter((r) => r.deviceId !== back.deviceId), back]
+        }
+        prev.deviceId = device.id
+        prev.supportsVolume = device.supportsVolume
+        prev.restoreTo = this.levelFor(device.id, cue)
+      }
       if (!device.isActive) {
         // A transfer keeps playback going: whatever plays now would be heard on this device at
         // its current volume until the cue's play. Turn it down to the start level first; if
@@ -501,23 +620,19 @@ export class SpotifyPlayer {
           await this.pauseBeforeMove(signal)
           // Paused: the old device gets its level back now, while it is still the active one (a
           // device that takes no volume once it is not active would be left at the fade's level).
-          if (prev !== null && prev.deviceId !== device.id && prev.supportsVolume) await this.restoreVolume(prev.deviceId, this.levelFor(prev.deviceId, cue))
+          if (prev !== null && prev.deviceId !== device.id && prev.supportsVolume) {
+            await this.restoreVolume(prev.deviceId, this.levelFor(prev.deviceId, cue))
+            oldRestored = true
+          }
         }
         try {
           await this.command({ method: 'PUT', path: '/me/player', body: { device_ids: [device.id], play: false } }, signal)
         } catch (err) {
-          // No answer: what played may be on this device now, at the level set for the start.
-          if (ambiguous(err)) movedMaybe = device.id
+          if (ambiguous(err)) follow(false)
           throw err
         }
       }
-      if (prev !== null && prev.deviceId !== device.id) {
-        // What plays is on this device now (Spotify plays one thing): the old one gets its level back.
-        if (prev.supportsVolume && startSet) movedOff = { deviceId: prev.deviceId, volume: this.levelFor(prev.deviceId, cue) }
-        prev.deviceId = device.id
-        prev.supportsVolume = device.supportsVolume
-        prev.restoreTo = this.levelFor(device.id, cue)
-      }
+      follow(true)
       const settings: ApiRequest[] = [
         { method: 'PUT', path: '/me/player/shuffle', query: { state: cue.shuffle, ...q } },
         { method: 'PUT', path: '/me/player/repeat', query: { state: 'context', ...q } },
@@ -525,7 +640,8 @@ export class SpotifyPlayer {
       // Before play, so shuffle is in effect for the first track; what is not taken is tried again after.
       const retry: ApiRequest[] = []
       for (const req of settings) if (!(await this.setting(req, signal))) retry.push(req)
-      const playing: Playing = { instanceId, cue, deviceId: device.id, deviceName: device.name, supportsVolume: device.supportsVolume, restoreTo: target }
+      const restoreAlso = (prev?.restoreAlso ?? []).filter((r) => r.deviceId !== device.id) // it replaces that music
+      const playing: Playing = { instanceId, cue, deviceId: device.id, deviceName: device.name, supportsVolume: device.supportsVolume, restoreTo: target, restoreAlso }
       p = playing
       if (device.supportsVolume && !keepVolume && !startSet && !(await setStart()) && fadeInMs > 0) {
         // Starting loud instead of fading in is worse than not starting: say so and do not start.
@@ -536,21 +652,20 @@ export class SpotifyPlayer {
         const state = await this.command<{ context?: { uri?: unknown } | null }>({ method: 'GET', path: '/me/player' }, signal)
         if (state?.context?.uri === link.uri) body = undefined // carry on where it was
       }
+      // From here this cue's music may play there (it replaces whatever played). A 5xx, a network
+      // error or no answer in time may still have started it, so it stays tracked: whatever ends
+      // the cue (or Panic) pauses it, and no volume is turned up under it. Only a definite refusal
+      // (4xx) means it did not start: what played before (if anything) is still what may play.
+      playing.restoreTo = this.levelFor(device.id, cue)
+      this.current = playing
       try {
         await this.command({ method: 'PUT', path: '/me/player/play', query: q, ...(body === undefined ? {} : { body }) }, signal)
       } catch (err) {
-        // A 5xx, a network error or no answer in time: Spotify may well have started it. Track it as
-        // playing, so whatever ends this cue (or Panic) pauses it, and turn no volume up under it.
-        // Only a definite refusal (4xx) means it did not start.
-        if (ambiguous(err)) {
-          maybePlaying = true
-          playing.restoreTo = this.levelFor(device.id, cue)
-          this.current = playing
-        }
+        if (!ambiguous(err)) this.current = prev
         throw err
       }
+      playing.restoreTo = target
       played = true
-      this.current = playing
       // The music has left the old device: put its level back now, not after the fade-in.
       await restoreMovedOff()
       for (const req of retry) {
@@ -565,7 +680,7 @@ export class SpotifyPlayer {
       }
       this.deps.log.info(`spotify: playing ${link.uri} on "${device.name}"${handover ? ' (took over)' : ''}`)
       const message = `Playing on “${device.name}”.`
-      const now = this.volumes.get(device.id)
+      const now = this.levelNow(device.id)
       if (device.supportsVolume && (fadeInMs > 0 || now !== target)) await this.ramp(playing, now ?? 0, target, fadeInMs, curve, signal, true)
       return { ok: true, message }
     } catch (err) {
@@ -582,17 +697,13 @@ export class SpotifyPlayer {
         // whose fade-out it cut short; or its own music when the answer to play was lost) must not
         // play on with no live cue to end it.
         const mine = this.current
-        if (mine !== null && (mine === prev || mine === p)) await this.pause(mine)
+        if (mine !== null && (mine === prev || mine === p) && (await this.pause(mine)) && mine.supportsVolume) touched.delete(mine.deviceId) // its pause put the level back
       } else {
         this.deps.log.info(`spotify: start cancelled: ${message}`)
       }
-      // Leave no device this start turned down at that volume, unless something may play there
-      // (what is tracked, or this start's music, whose pause puts the level back once it lands).
+      // Leave no device this start turned down at that volume, unless something may play there.
       if (!played) {
-        for (const d of touched) {
-          if (this.current?.deviceId === d || (maybePlaying && p?.deviceId === d) || (movedMaybe === d && this.current !== null)) continue
-          await this.restoreVolume(d, this.levelFor(d, cue))
-        }
+        for (const d of touched) if (this.current?.deviceId !== d) await this.restoreVolume(d, this.levelFor(d, cue))
       }
       return { ok: false, error: message }
     } finally {
@@ -604,7 +715,7 @@ export class SpotifyPlayer {
   private async fadeOut(instanceId: string, ms: number, curve: Curve, signal: AbortSignal): Promise<void> {
     const p = this.current
     if (p === null || p.instanceId !== instanceId) return
-    const done = await this.ramp(p, this.volumes.get(p.deviceId) ?? p.cue.volumePercent, 0, ms, curve, signal, false)
+    const done = await this.ramp(p, this.levelNow(p.deviceId) ?? p.cue.volumePercent, 0, ms, curve, signal, false)
     // Cut short: the newer command ends what plays (a stop, a panic) or adopts it (a start).
     if (!done) return
     await this.pause(p)
@@ -618,33 +729,23 @@ export class SpotifyPlayer {
   }
 
   /**
-   * Pause the device (tried even during a Retry-After), then put its volume back (`restoreTo`).
-   * Until Spotify confirms the pause, the music stays tracked as playing (`current`), so Panic,
-   * stop-all or quitting try again; and the volume is not put back, which would make a cue that
-   * has just faded out loud again.
+   * Pause (tried even during a Retry-After), then put its volume back (`restoreTo`, and any device
+   * it may have left). Until Spotify confirms the pause, the music stays tracked as playing
+   * (`current`), so Panic, Stop All (its `stop-all` when no cue is live) or quitting try again; and
+   * the volume is not put back, which would make a cue that has just faded out loud again.
    */
   private async pause(p: Playing): Promise<boolean> {
     let paused = true
     let restore = p.supportsVolume
     try {
-      await this.command({ method: 'PUT', path: '/me/player/pause', query: { device_id: p.deviceId } }, null, true)
+      // No device_id: Spotify plays one thing per account, so this pauses it wherever it plays now
+      // (it may have moved: a transfer whose answer was lost).
+      await this.command({ method: 'PUT', path: '/me/player/pause' }, null, true)
     } catch (err) {
       if (err instanceof SpotifyError && err.code === 'forbidden') {
         // Pausing what is already paused is refused with a 403: it is paused.
-      } else if (err instanceof SpotifyError && err.code === 'no-device') {
-        // Not playing there (the device has gone, or playback moved: a transfer whose answer was
-        // lost). Pause wherever playback is now; a 403 or 404 to that means nothing plays at all.
-        restore = false
-        try {
-          await this.command({ method: 'PUT', path: '/me/player/pause' }, null, true)
-        } catch (again) {
-          if (!(again instanceof SpotifyError && (again.code === 'forbidden' || again.code === 'no-device' || again.code === 'not-found'))) {
-            paused = false
-            const message = `Spotify did not pause: ${(again as Error).message}`
-            if (p.instanceId !== null) this.deps.report(p.instanceId, message, 'error')
-            this.deps.log.warn(`spotify: ${message}`)
-          }
-        }
+      } else if (err instanceof SpotifyError && (err.code === 'no-device' || err.code === 'not-found')) {
+        restore = false // no active device: nothing plays anywhere, nothing to turn back up
       } else {
         paused = false
         const message = `Spotify did not pause: ${(err as Error).message}`
@@ -659,6 +760,9 @@ export class SpotifyPlayer {
     }
     if (this.current === p) this.current = null
     if (restore) await this.restoreVolume(p.deviceId, p.restoreTo)
+    const also = p.restoreAlso
+    p.restoreAlso = []
+    for (const r of also) if (r.deviceId !== p.deviceId) await this.restoreVolume(r.deviceId, r.volume)
     return true
   }
 }

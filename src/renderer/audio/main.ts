@@ -73,6 +73,8 @@ window.addEventListener('pagehide', () => {
   player.dispose()
 })
 
+let trace: Promise<Array<{ at: number; now: Record<string, number> }>> | null = null
+
 if (testHooks) {
   // Present only when main runs with CUE_TEST_HOOKS=1 (passed as ?testHooks=1).
   Object.defineProperty(window, '__cueTest', {
@@ -94,17 +96,21 @@ if (testHooks) {
         }),
       // Every voice's level "now" (last 480 samples) every 5 ms, from before a GO: a test can then
       // find when a voice became audible without racing the status polls that tell it its id.
-      traceAll: (ms: number) =>
-        new Promise<Array<{ at: number; now: Record<string, number> }>>((resolve) => {
-          const out: Array<{ at: number; now: Record<string, number> }> = []
-          const end = performance.now() + Math.min(ms, 10_000)
+      // traceStart returns once the first sample is taken; traceResult resolves when `ms` is over.
+      traceStart: (ms: number) => {
+        const out: Array<{ at: number; now: Record<string, number> }> = []
+        const end = performance.now() + Math.min(ms, 10_000)
+        trace = new Promise((resolve) => {
           const tick = () => {
             out.push({ at: performance.timeOrigin + performance.now(), now: player.levels(480) })
             if (performance.now() < end) window.setTimeout(tick, 5)
             else resolve(out)
           }
           tick()
-        }),
+        })
+        return out.length
+      },
+      traceResult: () => trace ?? Promise.resolve([]),
       voices: () => {
         const at = performance.timeOrigin + performance.now()
         return player.voicesInfo().map((v) => ({ ...v, at }))

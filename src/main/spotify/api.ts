@@ -324,12 +324,17 @@ export class SpotifySession {
     const generation = this.generation
     let token = await this.accessToken()
     let refreshed = false
-    let retried = false
+    /** The 5xx that was tried again (the first try may still have taken effect). */
+    let first: SpotifyError | null = null
     for (;;) {
       const res = await this.send(req, token)
       if (res.status === 401 && !refreshed) {
+        // Disconnected (or signed in again) while this was in flight: it was the old sign-in's
+        // command, and must never be sent again under the new one.
+        if (generation !== this.generation) throw new SpotifyError('not-connected', 'Spotify was disconnected.')
         refreshed = true
         token = await this.accessToken(true)
+        if (generation !== this.generation) throw new SpotifyError('not-connected', 'Spotify was disconnected.')
         continue
       }
       let text: string
@@ -338,8 +343,8 @@ export class SpotifySession {
       } catch (err) {
         throw networkError(err)
       }
-      if (res.status >= 500 && !retried && retryable(req) && !signal?.aborted) {
-        retried = true
+      if (res.status >= 500 && first === null && retryable(req) && !signal?.aborted) {
+        first = errorForStatus(res.status, text, null)
         this.deps.log?.warn(`spotify: HTTP ${res.status} on ${req.method} ${req.path}; trying once more`)
         await (this.deps.sleep ?? timer)(SERVER_RETRY_MS, signal)
         // Disconnected (or another Client ID) meanwhile: never send the old token again.
@@ -356,6 +361,9 @@ export class SpotifySession {
       }
       const err = errorForStatus(res.status, text, retryAfterMs(res.headers.get('retry-after'), this.deps.now()))
       if (err.code === 'rate-limited') this.rate.block(err.retryAfterMs ?? 1_000)
+      // A command whose first try met a 5xx may have taken effect then: a refusal of the second try
+      // (a 429, a 403, ...) does not say it did not, so the answer stays the 5xx.
+      if (first !== null && req.method !== 'GET' && err.code !== 'server') throw first
       throw err
     }
   }

@@ -375,6 +375,9 @@ class CueEngine implements Engine {
 
   stopAll(): void {
     this.command((t) => {
+      // No Spotify cue is live, yet music may still play (a pause that failed): the controller
+      // pauses what it still tracks, and does nothing when nothing is (4.9). Live ones fade below.
+      if (this.liveSpotify.size === 0) this.spotifyOutbox.push({ kind: 'stop-all' })
       const ms = this.show.settings.panicFadeMs
       const all = this.snapshot()
       for (const a of all) a.suppressFollowers = true

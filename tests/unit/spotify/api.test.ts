@@ -249,3 +249,48 @@ describe('errors', () => {
     await expect(s.call({ method: 'PUT', path: '/me/player/pause' })).rejects.toMatchObject({ code: 'no-device' })
   })
 })
+
+describe('a request in flight across Disconnect and a new sign-in', () => {
+  it('a 401 to it does not refresh and resend it under the new sign-in', async () => {
+    const tokenBodies: string[] = []
+    const apiCalls: string[] = []
+    let s: SpotifySession | null = null
+    const answer = (status: number, body: unknown) => ({ status, headers: { get: () => null }, text: () => Promise.resolve(JSON.stringify(body)) })
+    const f: FetchLike = (url, init) => {
+      if (url.endsWith('/api/token')) {
+        tokenBodies.push(init.body ?? '')
+        return Promise.resolve(answer(200, { access_token: `at-${tokenBodies.length}`, expires_in: 3600, refresh_token: 'rt' }))
+      }
+      apiCalls.push(`${init.method} ${url} ${init.headers?.['Authorization'] ?? ''}`)
+      // While this request is out, the operator disconnects and signs in with another account.
+      s?.clear()
+      s?.restore('client-two', 'refresh-two')
+      return Promise.resolve(answer(401, { error: { status: 401, message: 'The access token expired' } }))
+    }
+    s = new SpotifySession({ fetch: f, urls: { accounts: 'http://127.0.0.1:1/accounts', api: 'http://127.0.0.1:1/v1' }, now: () => now, onRefreshToken: () => undefined })
+    s.restore('client-one', 'refresh-one')
+    const err = (await s.call({ method: 'PUT', path: '/me/player/play', query: { device_id: 'dev-laptop' } }).catch((e: unknown) => e)) as SpotifyError
+    expect(err).toBeInstanceOf(SpotifyError)
+    expect(err.code).toBe('not-connected')
+    expect(apiCalls).toHaveLength(1) // never sent again
+    expect(tokenBodies.some((b) => b.includes('refresh-two'))).toBe(false) // the new sign-in was not touched
+  })
+})
+
+describe('a command tried again after a 5xx', () => {
+  it('stays a 5xx when the second try is refused: the first may have taken effect', async () => {
+    let n = 0
+    const answer = (status: number, body: unknown, headers: Record<string, string> = {}) => ({ status, headers: { get: (k: string) => headers[k.toLowerCase()] ?? null }, text: () => Promise.resolve(JSON.stringify(body)) })
+    const f: FetchLike = (url) => {
+      if (url.endsWith('/api/token')) return Promise.resolve(answer(200, { access_token: 'at', expires_in: 3600, refresh_token: 'rt' }))
+      n++
+      return Promise.resolve(n === 1 ? answer(503, { error: { status: 503, message: 'Service unavailable' } }) : answer(429, { error: { status: 429, message: 'API rate limit exceeded' } }, { 'retry-after': '8' }))
+    }
+    const s = new SpotifySession({ fetch: f, urls: { accounts: 'http://127.0.0.1:1/accounts', api: 'http://127.0.0.1:1/v1' }, now: () => now, onRefreshToken: () => undefined, sleep: () => Promise.resolve() })
+    s.restore('client', 'refresh')
+    const err = (await s.call({ method: 'PUT', path: '/me/player', body: { device_ids: ['dev-speaker'], play: false } }).catch((e: unknown) => e)) as SpotifyError
+    expect(n).toBe(2)
+    expect(err.code).toBe('server')
+    expect(s.rate.remaining()).toBeGreaterThan(7_000) // the 429 still holds every request off
+  })
+})
