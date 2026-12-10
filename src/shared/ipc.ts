@@ -7,6 +7,7 @@ import { MediaEventSchema } from './engine'
 import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
 import type { ShowProblem } from './problems'
 import type { ScriptLoadResult } from './script'
+import type { PlaylistTrack } from './playlist'
 import { MediaKindSchema, MIDI_CHANNEL_MAX, MIDI_CHANNEL_MIN, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
 
 export * from './ipcChannels'
@@ -36,6 +37,18 @@ export type ShowChangeCause = 'replace' | 'new' | 'open' | 'save' | 'saveAs' | '
  * media in the loaded show, or its path cannot be resolved (an untitled show with a relative path).
  */
 export type ReprobeResult = { ok: true; ref: MediaRef; error: string | null } | { ok: false; error: string }
+
+/**
+ * `playlist.list`: the audio files of a playlist cue's folder (main reads the loaded show's folder;
+ * never a path from a renderer). `tracks` are file names in name order; `truncated` when the folder
+ * had more than MAX_PLAYLIST_TRACKS. `folder` is the stored folder path the answer is for.
+ */
+export type PlaylistListResult =
+  | { ok: true; folder: string; tracks: string[]; truncated: boolean }
+  | { ok: false; folder: string | null; error: string }
+
+/** `playlist.pick`: the folder the operator chose (absolute; the control window stores it like a media path), or null when cancelled. */
+export type PlaylistPickResult = { path: string } | null
 
 export type ReplaceResult = { ok: true } | { ok: false; error: string }
 export type OpenResult = { ok: true; state: ShowState } | { ok: false; canceled: true } | { ok: false; canceled: false; error: string }
@@ -172,6 +185,8 @@ export const invokeRequestSchemas = {
   'transport.setPlayhead': z.object({ cueId: z.string().min(1).nullable() }),
   'transport.release': instanceIdPayload.extend({ manualFade: z.boolean().optional() }),
   'transport.stop': instanceIdPayload,
+  /** Playlist: crossfade to the next track now (ignored for other cues and while fading out). */
+  'transport.skip': instanceIdPayload,
   'transport.stopAll': none,
   'transport.panic': none,
   'transport.setLightMaster': z.object({ level: z.number().min(0).max(1) }),
@@ -208,6 +223,10 @@ export const invokeRequestSchemas = {
    * the show's output. `off`: the note's off (velocity 0); refused for other kinds.
    */
   'midi.test': z.object({ message: MidiMessageExactSchema, outputName: z.string().min(1).max(512).nullable(), off: z.boolean().default(false) }),
+  /** Shows a folder dialog for a playlist cue. The path comes from the dialog, never from a renderer. */
+  'playlist.pick': none,
+  /** Lists the audio files of a playlist cue's folder. The folder is taken from the loaded show. */
+  'playlist.list': z.object({ cueId: z.string().min(1).max(200) }),
 } as const satisfies Record<InvokeChannel, z.ZodType>
 
 export interface InvokeResults {
@@ -226,6 +245,7 @@ export interface InvokeResults {
   'transport.setPlayhead': void
   'transport.release': void
   'transport.stop': void
+  'transport.skip': void
   'transport.stopAll': void
   'transport.panic': void
   'transport.setLightMaster': void
@@ -247,6 +267,8 @@ export interface InvokeResults {
   'midi.status': MidiStatus
   'midi.refresh': MidiStatus
   'midi.test': MidiTestResult
+  'playlist.pick': PlaylistPickResult
+  'playlist.list': PlaylistListResult
 }
 
 /** Cues of the loaded show whose media file cannot be read (missing, unreadable, or unresolvable). */
@@ -403,11 +425,12 @@ export interface BleDeviceList {
 
 /**
  * What the audio and output windows receive. Identical to the engine's MediaCommand except that
- * `play` carries the `cue-media://` URL for the cue's file (null when the file cannot be served).
+ * `play` carries the `cue-media://` URL for the cue's file (null when the file cannot be served),
+ * and a playlist's `play` carries its tracks in name order (each with its URL; `url` is null).
  */
 export type RendererMediaCommand =
   | Exclude<MediaCommand, { kind: 'play' | 'preload' }>
-  | (Extract<MediaCommand, { kind: 'play' }> & { url: string | null })
+  | (Extract<MediaCommand, { kind: 'play' }> & { url: string | null; tracks?: PlaylistTrack[] })
   | (Extract<MediaCommand, { kind: 'preload' }> & { items: PreloadItem[] })
 
 /**

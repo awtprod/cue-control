@@ -2,7 +2,7 @@
 // (GO, the standby step spelled out, fade all, panic, light master, blackout).
 
 import { useMemo } from 'react'
-import { isMediaCue, type Cue } from '../../../shared/schema'
+import { cuePath, type Cue } from '../../../shared/schema'
 import { cueLabel, triggerShort, TYPE_LABEL } from '../model/describe'
 import { basename, formatPercent } from '../model/format'
 import { firstEnabledStepIndex, goPlan, nextGoReleaseLabels } from '../model/steps'
@@ -123,7 +123,7 @@ export function TransportBar() {
   const plan = useMemo(() => goPlan(show, playhead, releaseLabels), [show, playhead, releaseLabels])
   const step = plan.target
   const missingMedia = useUi((u) => u.missingMedia)
-  const missingInStep = (step?.cues ?? []).filter((q) => q.enabled && isMediaCue(q) && Object.hasOwn(missingMedia, q.id))
+  const missingInStep = (step?.cues ?? []).filter((q) => q.enabled && cuePath(q) !== null && Object.hasOwn(missingMedia, q.id))
   const scene = show.scenes.find((s) => s.id === playhead?.sceneId)
   const sceneName = scene?.name ?? ''
   const lead = step?.cues[0]

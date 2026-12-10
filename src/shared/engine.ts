@@ -1,7 +1,7 @@
 // Engine-facing types shared with renderers (DESIGN.md section 5).
 
 import { z } from 'zod'
-import type { AudioCue, Cue, Curve, VideoCue } from './schema'
+import type { AudioCue, Cue, Curve, PlaylistCue, VideoCue } from './schema'
 
 /** Engine -> media players. Fades are declarative; the renderer executes them. */
 export type MediaCommand =
@@ -9,7 +9,7 @@ export type MediaCommand =
   | {
       kind: 'play'
       instanceId: string
-      cue: AudioCue | VideoCue
+      cue: AudioCue | VideoCue | PlaylistCue
       fadeInMs: number
       fadeInCurve: Curve
       /**
@@ -30,6 +30,8 @@ export type MediaCommand =
   | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve }
   /** Cut now. */
   | { kind: 'stop'; instanceId: string }
+  /** Playlist only: crossfade to the next track now. The player ignores it once the cue is fading out. */
+  | { kind: 'skip'; instanceId: string }
   | { kind: 'stop-all' }
 
 /**
@@ -65,10 +67,25 @@ export const MediaEventSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('error'), instanceId: z.string(), message: z.string().max(2_000) }),
   /** The instance keeps playing, but not as cued (e.g. a video whose sound has no working output). */
   z.object({ kind: z.literal('warning'), instanceId: z.string(), message: z.string().max(2_000) }),
+  /** Playlist: a track started (0-based `index` in this GO's play order of `count` tracks; `name` is its file name). */
+  z.object({
+    kind: z.literal('track'),
+    instanceId: z.string(),
+    index: z.number().int().nonnegative().max(1_000_000),
+    count: z.number().int().nonnegative().max(1_000_000),
+    name: z.string().max(1_000),
+  }),
 ])
 export type MediaEvent = z.infer<typeof MediaEventSchema>
 
 export type InstanceState = 'prewait' | 'fading-in' | 'running' | 'fading-out'
+
+/** Playlist: the track playing now. `number` counts from 1 in this GO's play order. */
+export interface TrackInfo {
+  name: string
+  number: number
+  count: number
+}
 
 export interface InstanceStatus {
   instanceId: string
@@ -87,6 +104,8 @@ export interface InstanceStatus {
   /** In prewait: time until the cue starts. Afterwards: time until it is done, null if unknown. */
   remainingMs: number | null
   error: string | null
+  /** Playlist only: the track playing now (null until the player reports one). Absent for other cues. */
+  track?: TrackInfo | null
 }
 
 export interface EngineError {

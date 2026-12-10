@@ -3,6 +3,7 @@
 // light: release replaced, fades 2000/2000 s-curve, duration null.
 // midi: release replaced, fades 0/0 (MIDI has no fades), a note on channel 1 (note 0 on channel 1
 // is avoided: some lighting software reads it as "toggle many buttons"), off at end, show's output.
+// playlist: release next-go, fade in 0, fade out 3000 ms s-curve, shuffle, loop, 3 s crossfade.
 
 import { newId } from './ids'
 import {
@@ -12,6 +13,7 @@ import {
   type DmxOutput,
   type LightCue,
   type MidiCue,
+  type PlaylistCue,
   type Scene,
   type Show,
   type ShowSettings,
@@ -165,5 +167,28 @@ export function createMidiCue(overrides: Partial<Omit<MidiCue, 'type'>> = {}): M
     outputName: null,
     ...overrides,
     type: 'midi',
+  }
+}
+
+export function createPlaylistCue(overrides: Partial<Omit<PlaylistCue, 'type'>> = {}): PlaylistCue {
+  return {
+    id: newId(),
+    number: '',
+    name: 'Playlist',
+    notes: '',
+    color: null,
+    enabled: true,
+    start: { trigger: 'go' },
+    timing: timing({ fadeOutMs: 3_000, fadeOutCurve: 's-curve' }),
+    release: { on: 'next-go' },
+    script: null,
+    folder: null,
+    order: 'shuffle',
+    loop: true,
+    crossfadeMs: 3_000,
+    volumeDb: 0,
+    outputDeviceId: null,
+    ...overrides,
+    type: 'playlist',
   }
 }

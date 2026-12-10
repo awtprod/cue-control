@@ -14,7 +14,8 @@
 
 import type { MediaCommand, MediaEvent } from '../../shared/engine'
 import type { MediaProbeRequest, PreloadItem, RendererMediaCommand, SendRequest } from '../../shared/ipc'
-import { isMediaCue, type AudioCue, type Cue, type MediaKind, type MediaRef, type Show, type VideoCue, type VideoOutput } from '../../shared/schema'
+import type { PlaylistTrack } from '../../shared/playlist'
+import { isMediaCue, type AudioCue, type Cue, type MediaKind, type MediaRef, type PlaylistCue, type Show, type VideoCue, type VideoOutput } from '../../shared/schema'
 import type { Logger } from '../context'
 import { placeOutput, samePlacement, type DisplayGeometry, type Placement } from './placement'
 import { ProbeQueue, type ProbeResult } from './probeQueue'
@@ -73,6 +74,11 @@ export interface RouterDeps {
   displays(): DisplayGeometry[]
   show(): Show
   urlFor(ref: MediaRef): string | null
+  /**
+   * The tracks of a playlist cue's folder, each with its cue-media:// URL (main lists the folder
+   * and allows exactly those files). Never rejects.
+   */
+  playlistTracks?(folder: string): Promise<{ ok: true; tracks: PlaylistTrack[] } | { ok: false; error: string }>
   emit(event: MediaEvent): void
   log: Logger
   clock: Clock
@@ -125,6 +131,8 @@ export class MediaRouter {
   /** Commands that arrived before the windows were opened (start()), replayed in order. */
   private early: Array<{ cmd: MediaCommand; at: number }> = []
   private readonly warnedMissing = new Map<string, number | null>()
+  /** Playlists whose folder is being listed before their `play` goes out (instanceId -> window key). */
+  private readonly listing = new Map<string, string>()
 
   constructor(private readonly deps: RouterDeps) {
     this.probeQueue = new ProbeQueue(deps.clock, deps.log)
@@ -199,7 +207,13 @@ export class MediaRouter {
         this.play(cmd)
         return
       case 'fade-out':
-      case 'stop': {
+      case 'stop':
+      case 'skip': {
+        if (this.listing.has(cmd.instanceId)) {
+          // Nothing is playing yet: its play is dropped when the listing comes back. A skip is moot.
+          if (cmd.kind !== 'skip') this.dropListing(cmd.instanceId)
+          return
+        }
         const key = this.live.get(cmd.instanceId)
         const e = key === undefined ? undefined : this.entries.get(key)
         if (e) this.deliver(e, cmd)
@@ -207,6 +221,7 @@ export class MediaRouter {
       }
       case 'stop-all':
         this.live.clear()
+        this.listing.clear()
         for (const e of this.entries.values()) {
           e.live.clear()
           // Anything still queued belongs to instances the engine just dropped.
@@ -280,6 +295,10 @@ export class MediaRouter {
 
   private play(cmd: Extract<MediaCommand, { kind: 'play' }>): void {
     const { cue, instanceId } = cmd
+    if (cue.type === 'playlist') {
+      this.playPlaylist(cmd, cue)
+      return
+    }
     const key = cue.type === 'audio' ? AUDIO_KEY : outputKey(cue.outputId)
     const e = this.entries.get(key)
     if (!e || e.removed) {
@@ -300,9 +319,61 @@ export class MediaRouter {
     this.deliver(e, { ...cmd, cue: this.effectiveCue(cue), url })
   }
 
-  /** Audio cues carry the device actually to use: the cue's own, else the show's, else null (system default). */
-  private effectiveCue(cue: AudioCue | VideoCue): AudioCue | VideoCue {
-    if (cue.type !== 'audio' || cue.outputDeviceId !== null) return cue
+  /**
+   * A playlist: list its folder first (main allows exactly the files it finds), then send the play
+   * with the tracks to the audio window. The instance counts as routed meanwhile, so a fade-out or
+   * stop cancels it and a window that dies fails it. The wait is not added to its `lateByMs`: a
+   * playlist never seeks, and its fade-in always runs in full from silence (DESIGN.md 4.8).
+   */
+  private playPlaylist(cmd: Extract<MediaCommand, { kind: 'play' }>, cue: PlaylistCue): void {
+    const { instanceId } = cmd
+    const e = this.entries.get(AUDIO_KEY)
+    if (!e || e.removed) {
+      this.failLater(instanceId, 'The audio window is not available')
+      return
+    }
+    if (cue.folder === null) {
+      this.failLater(instanceId, 'No folder chosen')
+      return
+    }
+    if (this.deps.playlistTracks === undefined) {
+      this.failLater(instanceId, 'Playlists cannot be played here')
+      return
+    }
+    this.live.set(instanceId, AUDIO_KEY)
+    e.live.add(instanceId)
+    this.listing.set(instanceId, AUDIO_KEY)
+    void this.deps.playlistTracks(cue.folder).then(
+      (r) => this.listed(cmd, cue, r),
+      (err: unknown) => this.listed(cmd, cue, { ok: false, error: err instanceof Error ? err.message : String(err) }),
+    )
+  }
+
+  private listed(cmd: Extract<MediaCommand, { kind: 'play' }>, cue: PlaylistCue, r: { ok: true; tracks: PlaylistTrack[] } | { ok: false; error: string }): void {
+    const { instanceId } = cmd
+    // Stopped, faded, failed with its window or swept by stop-all while the folder was read.
+    if (this.disposed || !this.listing.delete(instanceId) || this.live.get(instanceId) !== AUDIO_KEY) return
+    const e = this.entries.get(AUDIO_KEY)
+    if (!e || e.removed || !e.live.has(instanceId)) return
+    if (!r.ok || r.tracks.length === 0) {
+      this.failInstance(e, instanceId, !r.ok ? `Playlist folder: ${r.error}` : `The playlist folder has no audio files: ${cue.folder ?? ''}`)
+      return
+    }
+    this.deliver(e, { ...cmd, cue: this.effectiveCue(cue), url: null, tracks: r.tracks })
+  }
+
+  /** A playlist still being listed is stopped: nothing played, so it is simply over. */
+  private dropListing(instanceId: string): void {
+    const key = this.listing.get(instanceId)
+    this.listing.delete(instanceId)
+    this.live.delete(instanceId)
+    if (key !== undefined) this.entries.get(key)?.live.delete(instanceId)
+    this.emitLater({ kind: 'stopped', instanceId })
+  }
+
+  /** Audio cues and playlists carry the device actually to use: the cue's own, else the show's, else null (system default). */
+  private effectiveCue<C extends AudioCue | VideoCue | PlaylistCue>(cue: C): C {
+    if (cue.type === 'video' || cue.outputDeviceId !== null) return cue
     return { ...cue, outputDeviceId: this.deps.show().settings.audioOutputDeviceId }
   }
 
@@ -553,6 +624,7 @@ export class MediaRouter {
   private failInstance(e: Entry, instanceId: string, message: string): void {
     e.live.delete(instanceId)
     this.live.delete(instanceId)
+    this.listing.delete(instanceId)
     this.failLater(instanceId, message)
   }
 

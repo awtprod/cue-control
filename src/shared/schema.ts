@@ -184,7 +184,31 @@ export const MidiCueSchema = z.object({
 })
 export type MidiCue = z.infer<typeof MidiCueSchema>
 
-export const CueSchema = z.discriminatedUnion('type', [AudioCueSchema, VideoCueSchema, LightCueSchema, MidiCueSchema])
+export const MAX_CROSSFADE_MS = 60_000
+
+/**
+ * Pre-show / walk-in music (DESIGN.md 3): every audio file in one folder, one after another,
+ * crossfading between tracks, looping the folder until released. The cue's own timing envelope
+ * (pre-wait, fades, duration, release) applies to the playlist as a whole.
+ */
+export const PlaylistCueSchema = z.object({
+  ...cueBaseShape,
+  type: z.literal('playlist'),
+  /** The folder, stored like MediaRef.path (relative to the show file when inside its folder). null = none chosen. */
+  folder: z.string().min(1).nullable().default(null),
+  /** 'shuffle': a new order every GO, no track twice until all have played. 'name': file name order. */
+  order: z.enum(['shuffle', 'name']).default('shuffle'),
+  /** Start over when the last track ends. Off: the cue ends after the last track. */
+  loop: z.boolean().default(true),
+  /** Overlap between one track and the next. 0 = back to back. */
+  crossfadeMs: clamped(0, MAX_CROSSFADE_MS).default(3_000),
+  volumeDb: clamped(VOLUME_DB_MIN, VOLUME_DB_MAX).default(0),
+  outputDeviceId: z.string().nullable().default(null),
+})
+export type PlaylistCue = z.infer<typeof PlaylistCueSchema>
+export type PlaylistOrder = PlaylistCue['order']
+
+export const CueSchema = z.discriminatedUnion('type', [AudioCueSchema, VideoCueSchema, LightCueSchema, MidiCueSchema, PlaylistCueSchema])
 export type Cue = z.infer<typeof CueSchema>
 export type CueType = Cue['type']
 /** Fields every cue has, whatever its type. */
@@ -195,6 +219,28 @@ export type MediaCue = AudioCue | VideoCue
 /** True for the cue types that play a media file (audio and video). */
 export function isMediaCue<C extends Cue>(cue: C): cue is Extract<C, MediaCue> {
   return cue.type === 'audio' || cue.type === 'video'
+}
+
+/** Cues the hidden audio window plays: audio files and playlists. They share the audio replacement slot (4.5). */
+export function isAudioLike<C extends Cue>(cue: C): cue is Extract<C, AudioCue | PlaylistCue> {
+  return cue.type === 'audio' || cue.type === 'playlist'
+}
+
+/**
+ * The stored path a cue refers to on disk (a media file, a playlist folder), or null. Every place
+ * that resolves, checks, trusts or re-points a cue's path goes through this and withCuePath.
+ */
+export function cuePath(cue: Cue): string | null {
+  if (isMediaCue(cue)) return cue.media?.path ?? null
+  if (cue.type === 'playlist') return cue.folder
+  return null
+}
+
+/** The cue with its stored path replaced (same object when it has none). */
+export function withCuePath<C extends Cue>(cue: C, path: string): C {
+  if (isMediaCue(cue)) return cue.media === null ? cue : { ...cue, media: { ...cue.media, path } }
+  if (cue.type === 'playlist') return cue.folder === null ? cue : { ...cue, folder: path }
+  return cue
 }
 
 export const SceneSchema = z.object({

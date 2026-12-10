@@ -97,6 +97,7 @@ if (testHooks) {
         return player.voicesInfo().map((v) => ({ ...v, at }))
       },
       contexts: () => player.contextsInfo(),
+      playlists: () => player.playlistsInfo(),
       buffered: () => player.bufferedUrls(),
       bufferedBytes: () => player.bufferedBytes(),
       events: () => events.slice(),

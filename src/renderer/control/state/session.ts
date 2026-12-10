@@ -14,7 +14,7 @@
 
 import type { ReplaceResult, ShowChangeCause, ShowState } from '../../../shared/ipc'
 import { findProblems, type ProblemContext, type ShowProblem } from '../../../shared/problems'
-import { isMediaCue, type Show } from '../../../shared/schema'
+import { cuePath, type Show } from '../../../shared/schema'
 import { remapMediaPaths } from '../model/edits'
 import { canRedo, canUndo, commit, createHistory, mapHistory, redo, undo, type History } from '../model/history'
 import { createStore, type Store } from './store'
@@ -108,7 +108,9 @@ export class ShowSession {
   }
 
   /** The problems check learns something beyond the show (MIDI ports came or went): check again. */
-  setProblemContext(context: ProblemContext): void {
+  /** What findProblems may know beyond the show. Merged: each source updates only its own fields. */
+  setProblemContext(update: ProblemContext): void {
+    const context = { ...this.problemContext, ...update }
     if (JSON.stringify(context) === JSON.stringify(this.problemContext)) return
     this.problemContext = context
     const s = this.store.get()
@@ -294,7 +296,12 @@ export class ShowSession {
     const collect = (h: History<Show>) => {
       const paths = new Set<string>()
       for (const v of [...h.past, h.present, ...h.future]) {
-        for (const sc of v.scenes) for (const c of sc.cues) if (isMediaCue(c) && c.media) paths.add(c.media.path)
+        for (const sc of v.scenes) {
+          for (const c of sc.cues) {
+            const p = cuePath(c)
+            if (p !== null) paths.add(p)
+          }
+        }
         if (v.script !== null) paths.add(v.script.path)
       }
       return paths

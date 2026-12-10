@@ -155,7 +155,17 @@ interface MidiCue extends CueBase {
   outputName: string | null         // output port name. null = settings.midiOutputName. default null
 }
 
-type Cue = AudioCue | VideoCue | LightCue | MidiCue
+interface PlaylistCue extends CueBase {  // pre-show / walk-in music (4.8)
+  type: 'playlist'
+  folder: string | null             // stored like MediaRef.path. null = none chosen (default)
+  order: 'shuffle' | 'name'         // default 'shuffle'
+  loop: boolean                     // default true: plays the folder over and over until released
+  crossfadeMs: number               // between tracks, 0..60000. 0 = back to back. default 3000
+  volumeDb: number                  // -60..+12. default 0
+  outputDeviceId: string | null     // null = show default
+}
+
+type Cue = AudioCue | VideoCue | LightCue | MidiCue | PlaylistCue
 
 interface VideoOutput { id: string; name: string; displayId: number | null; fullscreen: boolean }
 // displayId: null = the primary display; set = that display. fullscreen: true = frameless
@@ -370,6 +380,9 @@ reached, not from 1.
   `holdLastFrame` video ignores the player's `ended` event.
 - An audio or video cue with `media: null` fails when it starts ("No media file"), like a media
   error: it finishes at once and its followers chain.
+- A playlist (4.8) has no natural end while it loops; it lives until released (or its
+  `durationMs`). One that does not loop ends on the player's `ended` after its last track, and a
+  playlist with `folder: null` fails when it starts ("No folder chosen").
 
 ### 4.4 Release
 
@@ -401,7 +414,7 @@ the natural end or the release.
 A crossfade between two looks, or two full-screen videos, must not dip through black. So when
 cue B starts and replaces cue A:
 
-- **Slots.** Audio: one slot for all audio cues with `release: replaced`. Video: one slot per
+- **Slots.** Audio: one slot for all audio and playlist cues with `release: replaced`. Video: one slot per
   `outputId + layer`. Light: per fixture. MIDI: one slot per output port + channel, whatever the
   message (4.7).
 - **Light: per-fixture takeover with a floor (tracking).** When light cue C starts, for each
@@ -574,6 +587,46 @@ main can have it turn the last notes off before the app exits. The cost: with `C
   away (`pagehide`). Closing a running show asks first and stops it (6), which
   turns its cue notes off through the engine.
 
+### 4.8 Playlist cues
+
+A playlist plays every audio file directly in one folder (`.mp3 .wav .wave .m4a .aac .ogg .oga
+.opus .flac .aif .aiff`; hidden files skipped, subfolders not read, at most 2000 tracks), one
+after another, in file name order (natural, numbers by value) or shuffled. Shuffle draws a new
+order on every GO, plays every track once before any repeats, and on a loop never plays the same
+track twice in a row (a track that failed to open does not count as played).
+
+- **Listing.** Main reads the folder (`src/main/media/playlist.ts`, bounded at 8 s) when the cue
+  starts, after the engine's `play`, and sends the audio window the tracks as `cue-media://` URLs.
+  A folder that cannot be read, or holds no audio files, fails the instance like a media error.
+- **Links.** A symbolic link in the folder is a track only when its real target is a regular file
+  with an audio extension inside the folder's own real path. When a track is requested,
+  `cue-media://` looks at the entry again (`lstat`): a plain regular file is served as it is (no
+  realpath, which fails on some Windows virtual volumes), and a link is resolved and held to the
+  same rule, so a file replaced by a link after listing is refused. This is a check before the
+  open, not a lock: a file swapped in the instant between the check and the read is not caught.
+- **Envelope.** The cue's fade-in, fade-out, duration and release act on the playlist as a whole
+  (the voice's envelope gain). A playlist never seeks: its first track starts at 0:00 and the
+  fade-in always runs in full from silence, however long listing the folder or opening the first
+  file took (neither counts in `lateByMs`). The engine's own clock still runs from the cue's start,
+  so its level and a `durationMs` deadline are ahead of what is heard by that time.
+- **Crossfades.** Each track has its own crossfade gain under the envelope: the incoming track
+  rises `ease-out` and the outgoing one falls `ease-in`, both over the same time:
+  `min(crossfadeMs, what is left of the outgoing track, half the incoming track)`, measured when
+  the incoming track really starts (a next file that was slow to open shortens the crossfade
+  rather than letting the outgoing track run out under it). The change is planned at
+  `crossfadeMs` (capped at half the outgoing track) before the end. With `crossfadeMs: 0` the next
+  track starts 40 ms before the current one ends and ramps up over 8 ms while the current one ramps
+  down over that 40 ms overlap; a skip with no crossfade ramps both over 8 ms. Only the next track
+  is opened ahead of time.
+- **Skip** (`transport.skip`, the active panel's Skip): crossfade to the next track now. Ignored
+  in `prewait`, while fading out, and before the first track has started. On the last track of a
+  playlist that does not loop it fades the playlist out (`max(750 ms, crossfadeMs)`) and ends it;
+  from then on it counts as fading out, so a second Skip is ignored.
+- A track that cannot be played is skipped with a `warning`; when every track fails in a row the
+  instance fails.
+- Problems (before the show): no folder chosen, a folder that cannot be read, a folder with no
+  audio files. Folders are trusted, checked and re-pointed on Save As like media paths.
+
 ## 5. Ports between engine and the rest of main
 
 ```ts
@@ -585,6 +638,7 @@ interface Engine {
   setPlayhead(cueId: string | null): void
   release(instanceId: string): void
   stop(instanceId: string): void
+  skip(instanceId: string): void                  // playlist: crossfade to the next track (4.8)
   stopAll(): void
   panic(): void
   setLightMaster(level: number): void
@@ -603,12 +657,13 @@ interface Engine {
 // engine -> media players. fades are declarative, executed by the renderer
 type MediaCommand =
   | { kind: 'preload'; cueIds: string[] }                                   // warm the standby step
-  | { kind: 'play'; instanceId: string; cue: AudioCue | VideoCue; fadeInMs: number; fadeInCurve: Curve
+  | { kind: 'play'; instanceId: string; cue: AudioCue | VideoCue | PlaylistCue; fadeInMs: number; fadeInCurve: Curve
       lateByMs: number      // >= 0: how far into the cue the engine already is when it issues this.
                             // Over 50 ms, the player seeks forward and shortens the fade-in by it.
       replaces: string[] }  // layer-0 video: instances this cue takes over (handoff, 4.5). else []
   | { kind: 'fade-out'; instanceId: string; fadeOutMs: number; curve: Curve } // then stop and report 'stopped'
   | { kind: 'stop'; instanceId: string }                                    // cut now
+  | { kind: 'skip'; instanceId: string }                                    // playlist: next track now (4.8)
   | { kind: 'stop-all' }
 
 // engine -> MIDI output (4.7), in order. bytes: one complete channel voice message
@@ -623,6 +678,7 @@ type MediaEvent =
   | { kind: 'stopped'; instanceId: string }     // after a fade-out or stop
   | { kind: 'error'; instanceId: string; message: string }
   | { kind: 'warning'; instanceId: string; message: string }  // still playing, not as cued (e.g. a video with no working sound output)
+  | { kind: 'track'; instanceId: string; index: number; count: number; name: string }  // playlist: this track is now playing (index 0-based in this pass)
 
 interface EngineStatus {
   playhead: { sceneId: string; cueId: string | null } | null   // cueId null = parked at end of scene
@@ -630,6 +686,7 @@ interface EngineStatus {
     instanceId: string; cueId: string; sceneId: string; type: Cue['type']; name: string
     state: 'prewait' | 'fading-in' | 'running' | 'fading-out'
     level: number; elapsedMs: number; remainingMs: number | null; error: string | null
+    track?: { name: string; number: number; count: number } | null   // playlists: the track playing (number 1-based)
   }>
   lightMaster: number
   blackout: boolean
@@ -668,6 +725,9 @@ One typed contract in `src/shared/ipc.ts`, exposed to renderers through the prel
   `{ ok: true, path, name, content } | { ok: false, path, name, error }`, `content` being
   `{ format: 'pdf', bytes } | { format: 'image', mime, bytes } | { format: 'text', text } |
   { format: 'word', html, warnings }` (3.4).
+  `playlist.pick` (native folder dialog; `{ path } | null`) and `playlist.list({ cueId })` (the
+  audio files in that cue's folder, the folder taken from main's show, never from the renderer:
+  `{ ok: true, folder, tracks: string[], truncated } | { ok: false, folder, error }`), 4.8.
 - main -> control (events): `show.changed` (the show state plus `cause`: `replace` | `new` |
   `open` | `save` | `saveAs` | `launch`), `show.dirty`, `show.flushRequest` (see closing below),
   `engine.status`, `lighting.frame`
@@ -755,7 +815,8 @@ windows (`senderFrame === sender.mainFrame`); subframes and destroyed frames are
   opened or created before this save could run".
 - One instance only: a second launch exits and focuses the running control window.
 - `media.command` to renderers is the engine's `MediaCommand` except that `play` also carries
-  `url: string | null` (the `cue-media://` URL of the file).
+  `url: string | null` (the `cue-media://` URL of the file), and for a playlist `url: null` with
+  `tracks: { name, url }[]` (4.8).
   `preload` also carries `items: { cueId, cue, url }[]`, the standby cues of the receiving window
   resolved by main (a renderer cannot map cue ids to files).
 - main -> audio window: `media.probe { requestId, url, kind }`, answered with `media.probeResult
@@ -825,7 +886,10 @@ Media reaches renderers through a custom `cue-media://` protocol that serves onl
 by the loaded show (looked up by an opaque token, never by a path taken from the URL), with HTTP
 range support so video can seek. URLs look like `cue-media://media/<token>`; the token is an HMAC
 of the absolute path with a per-run secret. Files of still-live instances stay allowed after an
-edit removes their cue, so a playing video can keep seeking. Only files whose extension is a known
+edit removes their cue, so a playing video can keep seeking. A playlist cue's folder (of the
+loaded show or a live instance) allows the audio files directly in it, registered when main lists
+that folder; nothing in subfolders and nothing outside a named folder (a link is followed only to
+an audio file inside the folder's real path, checked again when a track is requested, 4.8). Only files whose extension is a known
 media type consistent with the ref's `kind` are ever served: audio (`.mp3 .wav .wave .m4a .aac .ogg
 .oga .opus .flac .aif .aiff`, plus the video containers for their soundtrack), video (`.mp4 .m4v
 .mov .webm .mkv .ogv`), image (`.png .jpg .jpeg .gif .webp .bmp .avif`). Anything else is 404,

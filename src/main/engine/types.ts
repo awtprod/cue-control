@@ -17,6 +17,8 @@ export interface Engine {
   fire(cueId: string): void
   setPlayhead(cueId: string | null): void
   release(instanceId: string, manualFade?: boolean): void
+  /** Playlist: crossfade to the next track. Ignored for anything else, and once the cue is fading out. */
+  skip(instanceId: string): void
   stop(instanceId: string): void
   stopAll(): void
   panic(): void

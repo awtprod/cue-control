@@ -1,5 +1,5 @@
 // Inline SVG icons. Cue types differ in shape, not only colour: a speaker, a film frame, a lamp,
-// a MIDI (5-pin DIN) socket.
+// a MIDI (5-pin DIN) socket, a stack of tracks with a note for a playlist.
 
 import type { CueType } from '../../../shared/schema'
 
@@ -56,11 +56,33 @@ export function MidiIcon({ size = 18, className }: IconProps) {
   )
 }
 
+/** A playlist: three lines of tracks and a note beside them. */
+export function PlaylistIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M3.5 6h11M3.5 11h11M3.5 16h6.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <path d="M18 5.5v9.7" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <path d="M18 5.5l3 1.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+      <ellipse cx="16" cy="16.6" rx="2.4" ry="1.9" fill="currentColor" />
+    </svg>
+  )
+}
+
+export function SkipIcon({ size = 14 }: IconProps) {
+  return (
+    <svg {...base(size)}>
+      <path d="M5 5v14l9-7z" fill="currentColor" />
+      <path d="M17 5v14" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 export function TypeIcon({ type, size, className }: IconProps & { type: CueType }) {
   const cls = `type-icon ti-${type} ${className ?? ''}`
   if (type === 'audio') return <AudioIcon size={size} className={cls} />
   if (type === 'video') return <VideoIcon size={size} className={cls} />
   if (type === 'midi') return <MidiIcon size={size} className={cls} />
+  if (type === 'playlist') return <PlaylistIcon size={size} className={cls} />
   return <LightIcon size={size} className={cls} />
 }
 

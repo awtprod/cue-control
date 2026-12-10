@@ -23,6 +23,12 @@ export interface ProblemContext {
    * a missing choice of output is reported, never a port that is not connected.
    */
   midiOutputs?: readonly string[] | null
+  /**
+   * What the playlist cues' folders hold, by cue id, as main last listed them (`playlist.list`):
+   * the number of playable tracks, or why the folder could not be read. A cue missing here (main's
+   * copy of the problems, a listing not back yet) is only checked for a missing folder choice.
+   */
+  playlists?: Readonly<Record<string, { tracks: number } | { error: string }>> | null
 }
 
 export function findProblems(show: Show, context: ProblemContext = {}): ShowProblem[] {
@@ -60,6 +66,17 @@ export function findProblems(show: Show, context: ProblemContext = {}): ShowProb
             if (!fixtureIds.has(fixtureId)) add('error', 'The look sets a fixture that does not exist.', fixtureId)
           }
           break
+        case 'playlist': {
+          if (cue.folder === null) {
+            add('error', 'No folder chosen.')
+            break
+          }
+          const listed = context.playlists != null && Object.hasOwn(context.playlists, cue.id) ? context.playlists[cue.id] : undefined
+          if (listed === undefined) break
+          if ('error' in listed) add('error', `${listed.error.replace(/\.$/, '')}.`)
+          else if (listed.tracks === 0) add('error', 'The folder has no audio files to play.')
+          break
+        }
         case 'midi': {
           const port = midiPortOf(cue, show.settings)
           if (port === null) add('error', 'No MIDI output: choose one for the show (Setup) or for this cue.')

@@ -190,7 +190,7 @@ describe('plain-language start and end', () => {
         expect(o.label).not.toMatch(/replaced|scene-change|cue-start|next-go/)
       }
     }
-    expect(describeRelease({ on: 'replaced' }, 'audio', show)).toBe('until another audio cue set to “until the next of its kind” starts')
+    expect(describeRelease({ on: 'replaced' }, 'audio', show)).toBe('until another audio cue or playlist set to “until the next of its kind” starts')
     expect(describeRelease({ on: 'replaced' }, 'video', show)).toBe('until the next background picture on this output starts')
     expect(describeRelease({ on: 'replaced' }, 'video', show, 2)).toBe('until the next picture on overlay 2 of this output starts')
     expect(describeRelease({ on: 'replaced' }, 'light', show)).toBe('until later looks take over its lights')

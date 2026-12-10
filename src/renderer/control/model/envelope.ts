@@ -33,6 +33,8 @@ export function mediaLiveMs(cue: Cue): number | null {
  * player's end-of-file and the cue then ends with a cut (DESIGN.md 4.3). Not open-ended.
  */
 export function endsWithFile(cue: Cue): boolean {
+  // A playlist that does not loop ends with its last track: a length nobody knows ahead.
+  if (cue.type === 'playlist') return cue.timing.durationMs === null && cue.folder !== null && !cue.loop
   if (cue.timing.durationMs !== null || !isMediaCue(cue) || cue.media === null) return false
   if (cue.media.kind === 'image' || cue.loop || (cue.type === 'video' && cue.holdLastFrame)) return false
   return mediaLiveMs(cue) === null

@@ -7,7 +7,7 @@ import type { Cue, CueRelease, CueTrigger, CueType, Show } from '../../../shared
 import { endsWithFile, mediaLiveMs } from './envelope'
 import { formatMs, formatRemaining } from './format'
 
-export const TYPE_LABEL: Record<CueType, string> = { audio: 'Audio', video: 'Video', light: 'Light', midi: 'MIDI' }
+export const TYPE_LABEL: Record<CueType, string> = { audio: 'Audio', video: 'Video', light: 'Light', midi: 'MIDI', playlist: 'Playlist' }
 
 export const TRIGGER_OPTIONS: ReadonlyArray<{ value: CueTrigger; label: string; short: string }> = [
   { value: 'go', label: 'When GO is pressed', short: 'GO' },
@@ -52,7 +52,8 @@ export type ReleaseKind = CueRelease['on']
 export function replacedWording(type: CueType, layer = 0): string {
   switch (type) {
     case 'audio':
-      return 'another audio cue set to “until the next of its kind” starts'
+    case 'playlist':
+      return 'another audio cue or playlist set to “until the next of its kind” starts'
     case 'video':
       return layer === 0 ? 'the next background picture on this output starts' : `the next picture on overlay ${layer} of this output starts`
     case 'light':
@@ -64,8 +65,8 @@ export function replacedWording(type: CueType, layer = 0): string {
 
 export function releaseOptions(type: CueType): ReadonlyArray<{ value: ReleaseKind; label: string }> {
   const replaced =
-    type === 'audio'
-      ? 'Until the next audio cue of its kind starts'
+    type === 'audio' || type === 'playlist'
+      ? 'Until the next audio cue or playlist of its kind starts'
       : type === 'video'
         ? 'Until the next picture on its output and layer starts'
         : type === 'midi'
@@ -86,6 +87,10 @@ export function describeNaturalEnd(cue: Cue): string {
   if (fixed !== null) return `lives for ${formatMs(fixed)}`
   if (cue.type === 'light') return 'holds its look'
   if (cue.type === 'midi') return holdsNote(cue) ? 'holds its note' : 'sends its message and finishes'
+  if (cue.type === 'playlist') {
+    if (cue.folder === null) return 'has no folder yet'
+    return cue.loop ? 'plays the folder’s tracks over and over' : 'plays every track in the folder once, ending with the last one'
+  }
   if (cue.media === null) return 'has no file yet'
   if (cue.media.kind === 'image') return 'stays on screen'
   if (cue.type === 'video' && cue.holdLastFrame) return 'plays, then holds its last frame'
@@ -121,6 +126,7 @@ export function isOpenEnded(cue: Cue): boolean {
   if (cue.timing.durationMs !== null) return false
   if (cue.type === 'light') return true
   if (cue.type === 'midi') return holdsNote(cue)
+  if (cue.type === 'playlist') return cue.folder !== null && cue.loop
   if (cue.media === null || endsWithFile(cue)) return false
   return cue.media.kind === 'image' || (cue.type === 'video' && cue.holdLastFrame) || cue.loop || mediaLiveMs(cue) === null
 }
@@ -169,6 +175,11 @@ export function describeEnding(cue: Cue, show: Show | null): string {
     sentence = `${natural}, or ends earlier ${early}`
   }
   sentence = `${cap(sentence)}.`
+  if (cue.type === 'playlist' && cue.folder !== null) {
+    const order = cue.order === 'shuffle' ? 'In a new random order every GO, no track twice before all have played' : 'In file name order'
+    const xf = cue.crossfadeMs > 0 ? `crossfading ${formatMs(cue.crossfadeMs)} between tracks` : 'back to back'
+    sentence = `${sentence} ${order}, ${xf}.`
+  }
   if (endsWithFile(cue)) return fo > 0 && release !== null ? `${sentence} Ending early, it fades out ${fade}.` : sentence
   return sentence + (fo > 0 ? ` Fades out ${fade}.` : ' Cuts out with no fade.')
 }

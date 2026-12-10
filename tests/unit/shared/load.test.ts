@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createAudioCue, createLightCue, createShow, createVideoCue } from '../../../src/shared/defaults'
+import { createAudioCue, createLightCue, createPlaylistCue, createShow, createVideoCue } from '../../../src/shared/defaults'
 import { applyCurve } from '../../../src/shared/curves'
 import { parseShow, parseShowJson, serializeShow, ShowFormatError } from '../../../src/shared/load'
 import { findProblems } from '../../../src/shared/problems'
@@ -14,6 +14,7 @@ function demo(): Show {
     createAudioCue({ media: { path: 'a.wav', kind: 'audio', durationMs: 1_000, width: null, height: null } }),
     createVideoCue(out, { media: { path: 'v.mp4', kind: 'video', durationMs: 1_000, width: 640, height: 360 } }),
     createLightCue({ look: { fx: { intensity: 1, color: null, cctK: null } } }),
+    createPlaylistCue({ folder: 'music/walk-in', order: 'name', loop: false, crossfadeMs: 0 }),
   )
   return show
 }

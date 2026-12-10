@@ -6,7 +6,7 @@ import { cueNumbers, describeInstance, TYPE_LABEL } from '../model/describe'
 import { useController, useStatus, useUi } from '../state/hooks'
 import { shallowArrayEqual } from '../state/store'
 import { sameCard } from '../state/ui'
-import { CloseIcon, TypeIcon } from './icons'
+import { CloseIcon, SkipIcon, TypeIcon } from './icons'
 
 const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceStatus; cueNumber: string }) {
   const c = useController()
@@ -39,6 +39,19 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
           {words.time}
         </span>
       </div>
+      {inst.type === 'playlist' && (
+        <div className="inst-track" data-testid="instance-track">
+          <span className="track-label">Now playing</span>
+          <span className="track-name" data-testid="instance-track-name" title={inst.track?.name ?? ''}>
+            {inst.track ? inst.track.name : inst.state === 'prewait' ? '—' : 'Starting…'}
+          </span>
+          {inst.track && (
+            <span className="track-count muted">
+              {inst.track.number} of {inst.track.count}
+            </span>
+          )}
+        </div>
+      )}
       <div className="meter" role="meter" aria-label={`${inst.name} level`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
         <div style={{ width: `${pct}%` }} />
       </div>
@@ -52,6 +65,17 @@ const Instance = memo(function Instance({ inst, cueNumber }: { inst: InstanceSta
         >
           {releaseLabel}
         </button>
+        {inst.type === 'playlist' && (
+          <button
+            type="button"
+            onClick={() => void c.skip(inst.instanceId)}
+            disabled={inst.state === 'prewait' || inst.state === 'fading-out' || !inst.track}
+            title="Crossfade to the next track now"
+            data-testid="instance-skip"
+          >
+            <SkipIcon /> Skip
+          </button>
+        )}
         <button type="button" className="cut" onClick={() => void c.stop(inst.instanceId)} data-testid="instance-stop">
           Cut
         </button>
