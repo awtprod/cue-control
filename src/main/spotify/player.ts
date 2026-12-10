@@ -57,7 +57,7 @@ export interface SpotifyPlayerDeps {
   /** The devices Spotify listed while a cue resolved its device (keeps Setup's list fresh). */
   devices?(devices: SpotifyDevice[]): void
   now(): number
-  /** Spotify's rate limit, shared with everything else that calls Spotify (DESIGN.md 4.8). */
+  /** Spotify's rate limit, shared with everything else that calls Spotify (DESIGN.md 4.9). */
   rate?: RateGate
   /** Resolves after `ms`, or as soon as `signal` aborts. */
   sleep(ms: number, signal: AbortSignal): Promise<void>
