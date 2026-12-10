@@ -3,7 +3,7 @@
 
 import { createHmac, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { realpath, stat } from 'node:fs/promises'
+import { lstat, realpath, stat } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, relative, sep } from 'node:path'
 import { Readable } from 'node:stream'
 import { isMediaCue, type Cue, type MediaKind, type MediaRef, type Show } from '../shared/schema'
@@ -65,7 +65,7 @@ export function contentTypeFor(path: string): string {
 interface Entry {
   absPath: string
   kind: MediaKind
-  /** A playlist track: the folder it was listed in. Checked again on every request (playlistTrackTarget). */
+  /** A playlist track: the folder it was listed in. Checked again when it is requested (playlistTrackPath). */
   folder?: string
 }
 
@@ -74,6 +74,29 @@ export interface RealpathDeps {
   stat(path: string): Promise<{ isFile(): boolean }>
 }
 const realFs: RealpathDeps = { realpath: (p) => realpath(p), stat: (p) => stat(p) }
+
+export interface TrackFsDeps extends RealpathDeps {
+  lstat(path: string): Promise<{ isFile(): boolean; isSymbolicLink(): boolean }>
+}
+const trackFs: TrackFsDeps = { ...realFs, lstat: (p) => lstat(p) }
+
+/**
+ * The file to read for a listed playlist track, or null to refuse it. A plain regular file is served
+ * as it is (no realpath: Node's native realpath fails on some Windows virtual and RAM-disk volumes,
+ * where every track would otherwise 404). Only a symbolic link is resolved and has to lead to an
+ * audio file inside the folder (playlistTrackTarget). Checked when the request comes in: a file
+ * swapped between this check and the open is a race we accept.
+ */
+export async function playlistTrackPath(absFile: string, absFolder: string, deps: TrackFsDeps = trackFs): Promise<string | null> {
+  let info: { isFile(): boolean; isSymbolicLink(): boolean }
+  try {
+    info = await deps.lstat(absFile)
+  } catch {
+    return null
+  }
+  if (info.isSymbolicLink()) return playlistTrackTarget(absFile, absFolder, undefined, deps)
+  return info.isFile() ? absFile : null
+}
 
 /**
  * Where a playlist track really is, or null when it must not be served: links resolved, it has to
@@ -241,7 +264,7 @@ function plain(status: number, text: string, extra: Record<string, string> = {})
 }
 
 /** Serve one cue-media:// request. Pure enough to unit test with a WHATWG Request. */
-export async function handleMediaRequest(request: Request, registry: MediaRegistry): Promise<Response> {
+export async function handleMediaRequest(request: Request, registry: MediaRegistry, fsDeps: TrackFsDeps = trackFs): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'HEAD') return plain(405, 'Method not allowed', { allow: 'GET, HEAD' })
   let url: URL
   try {
@@ -256,7 +279,7 @@ export async function handleMediaRequest(request: Request, registry: MediaRegist
   // been swapped for a link to somewhere else since.
   let path = entry.absPath
   if (entry.folder !== undefined) {
-    const target = await playlistTrackTarget(entry.absPath, entry.folder)
+    const target = await playlistTrackPath(entry.absPath, entry.folder, fsDeps)
     if (target === null) return plain(404, 'Not found')
     path = target
   }

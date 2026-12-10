@@ -196,6 +196,42 @@ const current = async (audio: Page, instanceId: string) =>
 
 const instanceRow = (control: Page, cueId: string) => control.locator(`[data-testid="instance"][data-cue-id="${cueId}"]`)
 
+/**
+ * A release fade measured on the real audio graph (the analyser after the cue envelope), using only
+ * samples taken while the voice is still live: after teardown the probes report null, which proves
+ * nothing. The voice must live through the fade (~800 ms), its level must fall across it, and its
+ * last live samples (just before teardown) must already be silent.
+ */
+type LiveSample = Sample & { playlist: PlaylistInfo; level: number }
+
+function expectFadeToSilence(samples: Sample[], fadeMs: number): LiveSample[] {
+  const live = samples.filter((s): s is LiveSample => s.playlist !== null && s.level !== null)
+  const report = live.map((s) => `${Math.round(s.at)}:${s.level.toFixed(3)}`).join(' ')
+  expect(live.length, `live samples ${report}`).toBeGreaterThanOrEqual(Math.floor(fadeMs / 10 / 2))
+  const last = live.at(-1) as Sample
+  // Torn down at the end of the fade, not before (a cut) and not long after.
+  expect(last.at, report).toBeGreaterThan(fadeMs * 0.85)
+  expect(last.at, report).toBeLessThan(fadeMs + 400)
+  const end = last.at
+  const mean = (from: number, to: number) => {
+    const xs = live.filter((s) => s.at >= from && s.at < to).map((s) => s.level)
+    expect(xs.length, `samples in ${Math.round(from)}..${Math.round(to)} ms: ${report}`).toBeGreaterThanOrEqual(5)
+    return xs.reduce((a, b) => a + b, 0) / xs.length
+  }
+  const early = mean(0, 150)
+  const middle = mean(end / 2 - 75, end / 2 + 75)
+  const late = mean(end - 210, end - 110)
+  expect(early, report).toBeGreaterThan(0.05)
+  expect(middle, report).toBeLessThan(early * 0.8) // falling: a fade, not a hold
+  expect(middle, report).toBeGreaterThan(0.005) // and not a cut
+  expect(late, report).toBeLessThan(middle)
+  // In the ~200 ms before teardown there are live samples, and the last ones are silent.
+  const tail = live.filter((s) => s.at >= end - 200)
+  expect(tail.length, report).toBeGreaterThanOrEqual(10)
+  for (const s of tail.slice(-3)) expect(s.level, report).toBeLessThan(0.01)
+  return live
+}
+
 /** Make every <audio> in the audio window load its file `ms` late (a slow disk or network folder). */
 const delayAudioLoads = (audio: Page, ms: number) =>
   audio.evaluate((delay) => {
@@ -311,19 +347,16 @@ test('a release in the middle of a crossfade takes both tracks to silence by the
   expect(crossing.tracks.map((t) => t.name)).toEqual(['01 low.wav', '02 mid.wav'])
   await go(control) // release: next-go, an 800 ms fade-out
   const samples = await sample(audio, id, 1_400)
-  // Released while both tracks were still sounding.
-  const start = samples.find((s) => s.playlist !== null) as Sample
-  expect((start.playlist as PlaylistInfo).tracks).toHaveLength(2)
-  expect(start.level ?? 0).toBeGreaterThan(0.05)
-  // Every open track times the cue's envelope: by the end of the fade-out nothing is audible on the
-  // real graph, whichever track is still crossfading.
-  const tail = samples.filter((s) => s.at > 950)
-  expect(tail.length).toBeGreaterThan(10)
-  expect(tail.every((s) => s.level === null || s.level < 0.005), `tail levels ${tail.map((s) => s.level?.toFixed(3)).join(' ')}`).toBe(true)
-  for (const s of tail) {
-    if (s.playlist === null) continue
-    for (const t of s.playlist.tracks) expect(t.gain * s.playlist.envelope).toBeLessThan(0.005)
+  const live = expectFadeToSilence(samples, 800)
+  // Released while both tracks were sounding, and they were still crossfading under the fade-out:
+  // two tracks open well into it, so silence at the end means every track went through the envelope.
+  const first = live[0] as LiveSample
+  expect(first.playlist.tracks.map((t) => t.name)).toEqual(['01 low.wav', '02 mid.wav'])
+  for (const t of first.playlist.tracks) {
+    expect(t.gain).toBeGreaterThan(0.05)
+    expect(t.gain).toBeLessThan(0.95)
   }
+  expect(live.filter((s) => s.at > 400 && s.playlist.tracks.length === 2).length).toBeGreaterThan(5)
   await expect.poll(async () => (await status(control)).instances.some((i) => i.instanceId === id), { timeout: 3_000 }).toBe(false)
   expect((await events(audio, id)).map((e) => e.kind)).toContain('stopped')
 })
@@ -373,15 +406,8 @@ test('a release GO fades the playlist out to silence over its fade-out time', as
   const released = Date.now()
   await go(control)
   const samples = await sample(audio, id, 1_400)
-  const levelAt = (ms: number) => samples.filter((s) => s.at >= ms - 30 && s.at <= ms + 30 && s.level !== null).map((s) => s.level as number)
-  const early = Math.max(...levelAt(100))
-  const middle = Math.max(...levelAt(450))
-  expect(early).toBeGreaterThan(0.05)
-  expect(middle).toBeLessThan(early)
-  expect(middle).toBeGreaterThan(0.005) // a fade, not a cut
-  // By the end of the fade, silence; then the voice is gone.
-  const tail = samples.filter((s) => s.at > 950)
-  expect(tail.every((s) => s.level === null || s.level < 0.005), `tail levels ${tail.map((s) => s.level?.toFixed(3)).join(' ')}`).toBe(true)
+  // Falls across the fade and is silent before the voice is torn down; then the voice is gone.
+  expectFadeToSilence(samples, 800)
 
   await expect.poll(async () => (await status(control)).instances.some((i) => i.instanceId === id), { timeout: 3_000 }).toBe(false)
   const kinds = (await events(audio, id)).map((e) => e.kind)

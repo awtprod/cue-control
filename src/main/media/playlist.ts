@@ -62,8 +62,8 @@ async function list(absFolder: string, deps: ListDeps): Promise<FolderListing> {
       if (e.isFile()) names.push(e.name)
       else if (e.isSymbolicLink()) {
         // A link counts only when it leads to an audio file inside this folder (its real path): never
-        // to a folder, another kind of file, or anywhere else on the disk. cue-media:// checks again
-        // on every request.
+        // to a folder, another kind of file, or anywhere else on the disk. cue-media:// looks again
+        // when a track is requested.
         realFolder ??= await deps.realpath(absFolder)
         if ((await playlistTrackTarget(join(absFolder, e.name), absFolder, realFolder, deps)) !== null) names.push(e.name)
       }

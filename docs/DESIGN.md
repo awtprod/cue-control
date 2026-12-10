@@ -599,8 +599,11 @@ track twice in a row (a track that failed to open does not count as played).
   starts, after the engine's `play`, and sends the audio window the tracks as `cue-media://` URLs.
   A folder that cannot be read, or holds no audio files, fails the instance like a media error.
 - **Links.** A symbolic link in the folder is a track only when its real target is a regular file
-  with an audio extension inside the folder's own real path. `cue-media://` checks that again on
-  every request, so a file swapped for a link after listing is not served.
+  with an audio extension inside the folder's own real path. When a track is requested,
+  `cue-media://` looks at the entry again (`lstat`): a plain regular file is served as it is (no
+  realpath, which fails on some Windows virtual volumes), and a link is resolved and held to the
+  same rule, so a file replaced by a link after listing is refused. This is a check before the
+  open, not a lock: a file swapped in the instant between the check and the read is not caught.
 - **Envelope.** The cue's fade-in, fade-out, duration and release act on the playlist as a whole
   (the voice's envelope gain). A playlist never seeks: its first track starts at 0:00 and the
   fade-in always runs in full from silence, however long listing the folder or opening the first
@@ -886,7 +889,7 @@ of the absolute path with a per-run secret. Files of still-live instances stay a
 edit removes their cue, so a playing video can keep seeking. A playlist cue's folder (of the
 loaded show or a live instance) allows the audio files directly in it, registered when main lists
 that folder; nothing in subfolders and nothing outside a named folder (a link is followed only to
-an audio file inside the folder's real path, checked on every request, 4.8). Only files whose extension is a known
+an audio file inside the folder's real path, checked again when a track is requested, 4.8). Only files whose extension is a known
 media type consistent with the ref's `kind` are ever served: audio (`.mp3 .wav .wave .m4a .aac .ogg
 .oga .opus .flac .aif .aiff`, plus the video containers for their soundtrack), video (`.mp4 .m4v
 .mov .webm .mkv .ogv`), image (`.png .jpg .jpeg .gif .webp .bmp .avif`). Anything else is 404,
