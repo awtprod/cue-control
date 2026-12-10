@@ -1,5 +1,5 @@
 import { createServer, request, type Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { connect, type AddressInfo } from 'node:net'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { authorize, challengeFor, createState, createVerifier } from '../../../src/main/spotify/auth'
 import { FakeSpotify } from '../../support/fakeSpotify'
@@ -99,6 +99,32 @@ describe('the loopback sign-in', () => {
         // Still waiting: the real one works.
         const page = await browse(url)
         expect(page.status).toBe(200)
+      },
+    })
+    expect(outcome.ok).toBe(true)
+  })
+
+  it('a request target that does not parse as a URL (`GET //[`) gets a 400; nothing throws, and the real redirect still works', async () => {
+    const raw = (port: number, text: string) =>
+      new Promise<string>((resolve, reject) => {
+        const socket = connect(port, '127.0.0.1', () => socket.end(text))
+        let got = ''
+        socket.on('data', (d: Buffer) => (got += d.toString()))
+        socket.on('close', () => resolve(got))
+        socket.on('error', reject)
+      })
+    const outcome = await authorize({
+      accounts: fake.accountsUrl,
+      clientId: fake.clientId,
+      port: 0,
+      open: async (url) => {
+        const redirect = new URL(new URL(url).searchParams.get('redirect_uri') ?? '')
+        const port = Number(redirect.port)
+        // `new URL('//[', base)` throws ERR_INVALID_URL: the listener must answer, not crash main.
+        expect(await raw(port, `GET //[ HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n`)).toMatch(/^HTTP\/1\.1 400 /)
+        // Garbage the HTTP parser itself refuses.
+        expect(await raw(port, 'NOT HTTP AT ALL\r\n\r\n')).toMatch(/^HTTP\/1\.1 400 /)
+        expect((await browse(url)).status).toBe(200)
       },
     })
     expect(outcome.ok).toBe(true)

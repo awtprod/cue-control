@@ -116,12 +116,18 @@ export async function authorize(opts: AuthorizeOptions): Promise<AuthOutcome> {
   let port = 0
   let done = false
 
-  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+  const handle = (req: IncomingMessage, res: ServerResponse): void => {
     if (done) return answer(res, 410, 'Already done', 'This sign-in is finished. You can close this tab.')
     const host = req.headers.host ?? ''
     if (host !== `127.0.0.1:${port}`) return answer(res, 400, 'Wrong address', 'Open this page through 127.0.0.1 only.')
     if (req.method !== 'GET') return answer(res, 405, 'Not allowed', 'Only the Spotify sign-in redirect is answered here.')
-    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`)
+    let url: URL
+    try {
+      // Any process on this computer can send anything here: a target such as `//[` does not parse.
+      url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`)
+    } catch {
+      return answer(res, 400, 'Bad request', 'Nothing here.')
+    }
     if (url.pathname !== SPOTIFY_REDIRECT_PATH) return answer(res, 404, 'Not found', 'Nothing here.')
     if (url.searchParams.get('state') !== state) {
       return answer(res, 400, 'Sign-in not recognised', 'This sign-in link does not belong to the Connect you started. Press Connect in Cue Control again.')
@@ -136,6 +142,25 @@ export async function authorize(opts: AuthorizeOptions): Promise<AuthOutcome> {
       answer(res, 200, 'Connected', 'Cue Control is connected to Spotify. You can close this tab.')
       settle({ ok: true, code, verifier, redirectUri })
     }
+  }
+  // This runs in main: nothing a request does may throw out of it (an uncaught throw in an http
+  // callback would take Cue Control down).
+  const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    try {
+      handle(req, res)
+    } catch {
+      try {
+        if (!res.headersSent) answer(res, 400, 'Bad request', 'Nothing here.')
+        else res.destroy()
+      } catch {
+        res.destroy()
+      }
+    }
+  })
+  // Malformed requests the HTTP parser itself rejects: answer 400 and close, never throw.
+  server.on('clientError', (_err, socket) => {
+    if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n')
+    else socket.destroy()
   })
   server.requestTimeout = 10_000
   server.headersTimeout = 10_000
@@ -152,6 +177,8 @@ export async function authorize(opts: AuthorizeOptions): Promise<AuthOutcome> {
     } catch (err) {
       return { ok: false, error: `Could not wait for the sign-in on this computer: ${(err as Error).message}` }
     }
+    // A server error after listening has no other listener: never let it become an uncaught throw.
+    server.on('error', () => undefined)
     redirectUri = `http://127.0.0.1:${port}${SPOTIFY_REDIRECT_PATH}`
     const url = authorizeUrl(opts.accounts, { clientId: opts.clientId, redirectUri, challenge: challengeFor(verifier), state })
     opts.onListening?.({ url, redirectUri })

@@ -30,7 +30,10 @@ interface Device {
  * commands overlap the way they do in a show. `state` is what Spotify would be doing: whether it
  * plays, on which device, and each device's volume.
  */
-function setup(devices: Device[] = [{ id: 'd1', name: 'Booth Laptop', is_active: true, supports_volume: true, volume_percent: 50 }], opts: { delayMs?: number } = {}) {
+function setup(
+  devices: Device[] = [{ id: 'd1', name: 'Booth Laptop', is_active: true, supports_volume: true, volume_percent: 50 }],
+  opts: { delayMs?: number; volumeNeedsActive?: boolean } = {},
+) {
   const t0 = Date.now()
   const calls: Call[] = []
   const reports: Array<{ id: string; message: string; severity: string }> = []
@@ -40,13 +43,23 @@ function setup(devices: Device[] = [{ id: 'd1', name: 'Booth Laptop', is_active:
     device: devices.find((d) => d.is_active)?.id ?? null,
     volume: Object.fromEntries(devices.map((d) => [d.id, d.volume_percent])) as Record<string, number | null>,
   }
+  /** What is heard after every change while Spotify plays: on which device, how loud, which playlist. */
+  const audible: Array<{ at: number; device: string | null; volume: number | null; context: string | null }> = []
   let fail: (req: ApiRequest) => Error | null = () => null
   const answer = (req: ApiRequest): unknown => {
+    const r = mutate(req)
+    if (state.playing) audible.push({ at: Date.now() - t0, device: state.device, volume: state.device === null ? null : (state.volume[state.device] ?? null), context: state.context })
+    return r
+  }
+  const mutate = (req: ApiRequest): unknown => {
     const err = fail(req)
     if (err) throw err
     const dev = typeof req.query?.['device_id'] === 'string' ? req.query['device_id'] : state.device
+    // Some devices take no volume until they are the active one (the Web API answers 404).
+    if (opts.volumeNeedsActive && req.path === '/me/player/volume' && dev !== state.device) throw new SpotifyError('no-device', 'Device not found', 404)
     if (req.path === '/me/player/devices') return { devices: devices.map((d) => ({ ...d, is_active: d.id === state.device, volume_percent: state.volume[d.id] ?? null })) }
     if (req.method === 'GET' && req.path === '/me/player') return { context: state.context ? { uri: state.context } : null }
+    // A transfer keeps playback going (play: false only means "do not start it").
     if (req.path === '/me/player') state.device = (req.body as { device_ids: string[] }).device_ids[0] ?? state.device
     if (req.path === '/me/player/play') {
       state.context = (req.body as { context_uri?: string } | undefined)?.context_uri ?? state.context
@@ -73,7 +86,7 @@ function setup(devices: Device[] = [{ id: 'd1', name: 'Booth Laptop', is_active:
   })
   const volumes = () => calls.filter((c) => c.path === '/me/player/volume').map((c) => ({ at: c.at, v: Number(c.query['volume_percent']) }))
   const names = () => calls.map((c) => `${c.method} ${c.path}`)
-  return { player, calls, reports, volumes, names, setFail: (f: typeof fail) => (fail = f), devices, state, t0 }
+  return { player, calls, reports, volumes, names, setFail: (f: typeof fail) => (fail = f), devices, state, t0, audible }
 }
 
 function cue(o: Partial<SpotifyCue> = {}): SpotifyCue {
@@ -120,14 +133,15 @@ describe('starting', () => {
     expect(r.names().at(-1)).toBe('PUT /me/player/play')
   })
 
-  it('a named device that is not active is transferred to first; shuffle omits the start offset', async () => {
+  it('a named device that is not active gets its start volume, then playback is transferred to it; shuffle omits the start offset', async () => {
     const r = setup([
       { id: 'd1', name: 'Booth Laptop', is_active: true, supports_volume: true, volume_percent: 50 },
       { id: 'd2', name: 'Lobby Speaker', is_active: false, supports_volume: true, volume_percent: 30 },
     ])
     r.player.handle(start('i1', cue({ deviceName: 'lobby speaker', shuffle: true })))
     await vi.advanceTimersByTimeAsync(0)
-    expect(r.calls[1]).toMatchObject({ method: 'PUT', path: '/me/player', body: { device_ids: ['d2'], play: false } })
+    expect(r.calls[1]).toMatchObject({ method: 'PUT', path: '/me/player/volume', query: { volume_percent: '60', device_id: 'd2' } })
+    expect(r.calls[2]).toMatchObject({ method: 'PUT', path: '/me/player', body: { device_ids: ['d2'], play: false } })
     expect(r.calls.find((c) => c.path === '/me/player/shuffle')?.query).toEqual({ state: 'true', device_id: 'd2' })
     expect(r.calls.find((c) => c.path === '/me/player/play')?.body).toEqual({ context_uri: LIST })
   })
@@ -365,7 +379,8 @@ describe('whatever ends the last Spotify instance silences the device', () => {
     const pauseAt = r.calls.findIndex((c) => c.path === '/me/player/pause')
     const steps = r.calls.slice(0, pauseAt).filter((c) => c.path === '/me/player/volume').map((c) => Number(c.query['volume_percent']))
     expect(steps.at(-1)).toBe(0)
-    expect(r.state.volume['d1']).toBe(70)
+    // Back to the device's own level from before any cue (50), not A's 70.
+    expect(r.state.volume['d1']).toBe(50)
   })
 
   it('at any moment of a takeover, a Stop or a release of the new cue leaves nothing playing', async () => {
@@ -429,7 +444,7 @@ describe('a long Retry-After never holds a pause', () => {
 })
 
 describe('the device volume is put back on every way out', () => {
-  it('a fade-in start cancelled after it set the volume to 0 but before play puts the cue level back and does not play', async () => {
+  it('a fade-in start cancelled after it set the volume to 0 but before play puts the device level back and does not play', async () => {
     const r = setup(undefined, SLOW)
     r.player.handle(start('i1', cue({ volumePercent: 60 }), 2_000))
     // devices, shuffle, repeat, then volume 0 (in flight from 450 to 600 ms), then play.
@@ -439,7 +454,7 @@ describe('the device volume is put back on every way out', () => {
     await vi.advanceTimersByTimeAsync(3_000)
     expect(r.names()).not.toContain('PUT /me/player/play')
     expect(r.state.playing).toBe(false)
-    expect(r.state.volume['d1']).toBe(60)
+    expect(r.state.volume['d1']).toBe(50) // the device's own level from before the cue
   })
 
   it('a fade-out cut short by a new cue on another device puts the old device back to its level', async () => {
@@ -452,7 +467,7 @@ describe('the device volume is put back on every way out', () => {
     r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' })))
     await vi.advanceTimersByTimeAsync(4_000)
     expect(r.state).toMatchObject({ playing: true, device: 'd2', context: OTHER })
-    expect(r.state.volume).toEqual({ d1: 70, d2: 40 })
+    expect(r.state.volume).toEqual({ d1: 50, d2: 40 }) // d1 back to its own level, as before A
   })
 })
 
@@ -481,7 +496,7 @@ describe('shuffle and repeat are best effort', () => {
 })
 
 describe('quitting', () => {
-  it('quitting while the first cue is still starting pauses it once it plays', async () => {
+  it('quitting before the first cue’s play goes out cancels it (nothing plays); until then the player counts as playing', async () => {
     const r = setup(undefined, SLOW)
     r.player.handle(start('i1', cue()))
     await vi.advanceTimersByTimeAsync(400)
@@ -505,5 +520,151 @@ describe('quitting', () => {
     r.player.dispose()
     await vi.advanceTimersByTimeAsync(100)
     expect(idle).toBe(true)
+  })
+})
+
+// Review round 2.
+const THIRD = 'spotify:album:4aawyAB9vmqN3uQ7FjRGTy'
+
+describe('moving playback to another device', () => {
+  it('a takeover onto another device never lets the old music be heard there above the start level', async () => {
+    const r = setup(TWO_DEVICES, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    const mark = r.audible.length
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' }), 1_000, ['A']))
+    await vi.advanceTimersByTimeAsync(4_000)
+    const onSpeaker = r.audible.slice(mark).filter((a) => a.device === 'd2')
+    // A's playlist did reach the speaker (the transfer keeps playing), but only at 0.
+    expect(onSpeaker.filter((a) => a.context === LIST).map((a) => a.volume)).toEqual(expect.arrayContaining([0]))
+    expect(onSpeaker.filter((a) => a.context === LIST && (a.volume ?? 0) > 0)).toEqual([])
+    const b = onSpeaker.filter((a) => a.context === OTHER).map((a) => a.volume ?? 0)
+    expect(b[0]).toBe(0)
+    expect(b.at(-1)).toBe(40)
+    for (let i = 1; i < b.length; i++) expect(b[i]!).toBeGreaterThanOrEqual(b[i - 1]!)
+    const names = r.names()
+    expect(names.indexOf('PUT /me/player/volume', names.lastIndexOf('GET /me/player/devices'))).toBeLessThan(names.lastIndexOf('PUT /me/player'))
+  })
+
+  it('when Spotify will not set the volume of a device that is not active, it pauses before the transfer', async () => {
+    const r = setup(TWO_DEVICES, { ...SLOW, volumeNeedsActive: true })
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    const mark = r.audible.length
+    const n = r.calls.length
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' }), 1_000, ['A']))
+    await vi.advanceTimersByTimeAsync(4_000)
+    const after = r.calls.slice(n).map((c) => `${c.method} ${c.path}`)
+    expect(after.indexOf('PUT /me/player/pause')).toBeGreaterThan(-1)
+    expect(after.indexOf('PUT /me/player/pause')).toBeLessThan(after.indexOf('PUT /me/player'))
+    const onSpeaker = r.audible.slice(mark).filter((a) => a.device === 'd2')
+    expect(onSpeaker.filter((a) => a.context === LIST)).toEqual([])
+    expect(onSpeaker.filter((a) => a.context === OTHER).map((a) => a.volume)[0]).toBe(0)
+    expect(r.state).toMatchObject({ playing: true, device: 'd2', context: OTHER })
+    expect(r.state.volume['d2']).toBe(40)
+  })
+
+  it('the old device gets its level back as soon as the music has moved, not after the fade-in', async () => {
+    const r = setup(TWO_DEVICES, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' }), 4_000, ['A']))
+    const plays = () => r.calls.filter((c) => c.path === '/me/player/play').length
+    for (let i = 0; i < 40 && plays() < 2; i++) await vi.advanceTimersByTimeAsync(50) // until B's play is sent
+    await vi.advanceTimersByTimeAsync(400) // it lands, then the old device's restore
+    expect(r.state.volume['d2']).toBeLessThan(40) // still fading in
+    expect(r.state.volume['d1']).toBe(50) // the booth laptop is back to its own level already
+  })
+
+  it('a takeover stopped after the move but before play leaves both devices at their own levels and nothing playing', async () => {
+    const r = setup(TWO_DEVICES, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    const n = r.calls.length
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' }), 1_000, ['A']))
+    await vi.advanceTimersByTimeAsync(500) // devices, volume, transfer done; shuffle in flight
+    expect(r.state.device).toBe('d2')
+    r.player.handle({ kind: 'stop', instanceId: 'B' })
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.names().slice(n)).not.toContain('PUT /me/player/play')
+    expect(r.state.playing).toBe(false)
+    expect(r.state.volume).toEqual({ d1: 50, d2: 30 })
+  })
+})
+
+describe('a start cancelled while its request is in flight', () => {
+  it('does not pause the music a newer start has taken over when that request then fails', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    r.setFail((req) => (req.path === '/me/player/play' && (req.body as { context_uri?: string } | undefined)?.context_uri === OTHER ? new SpotifyError('not-found', 'Spotify could not find it.', 404) : null))
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER }), 0, ['A']))
+    await vi.advanceTimersByTimeAsync(500) // B's play is in flight (450-600 ms)
+    expect(r.calls.at(-1)?.path).toBe('/me/player/play')
+    r.player.handle(start('C', cue({ id: 'q3', playlist: THIRD }), 0, ['B']))
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.names()).not.toContain('PUT /me/player/pause')
+    expect(r.state).toMatchObject({ playing: true, context: THIRD })
+  })
+
+  it('sends no volume step once it was cancelled, even with no wait before it', async () => {
+    const r = setup(TWO_DEVICES, SLOW)
+    r.player.handle(start('i1', cue({ deviceName: 'Lobby Speaker' }), 1_000))
+    await vi.advanceTimersByTimeAsync(100) // listing the devices
+    r.player.handle({ kind: 'stop', instanceId: 'i1' })
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(r.names()).toEqual(['GET /me/player/devices'])
+    expect(r.state.volume).toEqual({ d1: 50, d2: 30 })
+  })
+})
+
+describe('quitting while play is in flight', () => {
+  it('pauses once the play has gone out', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('i1', cue(), 1_000))
+    await vi.advanceTimersByTimeAsync(650) // devices, shuffle, repeat, volume 0; play in flight (600-750 ms)
+    expect(r.calls.at(-1)?.path).toBe('/me/player/play')
+    expect(r.player.playing).toBe(true)
+    const done = r.player.shutdown()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await done
+    const names = r.names()
+    expect(names.indexOf('PUT /me/player/pause')).toBeGreaterThan(names.indexOf('PUT /me/player/play'))
+    expect(r.state.playing).toBe(false)
+  })
+})
+
+describe('a pause that fails', () => {
+  it('keeps the music tracked: no volume restore (the faded-out cue stays quiet), and Panic tries the pause again', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    let n = 0
+    r.setFail((req) => (req.path === '/me/player/pause' && n++ === 0 ? new SpotifyError('network', 'Cannot reach Spotify (check the network).') : null))
+    r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 1_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.state).toMatchObject({ playing: true })
+    expect(r.state.volume['d1']).toBe(0) // not turned back up while it still plays
+    expect(r.reports).toEqual([{ id: 'A', message: 'Spotify did not pause: Cannot reach Spotify (check the network).', severity: 'error' }])
+    expect(r.player.playing).toBe(true)
+    r.player.handle({ kind: 'stop-all' })
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(r.state.playing).toBe(false)
+    expect(r.state.volume['d1']).toBe(70) // paused now: the level is back for the next manual play
+    expect(r.player.playing).toBe(false)
+  })
+
+  it('a Stop whose pause fails leaves it to Panic, which pauses it', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue()))
+    await vi.advanceTimersByTimeAsync(2_000)
+    let n = 0
+    r.setFail((req) => (req.path === '/me/player/pause' && n++ === 0 ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
+    r.player.handle({ kind: 'stop', instanceId: 'A' })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(r.state.playing).toBe(true)
+    r.player.handle({ kind: 'stop-all' })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(r.state.playing).toBe(false)
   })
 })

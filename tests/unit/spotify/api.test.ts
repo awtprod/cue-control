@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { errorForStatus, REFRESH_MARGIN_MS, retryAfterMs, SERVER_RETRY_MS, SPOTIFY_URLS, SpotifyError, SpotifySession, spotifyUrls, type FetchLike } from '../../../src/main/spotify/api'
+import { authorizeUrl, challengeFor, createVerifier } from '../../../src/main/spotify/auth'
 import { FakeSpotify } from '../../support/fakeSpotify'
 
 let fake: FakeSpotify
@@ -120,6 +121,85 @@ describe('tokens', () => {
     const err = (await s.call({ method: 'PUT', path: '/me/player/pause' }).catch((e: unknown) => e)) as SpotifyError
     expect(err.code).toBe('server')
     expect(fake.calls((r) => r.path === '/v1/me/player/pause')).toHaveLength(2)
+  })
+
+  it('a 5xx to play is never tried again: the first may have taken effect, and a second would restart the playlist', async () => {
+    const waits: number[] = []
+    const s = new SpotifySession({ fetch: nodeFetch, urls: { accounts: fake.accountsUrl, api: fake.apiUrl }, now: () => now, onRefreshToken: () => undefined, sleep: (ms) => (waits.push(ms), Promise.resolve()) })
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    fake.serverErrors = { count: 1, status: 502 }
+    const err = (await s.call({ method: 'PUT', path: '/me/player/play', query: { device_id: 'dev-laptop' }, body: { context_uri: 'spotify:playlist:37i9dQZF1DXcBWIGoYBM5M' } }).catch((e: unknown) => e)) as SpotifyError
+    expect(err.code).toBe('server')
+    expect(fake.calls((r) => r.path === '/v1/me/player/play')).toHaveLength(1)
+    expect(waits).toEqual([])
+  })
+
+  it('a newer command waiting ends the 5xx retry wait, and the retry is skipped', async () => {
+    const ctrl = new AbortController()
+    const s = new SpotifySession({
+      fetch: nodeFetch,
+      urls: { accounts: fake.accountsUrl, api: fake.apiUrl },
+      now: () => now,
+      onRefreshToken: () => undefined,
+      // A pause is queued while the retry waits.
+      sleep: (_ms, signal) => {
+        ctrl.abort()
+        expect(signal).toBe(ctrl.signal)
+        return Promise.resolve()
+      },
+    })
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    fake.serverErrors = { count: 1, status: 503 }
+    const err = (await s.call({ method: 'PUT', path: '/me/player/shuffle', query: { state: true } }, ctrl.signal).catch((e: unknown) => e)) as SpotifyError
+    expect(err.code).toBe('server')
+    expect(fake.calls((r) => r.path === '/v1/me/player/shuffle')).toHaveLength(1)
+    // Already cancelled before the 5xx: no wait at all.
+    fake.serverErrors = { count: 1, status: 503 }
+    await s.call({ method: 'GET', path: '/me/player/devices' }, ctrl.signal).catch(() => undefined)
+    expect(fake.calls((r) => r.path === '/v1/me/player/devices')).toHaveLength(1)
+  })
+
+  it('a Disconnect during the 5xx retry wait: the retry is not sent with the old token', async () => {
+    let s: SpotifySession | null = null
+    s = new SpotifySession({ fetch: nodeFetch, urls: { accounts: fake.accountsUrl, api: fake.apiUrl }, now: () => now, onRefreshToken: () => undefined, sleep: () => (s?.clear(), Promise.resolve()) })
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    fake.serverErrors = { count: 1, status: 503 }
+    const err = (await s.call({ method: 'GET', path: '/me/player/devices' }).catch((e: unknown) => e)) as SpotifyError
+    expect(err.code).toBe('not-connected')
+    expect(fake.calls((r) => r.path === '/v1/me/player/devices')).toHaveLength(1)
+  })
+
+  it('a refresh answer cut off mid-body is a network error: the saved sign-in is kept', async () => {
+    const cut: FetchLike = async (url, init) => {
+      const res = await fetch(url, init)
+      if (!url.endsWith('/api/token')) return res
+      return { status: res.status, headers: res.headers, text: () => Promise.reject(new TypeError('terminated')) }
+    }
+    const s = session(cut)
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    const err = (await s.call({ method: 'GET', path: '/me' }).catch((e: unknown) => e)) as SpotifyError
+    expect(err.code).toBe('network')
+    expect(s.connected).toBe(true)
+    expect(saved).toEqual([])
+  })
+
+  it('a Disconnect while the sign-in code is being exchanged wins: no tokens are kept or saved', async () => {
+    let s: SpotifySession | null = null
+    const slow: FetchLike = async (url, init) => {
+      const res = await fetch(url, init)
+      if (url.endsWith('/api/token')) s?.clear() // the operator pressed Disconnect meanwhile
+      return res
+    }
+    s = session(slow)
+    const verifier = createVerifier()
+    const redirect = 'http://127.0.0.1:1/callback'
+    const auth = await fetch(authorizeUrl(fake.accountsUrl, { clientId: fake.clientId, redirectUri: redirect, challenge: challengeFor(verifier), state: 's' }), { redirect: 'manual' })
+    const code = new URL(auth.headers.get('location') ?? '').searchParams.get('code') ?? ''
+    expect(code).not.toBe('')
+    const err = (await s.exchangeCode(fake.clientId, code, verifier, redirect).catch((e: unknown) => e)) as SpotifyError
+    expect(err.code).toBe('not-connected')
+    expect(s.connected).toBe(false)
+    expect(saved).toEqual([])
   })
 
   it('a 429 blocks the shared rate gate for its Retry-After', async () => {

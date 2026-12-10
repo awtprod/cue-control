@@ -44,8 +44,28 @@ export function spotifyUrls(env: Record<string, string | undefined>, warn: (m: s
 export const REFRESH_MARGIN_MS = 5 * 60_000
 /** One HTTP request to Spotify, at most. */
 export const REQUEST_TIMEOUT_MS = 8_000
-/** A 5xx answer to a GET or PUT is tried once more after this long. */
+/** A 5xx answer to a GET or PUT (but play) is tried once more after this long. */
 export const SERVER_RETRY_MS = 500
+
+/** Requests whose second try could do something the first already did: never retried on a 5xx. */
+function retryable(req: ApiRequest): boolean {
+  // A play that took effect before its 5xx would start the playlist again (or reshuffle it).
+  return req.method !== 'POST' && req.path !== '/me/player/play'
+}
+
+/** `setTimeout` that ends early when `signal` aborts. */
+function timer(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve()
+    const t = setTimeout(done, ms)
+    function done() {
+      clearTimeout(t)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    signal?.addEventListener('abort', done, { once: true })
+  })
+}
 
 /**
  * Spotify's rate limit for this account: a 429's Retry-After, shared by everything that calls
@@ -111,8 +131,8 @@ export interface SpotifySessionDeps {
   /** A new refresh token to keep (rotation, or a fresh sign-in); null when the sign-in is gone. */
   onRefreshToken: (refreshToken: string | null) => void
   log?: { warn(m: string): void }
-  /** Waits before a 5xx is tried again (tests). Default: a timer. */
-  sleep?: (ms: number) => Promise<void>
+  /** Waits before a 5xx is tried again, ending early when `signal` aborts (tests). Default: a timer. */
+  sleep?: (ms: number, signal: AbortSignal | undefined) => Promise<void>
 }
 
 /** Read Retry-After (seconds, or an HTTP date) as ms; Spotify sends seconds. */
@@ -207,7 +227,10 @@ export class SpotifySession {
 
   /** Exchange an authorization code from the browser sign-in for tokens (PKCE: no client secret). */
   async exchangeCode(clientId: string, code: string, verifier: string, redirectUri: string): Promise<void> {
+    const generation = this.generation
     const answer = await this.tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: redirectUri, client_id: clientId, code_verifier: verifier }, null)
+    // Disconnect or a new Client ID while the code was being exchanged: that wins, keep nothing.
+    if (generation !== this.generation) throw new SpotifyError('not-connected', 'Spotify was disconnected during the sign-in.')
     this.generation++
     this.clientId = clientId
     this.tokens = answer
@@ -265,7 +288,13 @@ export class SpotifySession {
     } catch (err) {
       throw networkError(err)
     }
-    const text = await res.text().catch(() => '')
+    let text: string
+    try {
+      text = await res.text()
+    } catch (err) {
+      // The answer was cut off: a network problem, not a refused sign-in (which would forget it).
+      throw networkError(err)
+    }
     let body: TokenAnswer = {}
     try {
       body = JSON.parse(text) as TokenAnswer
@@ -286,11 +315,13 @@ export class SpotifySession {
 
   /**
    * One Web API call. Answers parsed JSON, or null for an empty answer (204). A 401 refreshes the
-   * token once and tries again; a 5xx to a GET or PUT (both idempotent) is tried once more after
-   * SERVER_RETRY_MS. Nothing else is retried here: a 429 blocks `rate` for its Retry-After and the
-   * caller decides (the error carries `retryAfterMs`).
+   * token once and tries again; a 5xx to an idempotent request (a GET or PUT, but not play) is
+   * tried once more after SERVER_RETRY_MS, unless `signal` aborts first (a newer command, such as a
+   * pause, is waiting): then the 5xx is the answer. Nothing else is retried here: a 429 blocks
+   * `rate` for its Retry-After and the caller decides (the error carries `retryAfterMs`).
    */
-  async call<T = unknown>(req: ApiRequest): Promise<T | null> {
+  async call<T = unknown>(req: ApiRequest, signal?: AbortSignal): Promise<T | null> {
+    const generation = this.generation
     let token = await this.accessToken()
     let refreshed = false
     let retried = false
@@ -301,12 +332,19 @@ export class SpotifySession {
         token = await this.accessToken(true)
         continue
       }
-      const text = await res.text().catch(() => '')
-      if (res.status >= 500 && !retried && req.method !== 'POST') {
+      let text: string
+      try {
+        text = await res.text()
+      } catch (err) {
+        throw networkError(err)
+      }
+      if (res.status >= 500 && !retried && retryable(req) && !signal?.aborted) {
         retried = true
         this.deps.log?.warn(`spotify: HTTP ${res.status} on ${req.method} ${req.path}; trying once more`)
-        await (this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(SERVER_RETRY_MS)
-        continue
+        await (this.deps.sleep ?? timer)(SERVER_RETRY_MS, signal)
+        // Disconnected (or another Client ID) meanwhile: never send the old token again.
+        if (generation !== this.generation) throw new SpotifyError('not-connected', 'Spotify was disconnected.')
+        if (!signal?.aborted) continue
       }
       if (res.status >= 200 && res.status < 300) {
         if (text.trim() === '') return null

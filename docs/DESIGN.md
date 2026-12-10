@@ -653,12 +653,15 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
 - **Connection (per computer, not per show; `src/main/spotify/`).** The Client ID and the refresh
   token live in `userData/spotify.json` (mode 0600), the token encrypted with Electron
   `safeStorage`. Where the system offers no encryption the token is kept in memory only and the
-  Setup tab says so. Sign-in is the authorization-code flow with PKCE (S256) and a random `state`:
+  Setup tab says so. A Disconnect or a new Client ID while a sign-in code is being exchanged
+  wins: the exchanged tokens are dropped. An answer cut off mid-body is a network error, which
+  keeps the saved sign-in. Sign-in is the authorization-code flow with PKCE (S256) and a random `state`:
   main opens the browser on Spotify's authorize page and listens once on `127.0.0.1:43819`
   (`SPOTIFY_REDIRECT_URI`, `http://127.0.0.1:43819/callback`; another free port when that one is
   busy, which Spotify accepts for loopback redirects) for at most 3 minutes. The listener answers
   only `GET /callback` with `Host: 127.0.0.1:<port>` and the right `state`; a wrong `state` gets a
-  400 and it keeps waiting. Its page ("connected, you can close this tab") has a strict CSP and no
+  400 and it keeps waiting; so does a request target that does not parse, and nothing a request
+  does can throw out of the handler (it runs in main). Its page ("connected, you can close this tab") has a strict CSP and no
   scripts, and it closes as soon as one answer has been taken. Scopes: `user-read-playback-state`,
   `user-modify-playback-state`. Access tokens are refreshed 5 minutes before they expire (one
   refresh at a time); a refresh that returns a new refresh token replaces the stored one (rotation);
@@ -667,8 +670,11 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   Spotify cue has no natural end (4.3): it lives until its release, a fixed duration, a stop or
   panic. Its fades are declarative; main's player steps the volume.
 - **Start.** After the pre-wait the player, in order: finds the device (by name, else the active
-  one), transfers playback to it if it is not active, sets shuffle, sets repeat to `context`, sets
-  the volume to 0 (or straight to the target when the fade-in is 0), starts the playlist (from its
+  one); if it is not the active one, sets its volume to the start level (0, or straight to the
+  target when the fade-in is 0) and then transfers playback to it (a transfer keeps playing, so
+  whatever played is heard there at that level; when Spotify will not set the volume of a device
+  that is not active, playback is paused before the transfer instead); sets shuffle, sets repeat to
+  `context`, sets the start volume if it has not yet, starts the playlist (from its
   first track when `startFrom` is `beginning` and shuffle is off; with shuffle on Spotify picks the
   first track; `resume` carries on when Spotify is already on that playlist), then steps the volume
   up over the fade-in. Shuffle and repeat are best effort: one that is refused (other than for
@@ -686,20 +692,27 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   its end pauses when the fade-out time is over; the cue shows a warning.
 - **End.** Fade-out steps down, then pauses, then puts the volume back to the cue's level so the
   next manual play is not silent. A pause (and that volume restore) is always sent at least once,
-  whatever a `Retry-After` says: silencing the device matters more than another 429. The Web API
-  client tries a 5xx answer to a GET or PUT once more after 500 ms.
+  whatever a `Retry-After` says: silencing the device matters more than another 429. Until Spotify
+  confirms a pause, the music stays tracked as playing: a failed pause is reported on the cue, the
+  volume is not put back (that would make a cue that has just faded out loud again), and Panic,
+  stop-all or quitting try the pause again. The Web API
+  client tries a 5xx answer to a GET or PUT once more after 500 ms, except play (a play that took
+  effect before its 5xx would restart or reshuffle the playlist), and not when a newer command is
+  already waiting (the wait ends and the 5xx is the answer).
 - **Takeover, not replacement.** Spotify plays one thing at a time per account, so a starting
   Spotify cue takes over every live started Spotify instance (`takesOver`), whatever its release
   and even mid-fade-out. Those instances end at once without a stop command: the new cue changes
   what plays without pausing in between. On the same device the volume ramps from where it is; on
-  another device the old device's volume is put back.
+  another device the old device's volume is put back as soon as the new cue's play has gone out.
 - **Whatever ends the last Spotify instance silences the device.** What plays always belongs to
   the newest instance: a start adopts it the moment it begins. So when that start is cancelled
   before its own music begins (it is released, stopped or panicked during its first requests), the
   command that cancelled it fades out, pauses or adopts the music that is really playing; when the
-  start fails, it pauses that music itself. A start that turned a device's volume down and then
-  did not play puts the cue's level back, and a fade-out cut short by a new cue on another device
-  gets its old device's level back.
+  start fails, it pauses that music itself, unless it had already been cancelled by a newer start,
+  which carries that music on. When a cue gives a device up early (a start that turned it down and
+  did not play, music moved off it, adopted music that is then stopped), the device goes back to
+  its own volume, as Spotify last reported it while no cue played on it, or else the newest cue's
+  level. A cue that ends normally puts back its own level.
 - **Failures never stall the show.** No network, not connected, a failed refresh, 403 (Premium
   needed), 404 (no active device), or a missing device end the cue cleanly with a clear message
   through `engine.spotifyProblem(instanceId, message, 'error')`, like a media error; a warning
