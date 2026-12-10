@@ -673,7 +673,9 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   one); if it is not the active one, sets its volume to the start level (0, or straight to the
   target when the fade-in is 0) and then transfers playback to it (a transfer keeps playing, so
   whatever played is heard there at that level; when Spotify will not set the volume of a device
-  that is not active, playback is paused before the transfer instead); sets shuffle, sets repeat to
+  that is not active, playback is paused before the transfer instead, and the old device gets its
+  level back right after that pause, while it is still the active one; if that pause fails, the
+  cue fails instead of moving loud music); sets shuffle, sets repeat to
   `context`, sets the start volume if it has not yet, starts the playlist (from its
   first track when `startFrom` is `beginning` and shuffle is off; with shuffle on Spotify picks the
   first track; `resume` carries on when Spotify is already on that playlist), then steps the volume
@@ -698,7 +700,11 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   stop-all or quitting try the pause again. The Web API
   client tries a 5xx answer to a GET or PUT once more after 500 ms, except play (a play that took
   effect before its 5xx would restart or reshuffle the playlist), and not when a newer command is
-  already waiting (the wait ends and the 5xx is the answer).
+  already waiting (the wait ends and the 5xx is the answer). A play (or a transfer) answered with a
+  5xx, a network error or no answer in time may still have taken effect: the cue fails, but its
+  music is tracked as playing and paused, and no volume is turned up under it; only a definite
+  refusal (4xx) means it did not start. A pause that Spotify refuses because that device is not
+  playing (404) is sent once more without a device, so playback that moved is paused wherever it is.
 - **Takeover, not replacement.** Spotify plays one thing at a time per account, so a starting
   Spotify cue takes over every live started Spotify instance (`takesOver`), whatever its release
   and even mid-fade-out. Those instances end at once without a stop command: the new cue changes
@@ -708,11 +714,14 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   the newest instance: a start adopts it the moment it begins. So when that start is cancelled
   before its own music begins (it is released, stopped or panicked during its first requests), the
   command that cancelled it fades out, pauses or adopts the music that is really playing; when the
-  start fails, it pauses that music itself, unless it had already been cancelled by a newer start,
-  which carries that music on. When a cue gives a device up early (a start that turned it down and
-  did not play, music moved off it, adopted music that is then stopped), the device goes back to
-  its own volume, as Spotify last reported it while no cue played on it, or else the newest cue's
-  level. A cue that ends normally puts back its own level.
+  start fails, it pauses that music itself. A start cancelled by any newer command (a release, a
+  Stop, Panic, a newer start, quitting) reports nothing, even when a request then fails: that
+  command decides what becomes of the music, and an error would cut a release's fade-out short.
+  When a cue gives a device up early (a start that turned it down and did not play, music moved
+  off it, adopted music that is then stopped), the device goes back to its own volume, as Spotify
+  last reported it while no cue played on it (never 0, and never a level the player set itself,
+  such as a fade's step that a failed restore left behind), or else the newest cue's level. A cue
+  that ends normally puts back its own level.
 - **Failures never stall the show.** No network, not connected, a failed refresh, 403 (Premium
   needed), 404 (no active device), or a missing device end the cue cleanly with a clear message
   through `engine.spotifyProblem(instanceId, message, 'error')`, like a media error; a warning
@@ -720,7 +729,8 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   commands run one at a time in order; a command for an instance that has since been taken over or
   ended is dropped.
 - **Test on device.** `spotify.test` plays the Inspector's cue on its device without firing it, and
-  `spotify.testStop` pauses it. Refused while a Spotify cue is live or when not connected.
+  `spotify.testStop` pauses it. Refused while a Spotify cue is live or when not connected. Both are
+  answered ("quitting") if the app quits before they have run.
 - **Quit.** Main pauses a playing Spotify (at most 2 s) when the app quits, including a cue that is
   still starting (it is paused once its play has gone out). Waits for a `Retry-After` end as soon
   as the player is disposed.

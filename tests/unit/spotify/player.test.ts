@@ -46,9 +46,13 @@ function setup(
   /** What is heard after every change while Spotify plays: on which device, how loud, which playlist. */
   const audible: Array<{ at: number; device: string | null; volume: number | null; context: string | null }> = []
   let fail: (req: ApiRequest) => Error | null = () => null
+  /** Fails a request after it took effect (the answer is lost: a 5xx, a dropped connection). */
+  let failAfter: (req: ApiRequest) => Error | null = () => null
   const answer = (req: ApiRequest): unknown => {
     const r = mutate(req)
+    const lost = failAfter(req)
     if (state.playing) audible.push({ at: Date.now() - t0, device: state.device, volume: state.device === null ? null : (state.volume[state.device] ?? null), context: state.context })
+    if (lost) throw lost
     return r
   }
   const mutate = (req: ApiRequest): unknown => {
@@ -86,7 +90,7 @@ function setup(
   })
   const volumes = () => calls.filter((c) => c.path === '/me/player/volume').map((c) => ({ at: c.at, v: Number(c.query['volume_percent']) }))
   const names = () => calls.map((c) => `${c.method} ${c.path}`)
-  return { player, calls, reports, volumes, names, setFail: (f: typeof fail) => (fail = f), devices, state, t0, audible }
+  return { player, calls, reports, volumes, names, setFail: (f: typeof fail) => (fail = f), setFailAfter: (f: typeof failAfter) => (failAfter = f), devices, state, t0, audible }
 }
 
 function cue(o: Partial<SpotifyCue> = {}): SpotifyCue {
@@ -608,13 +612,15 @@ describe('a start cancelled while its request is in flight', () => {
   })
 
   it('sends no volume step once it was cancelled, even with no wait before it', async () => {
-    const r = setup(TWO_DEVICES, SLOW)
-    r.player.handle(start('i1', cue({ deviceName: 'Lobby Speaker' }), 1_000))
-    await vi.advanceTimersByTimeAsync(100) // listing the devices
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('i1', cue(), 1_000))
+    await vi.advanceTimersByTimeAsync(350) // devices, shuffle; repeat in flight (300-450 ms) on the active device
+    expect(r.calls.at(-1)?.path).toBe('/me/player/repeat')
     r.player.handle({ kind: 'stop', instanceId: 'i1' })
     await vi.advanceTimersByTimeAsync(2_000)
-    expect(r.names()).toEqual(['GET /me/player/devices'])
-    expect(r.state.volume).toEqual({ d1: 50, d2: 30 })
+    // The start volume (0, for the fade-in) would come next, with no wait before it: it must not go out.
+    expect(r.names()).toEqual(['GET /me/player/devices', 'PUT /me/player/shuffle', 'PUT /me/player/repeat'])
+    expect(r.state.volume).toEqual({ d1: 50 })
   })
 })
 
@@ -666,5 +672,153 @@ describe('a pause that fails', () => {
     r.player.handle({ kind: 'stop-all' })
     await vi.advanceTimersByTimeAsync(1_000)
     expect(r.state.playing).toBe(false)
+  })
+})
+
+describe('a play whose answer is lost may have started the music', () => {
+  const lost502 = (req: ApiRequest) => (req.path === '/me/player/play' ? new SpotifyError('server', 'Spotify had a problem (HTTP 502). Try again.', 502) : null)
+
+  it('tracks it: the cue fails, the music is paused, and no volume is turned up under it', async () => {
+    const r = setup(undefined, SLOW)
+    r.setFailAfter(lost502) // it did start: only the answer was a 502
+    r.player.handle(start('A', cue(), 2_000))
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(r.reports).toEqual([{ id: 'A', message: 'Spotify had a problem (HTTP 502). Try again.', severity: 'error' }])
+    r.player.handle({ kind: 'stop', instanceId: 'A' }) // the engine ends the failed cue
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(r.state.playing).toBe(false)
+    // Heard only at the start level (0) until the pause: never turned back up while it played.
+    expect(r.audible.every((a) => a.volume === 0)).toBe(true)
+    expect(r.state.volume['d1']).toBe(50) // paused: the device's own level is back
+    r.player.handle({ kind: 'stop-all' })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(r.state.playing).toBe(false)
+  })
+
+  it('when the pause fails too, it stays tracked and Panic pauses it', async () => {
+    const r = setup(undefined, SLOW)
+    r.setFailAfter((req) => (req.path === '/me/player/play' ? new SpotifyError('network', 'Spotify did not answer in time (check the network).') : null))
+    let pauses = 0
+    r.setFail((req) => (req.path === '/me/player/pause' && pauses++ < 2 ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
+    r.player.handle(start('A', cue(), 2_000))
+    await vi.advanceTimersByTimeAsync(1_000)
+    r.player.handle({ kind: 'stop', instanceId: 'A' })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(r.state.playing).toBe(true)
+    expect(r.state.volume['d1']).toBe(0) // still playing: left at the start level
+    expect(r.player.playing).toBe(true)
+    r.player.handle({ kind: 'stop-all' })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(r.state.playing).toBe(false)
+    expect(r.player.playing).toBe(false)
+  })
+
+  it('a definite refusal (4xx) means it did not start: no pause, the volume goes back', async () => {
+    const r = setup(undefined, SLOW)
+    r.setFail((req) => (req.path === '/me/player/play' ? new SpotifyError('not-found', 'Spotify could not find it.', 404) : null))
+    r.player.handle(start('A', cue(), 2_000))
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(r.names()).not.toContain('PUT /me/player/pause')
+    expect(r.state.volume['d1']).toBe(50)
+    expect(r.player.playing).toBe(false)
+  })
+})
+
+describe('moving playback after a pause', () => {
+  it('puts the old device back while it is still active, before the transfer', async () => {
+    const r = setup(TWO_DEVICES, { ...SLOW, volumeNeedsActive: true })
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(r.state.volume['d1']).toBe(70)
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' }), 1_000, ['A']))
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(r.state).toMatchObject({ playing: true, device: 'd2', context: OTHER })
+    expect(r.state.volume).toEqual({ d1: 50, d2: 40 })
+  })
+
+  it('a pause before the move that fails ends the start: no transfer, and the music is paused where it is', async () => {
+    const r = setup(TWO_DEVICES, { ...SLOW, volumeNeedsActive: true })
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    const n = r.calls.length
+    r.setFail((req) => (req.path === '/me/player/pause' && req.query?.['device_id'] === undefined ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' }), 1_000, ['A']))
+    await vi.advanceTimersByTimeAsync(4_000)
+    const after = r.calls.slice(n).map((c) => `${c.method} ${c.path}`)
+    expect(after).not.toContain('PUT /me/player')
+    expect(after).not.toContain('PUT /me/player/play')
+    expect(r.reports.map((x) => [x.id, x.severity])).toEqual([['B', 'error']])
+    expect(r.state).toMatchObject({ playing: false, device: 'd1' })
+    expect(r.audible.filter((a) => a.device === 'd2')).toEqual([])
+  })
+})
+
+describe('a device’s own level', () => {
+  it('is never taken from a 0 that a failed restore left behind', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    let restores = 0
+    r.setFail((req) => (req.path === '/me/player/volume' && r.state.playing === false && restores++ === 0 ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
+    r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 1_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.state).toMatchObject({ playing: false })
+    expect(r.state.volume['d1']).toBe(0) // the restore after the pause failed
+    // The next cue fails before its music begins: the device goes back to its own level, not to 0.
+    r.setFail((req) => (req.path === '/me/player/play' ? new SpotifyError('not-found', 'Spotify could not find it.', 404) : null))
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER }), 1_000))
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.state.volume['d1']).toBe(50)
+  })
+})
+
+describe('a start cancelled by a newer command reports nothing', () => {
+  it('a release during a takeover’s start keeps its fade-out, even when a request then fails', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    const n = r.calls.length
+    let lists = 0
+    r.setFail((req) => (req.path === '/me/player/devices' && lists++ === 0 ? new SpotifyError('server', 'Spotify had a problem (HTTP 503). Try again.', 503) : null))
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER }), 0, ['A']))
+    await vi.advanceTimersByTimeAsync(50) // B lists the devices (0-150 ms): the answer will be a 503
+    r.player.handle({ kind: 'fade-out', instanceId: 'B', fadeOutMs: 1_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.reports).toEqual([])
+    // A's music (adopted by B) fades down before the pause, not cut off.
+    const steps = r.calls.slice(n).filter((c) => c.path === '/me/player/volume' && r.calls.indexOf(c) < r.calls.findIndex((x, i) => i >= n && x.path === '/me/player/pause'))
+    expect(steps.length).toBeGreaterThan(1)
+    expect(r.state.playing).toBe(false)
+  })
+})
+
+describe('the Inspector test when quitting', () => {
+  it('answers a test and a test-stop that were still waiting when the player is disposed', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue(), 2_000))
+    const tested = r.player.test(cue({ id: 'q9' }))
+    const stopped = r.player.testStop()
+    r.player.dispose()
+    const late = Symbol('late')
+    const settle = <T>(x: Promise<T>) => Promise.race([x, new Promise<typeof late>((res) => setTimeout(() => res(late), 10_000))])
+    const both = Promise.all([settle(tested), settle(stopped)])
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(await both).toEqual([
+      { ok: false, error: 'Cue Control is quitting.' },
+      { ok: false, error: 'Cue Control is quitting.' },
+    ])
+  })
+})
+
+describe('a pause the device refuses as not playing', () => {
+  it('pauses wherever playback is (it may have moved: a transfer whose answer was lost)', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue()))
+    await vi.advanceTimersByTimeAsync(2_000)
+    r.setFail((req) => (req.path === '/me/player/pause' && req.query?.['device_id'] !== undefined ? new SpotifyError('no-device', 'Device not found', 404) : null))
+    r.player.handle({ kind: 'stop', instanceId: 'A' })
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(r.state.playing).toBe(false)
+    expect(r.player.playing).toBe(false)
   })
 })

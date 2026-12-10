@@ -92,6 +92,19 @@ if (testHooks) {
           }
           tick()
         }),
+      // Every voice's level "now" (last 480 samples) every 5 ms, from before a GO: a test can then
+      // find when a voice became audible without racing the status polls that tell it its id.
+      traceAll: (ms: number) =>
+        new Promise<Array<{ at: number; now: Record<string, number> }>>((resolve) => {
+          const out: Array<{ at: number; now: Record<string, number> }> = []
+          const end = performance.now() + Math.min(ms, 10_000)
+          const tick = () => {
+            out.push({ at: performance.timeOrigin + performance.now(), now: player.levels(480) })
+            if (performance.now() < end) window.setTimeout(tick, 5)
+            else resolve(out)
+          }
+          tick()
+        }),
       voices: () => {
         const at = performance.timeOrigin + performance.now()
         return player.voicesInfo().map((v) => ({ ...v, at }))
