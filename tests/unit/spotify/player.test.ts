@@ -25,23 +25,45 @@ interface Device {
   volume_percent: number | null
 }
 
-function setup(devices: Device[] = [{ id: 'd1', name: 'Booth Laptop', is_active: true, supports_volume: true, volume_percent: 50 }]) {
+/**
+ * A fake Web API. `delayMs`: how long every request takes (the real one takes ~100-200 ms), so
+ * commands overlap the way they do in a show. `state` is what Spotify would be doing: whether it
+ * plays, on which device, and each device's volume.
+ */
+function setup(devices: Device[] = [{ id: 'd1', name: 'Booth Laptop', is_active: true, supports_volume: true, volume_percent: 50 }], opts: { delayMs?: number } = {}) {
   const t0 = Date.now()
   const calls: Call[] = []
   const reports: Array<{ id: string; message: string; severity: string }> = []
-  const state = { context: null as string | null }
+  const state = {
+    context: null as string | null,
+    playing: false,
+    device: devices.find((d) => d.is_active)?.id ?? null,
+    volume: Object.fromEntries(devices.map((d) => [d.id, d.volume_percent])) as Record<string, number | null>,
+  }
   let fail: (req: ApiRequest) => Error | null = () => null
+  const answer = (req: ApiRequest): unknown => {
+    const err = fail(req)
+    if (err) throw err
+    const dev = typeof req.query?.['device_id'] === 'string' ? req.query['device_id'] : state.device
+    if (req.path === '/me/player/devices') return { devices: devices.map((d) => ({ ...d, is_active: d.id === state.device, volume_percent: state.volume[d.id] ?? null })) }
+    if (req.method === 'GET' && req.path === '/me/player') return { context: state.context ? { uri: state.context } : null }
+    if (req.path === '/me/player') state.device = (req.body as { device_ids: string[] }).device_ids[0] ?? state.device
+    if (req.path === '/me/player/play') {
+      state.context = (req.body as { context_uri?: string } | undefined)?.context_uri ?? state.context
+      state.device = dev
+      state.playing = true
+    }
+    if (req.path === '/me/player/pause') state.playing = false
+    if (req.path === '/me/player/volume' && dev !== null) state.volume[dev] = Number(req.query?.['volume_percent'])
+    return null
+  }
   const player = new SpotifyPlayer({
     api: {
-      call: <T>(req: ApiRequest): Promise<T | null> => {
+      call: async <T>(req: ApiRequest): Promise<T | null> => {
         const query = Object.fromEntries(Object.entries(req.query ?? {}).map(([k, v]) => [k, String(v)]))
         calls.push({ at: Date.now() - t0, method: req.method, path: req.path, query, body: req.body })
-        const err = fail(req)
-        if (err) return Promise.reject(err)
-        if (req.path === '/me/player/devices') return Promise.resolve({ devices } as T)
-        if (req.method === 'GET' && req.path === '/me/player') return Promise.resolve({ context: state.context ? { uri: state.context } : null } as T)
-        if (req.path === '/me/player/play') state.context = (req.body as { context_uri?: string } | undefined)?.context_uri ?? state.context
-        return Promise.resolve(null)
+        if (opts.delayMs) await new Promise((r) => setTimeout(r, opts.delayMs))
+        return answer(req) as T | null
       },
     },
     report: (id, message, severity) => reports.push({ id, message, severity }),
@@ -51,7 +73,7 @@ function setup(devices: Device[] = [{ id: 'd1', name: 'Booth Laptop', is_active:
   })
   const volumes = () => calls.filter((c) => c.path === '/me/player/volume').map((c) => ({ at: c.at, v: Number(c.query['volume_percent']) }))
   const names = () => calls.map((c) => `${c.method} ${c.path}`)
-  return { player, calls, reports, volumes, names, setFail: (f: typeof fail) => (fail = f), devices, state }
+  return { player, calls, reports, volumes, names, setFail: (f: typeof fail) => (fail = f), devices, state, t0 }
 }
 
 function cue(o: Partial<SpotifyCue> = {}): SpotifyCue {
@@ -317,5 +339,171 @@ describe('the Inspector test', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(await result).toMatchObject({ ok: false, error: expect.stringMatching(/No active Spotify device/) })
     expect(r.reports).toEqual([])
+  })
+})
+
+// Review round 1: a slow Spotify (150 ms a request) lets commands overlap the way they do in a show.
+const SLOW = { delayMs: 150 }
+const TWO_DEVICES: Device[] = [
+  { id: 'd1', name: 'Booth Laptop', is_active: true, supports_volume: true, volume_percent: 50 },
+  { id: 'd2', name: 'Lobby Speaker', is_active: false, supports_volume: true, volume_percent: 30 },
+]
+
+describe('whatever ends the last Spotify instance silences the device', () => {
+  it('a takeover released before its music began (GO on a light cue) fades out and pauses the music it took over', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(r.state.playing).toBe(true)
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40 }), 1_000, ['A']))
+    await vi.advanceTimersByTimeAsync(200) // B is still listing the devices
+    r.player.handle({ kind: 'fade-out', instanceId: 'B', fadeOutMs: 1_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(r.state.playing).toBe(false)
+    expect(r.player.playing).toBe(false)
+    // It faded (from where A was) rather than cutting, and the level is back for the next manual play.
+    const pauseAt = r.calls.findIndex((c) => c.path === '/me/player/pause')
+    const steps = r.calls.slice(0, pauseAt).filter((c) => c.path === '/me/player/volume').map((c) => Number(c.query['volume_percent']))
+    expect(steps.at(-1)).toBe(0)
+    expect(r.state.volume['d1']).toBe(70)
+  })
+
+  it('at any moment of a takeover, a Stop or a release of the new cue leaves nothing playing', async () => {
+    for (const end of ['stop', 'fade-out'] as const) {
+      for (const at of [0, 100, 200, 350, 500, 650, 800, 1_000, 1_500]) {
+        const r = setup(undefined, SLOW)
+        r.player.handle(start('A', cue({ volumePercent: 70 })))
+        await vi.advanceTimersByTimeAsync(2_000)
+        r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40 }), 1_000, ['A']))
+        await vi.advanceTimersByTimeAsync(at)
+        r.player.handle(end === 'stop' ? { kind: 'stop', instanceId: 'B' } : { kind: 'fade-out', instanceId: 'B', fadeOutMs: 500, curve: 'linear' })
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect({ end, at, playing: r.state.playing }).toEqual({ end, at, playing: false })
+        expect(r.player.playing).toBe(false)
+      }
+    }
+  })
+
+  it('a takeover that fails pauses what it took over', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue()))
+    await vi.advanceTimersByTimeAsync(2_000)
+    r.setFail((req) => (req.path === '/me/player/play' ? new SpotifyError('not-found', 'Spotify could not find it.', 404) : null))
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER }), 0, ['A']))
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.reports).toEqual([{ id: 'B', message: 'Spotify could not find it.', severity: 'error' }])
+    expect(r.state.playing).toBe(false)
+  })
+})
+
+describe('a long Retry-After never holds a pause', () => {
+  it('a fade-out ends on time: steps a 60 s Retry-After would hold are skipped and it pauses at the fade end', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 80 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    let limited = 0
+    r.setFail((req) => (req.path === '/me/player/volume' && limited++ === 0 ? new SpotifyError('rate-limited', 'limited', 429, 60_000) : null))
+    const t = Date.now() - r.t0
+    r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 3_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(4_000)
+    const pause = r.calls.find((c) => c.path === '/me/player/pause')
+    expect(pause).toBeDefined()
+    expect(pause!.at - t).toBeLessThanOrEqual(3_000 + VOLUME_STEP_MS)
+    expect(r.state.playing).toBe(false)
+  })
+
+  it('a Stop and a panic during a long Retry-After still try the pause at once', async () => {
+    for (const cmd of [{ kind: 'stop', instanceId: 'A' }, { kind: 'stop-all' }] as const) {
+      const r = setup(undefined, SLOW)
+      r.player.handle(start('A', cue({ volumePercent: 80 })))
+      await vi.advanceTimersByTimeAsync(2_000)
+      let limited = 0
+      r.setFail((req) => (req.path === '/me/player/volume' && limited++ === 0 ? new SpotifyError('rate-limited', 'limited', 429, 60_000) : null))
+      r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 10_000, curve: 'linear' })
+      await vi.advanceTimersByTimeAsync(1_000) // the first step was refused: blocked for 60 s
+      r.player.handle(cmd)
+      await vi.advanceTimersByTimeAsync(400)
+      expect(r.state.playing).toBe(false)
+    }
+  })
+})
+
+describe('the device volume is put back on every way out', () => {
+  it('a fade-in start cancelled after it set the volume to 0 but before play puts the cue level back and does not play', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('i1', cue({ volumePercent: 60 }), 2_000))
+    // devices, shuffle, repeat, then volume 0 (in flight from 450 to 600 ms), then play.
+    await vi.advanceTimersByTimeAsync(500)
+    expect(r.calls.at(-1)?.query).toMatchObject({ volume_percent: '0' })
+    r.player.handle({ kind: 'stop', instanceId: 'i1' })
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.names()).not.toContain('PUT /me/player/play')
+    expect(r.state.playing).toBe(false)
+    expect(r.state.volume['d1']).toBe(60)
+  })
+
+  it('a fade-out cut short by a new cue on another device puts the old device back to its level', async () => {
+    const r = setup(TWO_DEVICES, SLOW)
+    r.player.handle(start('A', cue({ volumePercent: 70 })))
+    await vi.advanceTimersByTimeAsync(2_000)
+    r.player.handle({ kind: 'fade-out', instanceId: 'A', fadeOutMs: 4_000, curve: 'linear' })
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(r.state.volume['d1']).toBeLessThan(70)
+    r.player.handle(start('B', cue({ id: 'q2', playlist: OTHER, volumePercent: 40, deviceName: 'Lobby Speaker' })))
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(r.state).toMatchObject({ playing: true, device: 'd2', context: OTHER })
+    expect(r.state.volume).toEqual({ d1: 70, d2: 40 })
+  })
+})
+
+describe('shuffle and repeat are best effort', () => {
+  it('a refused shuffle does not fail the cue: it is tried again after play, then a warning', async () => {
+    const r = setup(undefined, SLOW)
+    r.setFail((req) => (req.path === '/me/player/shuffle' ? new SpotifyError('server', 'Spotify had a problem (HTTP 502). Try again.', 502) : null))
+    r.player.handle(start('i1', cue({ shuffle: true })))
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.state.playing).toBe(true)
+    expect(r.names().filter((n) => n === 'PUT /me/player/shuffle')).toHaveLength(2)
+    expect(r.reports).toEqual([{ id: 'i1', message: 'Spotify did not take shuffle; the playlist plays anyway.', severity: 'warning' }])
+  })
+
+  it('a repeat refused before play and taken after it: no warning', async () => {
+    const r = setup(undefined, SLOW)
+    let n = 0
+    r.setFail((req) => (req.path === '/me/player/repeat' && n++ === 0 ? new SpotifyError('no-device', 'No active Spotify device.', 404) : null))
+    r.player.handle(start('i1', cue()))
+    await vi.advanceTimersByTimeAsync(3_000)
+    expect(r.state.playing).toBe(true)
+    const names = r.names()
+    expect(names.lastIndexOf('PUT /me/player/repeat')).toBeGreaterThan(names.indexOf('PUT /me/player/play'))
+    expect(r.reports).toEqual([])
+  })
+})
+
+describe('quitting', () => {
+  it('quitting while the first cue is still starting pauses it once it plays', async () => {
+    const r = setup(undefined, SLOW)
+    r.player.handle(start('i1', cue()))
+    await vi.advanceTimersByTimeAsync(400)
+    expect(r.player.playing).toBe(true) // index.ts only waits for the pause when this is true
+    const done = r.player.shutdown()
+    await vi.advanceTimersByTimeAsync(2_000)
+    await done
+    expect(r.state.playing).toBe(false)
+  })
+
+  it('a pause waiting out a Retry-After does not hold the queue once the player is disposed', async () => {
+    const r = setup()
+    r.player.handle(start('A', cue()))
+    await vi.advanceTimersByTimeAsync(0)
+    let n = 0
+    r.setFail((req) => (req.path === '/me/player/pause' && n++ === 0 ? new SpotifyError('rate-limited', 'limited', 429, 4_000) : null))
+    r.player.handle({ kind: 'stop', instanceId: 'A' })
+    await vi.advanceTimersByTimeAsync(100)
+    let idle = false
+    void r.player.idle().then(() => (idle = true))
+    r.player.dispose()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(idle).toBe(true)
   })
 })

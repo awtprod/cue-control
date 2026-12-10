@@ -158,4 +158,20 @@ describe('the Spotify connection', () => {
     expect(fake.requests.length).toBe(before)
     expect(fake.requests.find((r) => r.path.startsWith('/v1/playlists/'))?.query).toEqual({ fields: 'name' })
   })
+
+  it('name lookups stop at the first 429 and ask nothing while the rate limit (shared with cues) runs', async () => {
+    const s = service(new Map(), [])
+    s.start()
+    await s.setClientId(fake.clientId)
+    await s.connect()
+    fake.lookupRateLimit = { count: 5, retryAfterS: 30 }
+    const lookups = () => fake.requests.filter((r) => /^\/v1\/(playlists|albums)\//.test(r.path)).length
+    const uris = ['spotify:playlist:37i9dQZF1DXcBWIGoYBM5M', 'spotify:album:4aawyAB9vmqN3uQ7FjRGTy', 'spotify:playlist:4aawyAB9vmqN3uQ7FjRGTy']
+    // Nothing answered: the names are left out (not null), so the cue list asks again later.
+    expect(await s.lookup(uris)).toEqual({})
+    expect(lookups()).toBe(1)
+    expect(s.session.rate.remaining()).toBeGreaterThan(25_000)
+    await s.lookup(uris)
+    expect(lookups()).toBe(1)
+  })
 })

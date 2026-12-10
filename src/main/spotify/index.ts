@@ -17,7 +17,7 @@ const QUIT_PAUSE_MS = 2_000
 export const register: SliceRegister = (ctx: MainContext) => {
   const log = ctx.log.child('spotify')
   const disposers: Array<() => void> = []
-  const urls = spotifyUrls(process.env, (m) => log.warn(m))
+  const urls = spotifyUrls(process.env, (m) => log.warn(m), app.isPackaged)
   if (urls.api !== 'https://api.spotify.com/v1') log.warn(`using a test Spotify server at ${urls.api}`)
 
   const store = new SpotifyStore({
@@ -46,6 +46,7 @@ export const register: SliceRegister = (ctx: MainContext) => {
     report: (instanceId, message, severity) => ctx.engine.spotifyProblem(instanceId, message, severity),
     devices: (devices) => service.setDevices(devices),
     now: () => ctx.clock(),
+    rate: service.session.rate,
     sleep: abortableSleep,
     log,
   })
@@ -84,7 +85,8 @@ export const register: SliceRegister = (ctx: MainContext) => {
       }
     }
     service.dispose()
-    // Quitting while a cue plays: pause it, so Spotify does not play on after Cue Control has gone.
+    // Quitting while a cue plays (or is being started): pause it, so Spotify does not play on
+    // after Cue Control has gone.
     if (player.playing) {
       await Promise.race([player.shutdown(), new Promise((r) => setTimeout(r, QUIT_PAUSE_MS))])
     }

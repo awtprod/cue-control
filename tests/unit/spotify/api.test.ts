@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { errorForStatus, REFRESH_MARGIN_MS, retryAfterMs, SpotifyError, SpotifySession, spotifyUrls, type FetchLike } from '../../../src/main/spotify/api'
+import { errorForStatus, REFRESH_MARGIN_MS, retryAfterMs, SERVER_RETRY_MS, SPOTIFY_URLS, SpotifyError, SpotifySession, spotifyUrls, type FetchLike } from '../../../src/main/spotify/api'
 import { FakeSpotify } from '../../support/fakeSpotify'
 
 let fake: FakeSpotify
@@ -29,6 +29,15 @@ describe('test servers', () => {
     expect(spotifyUrls({ CUE_SPOTIFY_API_URL: 'http://127.0.0.1:5000/v1/', CUE_SPOTIFY_ACCOUNTS_URL: 'http://127.0.0.1:5000' })).toEqual({ api: 'http://127.0.0.1:5000/v1', accounts: 'http://127.0.0.1:5000' })
     const bad = spotifyUrls({ CUE_SPOTIFY_API_URL: 'https://evil.example/v1', CUE_SPOTIFY_ACCOUNTS_URL: 'http://localhost:1' }, (m) => warnings.push(m))
     expect(bad).toEqual({ api: 'https://api.spotify.com/v1', accounts: 'https://accounts.spotify.com' })
+    expect(warnings).toHaveLength(2)
+  })
+})
+
+describe('packaged builds', () => {
+  it('ignore the test server overrides altogether', () => {
+    const warnings: string[] = []
+    const urls = spotifyUrls({ CUE_SPOTIFY_API_URL: 'http://127.0.0.1:9/v1', CUE_SPOTIFY_ACCOUNTS_URL: 'http://127.0.0.1:9' }, (m) => warnings.push(m), true)
+    expect(urls).toEqual(SPOTIFY_URLS)
     expect(warnings).toHaveLength(2)
   })
 })
@@ -98,6 +107,27 @@ describe('tokens', () => {
     expect(saved).toEqual([null])
     const next = await s.call({ method: 'GET', path: '/me' }).catch((e: unknown) => e)
     expect((next as SpotifyError).code).toBe('not-connected')
+  })
+
+  it('a 5xx to a GET or PUT is tried once more after a short wait; a second one fails', async () => {
+    const waits: number[] = []
+    const s = new SpotifySession({ fetch: nodeFetch, urls: { accounts: fake.accountsUrl, api: fake.apiUrl }, now: () => now, onRefreshToken: () => undefined, sleep: (ms) => (waits.push(ms), Promise.resolve()) })
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    fake.serverErrors = { count: 1, status: 503 }
+    expect(await s.call({ method: 'GET', path: '/me/player/devices' })).toMatchObject({ devices: expect.any(Array) })
+    expect(waits).toEqual([SERVER_RETRY_MS])
+    fake.serverErrors = { count: 2, status: 502 }
+    const err = (await s.call({ method: 'PUT', path: '/me/player/pause' }).catch((e: unknown) => e)) as SpotifyError
+    expect(err.code).toBe('server')
+    expect(fake.calls((r) => r.path === '/v1/me/player/pause')).toHaveLength(2)
+  })
+
+  it('a 429 blocks the shared rate gate for its Retry-After', async () => {
+    const s = session()
+    s.restore(fake.clientId, fake.issue().refreshToken)
+    fake.rateLimit = { count: 1, retryAfterS: 7 }
+    await s.call({ method: 'PUT', path: '/me/player/volume', query: { volume_percent: 10 } }).catch(() => undefined)
+    expect(s.rate.remaining()).toBe(7_000)
   })
 
   it('no network keeps the sign-in (it is not the sign-in that failed)', async () => {

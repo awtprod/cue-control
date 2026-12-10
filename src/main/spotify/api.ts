@@ -16,13 +16,18 @@ export const SPOTIFY_URLS: Readonly<SpotifyUrls> = Object.freeze({ accounts: 'ht
 
 /**
  * The URLs to use. `CUE_SPOTIFY_ACCOUNTS_URL` / `CUE_SPOTIFY_API_URL` exist for the tests' fake
- * server and are honoured only when they point at this computer (http://127.0.0.1:<port>), so an
- * environment variable can never send tokens anywhere else.
+ * server and are honoured only in an unpackaged (development or test) build, and only when they
+ * point at this computer (http://127.0.0.1:<port>), so an environment variable can never send
+ * tokens anywhere else.
  */
-export function spotifyUrls(env: Record<string, string | undefined>, warn: (m: string) => void = () => undefined): SpotifyUrls {
+export function spotifyUrls(env: Record<string, string | undefined>, warn: (m: string) => void = () => undefined, packaged = false): SpotifyUrls {
   const pick = (name: string, fallback: string): string => {
     const v = env[name]
     if (v === undefined || v === '') return fallback
+    if (packaged) {
+      warn(`${name} ignored: test servers are only for development builds`)
+      return fallback
+    }
     try {
       const u = new URL(v)
       if (u.protocol === 'http:' && u.hostname === '127.0.0.1') return v.replace(/\/+$/, '')
@@ -39,6 +44,25 @@ export function spotifyUrls(env: Record<string, string | undefined>, warn: (m: s
 export const REFRESH_MARGIN_MS = 5 * 60_000
 /** One HTTP request to Spotify, at most. */
 export const REQUEST_TIMEOUT_MS = 8_000
+/** A 5xx answer to a GET or PUT is tried once more after this long. */
+export const SERVER_RETRY_MS = 500
+
+/**
+ * Spotify's rate limit for this account: a 429's Retry-After, shared by everything that calls
+ * Spotify (the player's commands and volume steps, the cue list's name lookups).
+ */
+export class RateGate {
+  private until = Number.NEGATIVE_INFINITY
+  constructor(private readonly now: () => number) {}
+  /** Spotify asked us to wait `ms` from now. */
+  block(ms: number): void {
+    this.until = Math.max(this.until, this.now() + ms)
+  }
+  /** How long Spotify still asks us to wait (0 when it does not). */
+  remaining(): number {
+    return Math.max(0, this.until - this.now())
+  }
+}
 
 export type SpotifyErrorCode = 'network' | 'not-connected' | 'auth' | 'premium' | 'no-device' | 'rate-limited' | 'forbidden' | 'not-found' | 'bad-request' | 'server'
 
@@ -87,6 +111,8 @@ export interface SpotifySessionDeps {
   /** A new refresh token to keep (rotation, or a fresh sign-in); null when the sign-in is gone. */
   onRefreshToken: (refreshToken: string | null) => void
   log?: { warn(m: string): void }
+  /** Waits before a 5xx is tried again (tests). Default: a timer. */
+  sleep?: (ms: number) => Promise<void>
 }
 
 /** Read Retry-After (seconds, or an HTTP date) as ms; Spotify sends seconds. */
@@ -153,8 +179,12 @@ export class SpotifySession {
   private tokens: TokenSet | null = null
   private refreshing: Promise<TokenSet> | null = null
   private generation = 0
+  /** Every 429 the Web API answers blocks this gate for its Retry-After. */
+  readonly rate: RateGate
 
-  constructor(private readonly deps: SpotifySessionDeps) {}
+  constructor(private readonly deps: SpotifySessionDeps) {
+    this.rate = new RateGate(() => deps.now())
+  }
 
   get connected(): boolean {
     return this.clientId !== null && this.tokens !== null
@@ -256,18 +286,28 @@ export class SpotifySession {
 
   /**
    * One Web API call. Answers parsed JSON, or null for an empty answer (204). A 401 refreshes the
-   * token once and tries again. Never retries anything else: the caller decides (429 carries
-   * `retryAfterMs`).
+   * token once and tries again; a 5xx to a GET or PUT (both idempotent) is tried once more after
+   * SERVER_RETRY_MS. Nothing else is retried here: a 429 blocks `rate` for its Retry-After and the
+   * caller decides (the error carries `retryAfterMs`).
    */
   async call<T = unknown>(req: ApiRequest): Promise<T | null> {
     let token = await this.accessToken()
-    for (let attempt = 0; ; attempt++) {
+    let refreshed = false
+    let retried = false
+    for (;;) {
       const res = await this.send(req, token)
-      if (res.status === 401 && attempt === 0) {
+      if (res.status === 401 && !refreshed) {
+        refreshed = true
         token = await this.accessToken(true)
         continue
       }
       const text = await res.text().catch(() => '')
+      if (res.status >= 500 && !retried && req.method !== 'POST') {
+        retried = true
+        this.deps.log?.warn(`spotify: HTTP ${res.status} on ${req.method} ${req.path}; trying once more`)
+        await (this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(SERVER_RETRY_MS)
+        continue
+      }
       if (res.status >= 200 && res.status < 300) {
         if (text.trim() === '') return null
         try {
@@ -276,7 +316,9 @@ export class SpotifySession {
           return null
         }
       }
-      throw errorForStatus(res.status, text, retryAfterMs(res.headers.get('retry-after'), this.deps.now()))
+      const err = errorForStatus(res.status, text, retryAfterMs(res.headers.get('retry-after'), this.deps.now()))
+      if (err.code === 'rate-limited') this.rate.block(err.retryAfterMs ?? 1_000)
+      throw err
     }
   }
 

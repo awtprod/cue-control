@@ -9,6 +9,9 @@ import { authorize, type AuthorizeOptions } from './auth'
 import { toDevice } from './player'
 import type { SpotifyStore } from './store'
 
+/** Failures that say nothing about the playlist itself. */
+const TRANSIENT: ReadonlySet<string> = new Set(['network', 'not-connected', 'auth', 'rate-limited', 'server'])
+
 export interface SpotifyServiceDeps {
   fetch: FetchLike
   urls: SpotifyUrls
@@ -165,7 +168,12 @@ export class SpotifyService {
     return this.update({ devices, devicesError: null })
   }
 
-  /** Playlist and album names for the cue list (cached for this run). Unknown or failed: null. */
+  /**
+   * Playlist and album names for the cue list (cached for this run). Unknown: null. A name that
+   * could not be asked for now (no network, rate limit) is left out, so it is asked again later.
+   * Names are nice to have: nothing is asked while Spotify's rate limit runs (it is shared with the
+   * player, whose cues matter more), and the first 429 ends the lookup.
+   */
   async lookup(uris: readonly string[]): Promise<Record<string, string | null>> {
     const out: Record<string, string | null> = {}
     for (const uri of new Set(uris)) {
@@ -176,8 +184,8 @@ export class SpotifyService {
         out[uri] = known
         continue
       }
+      if (!this.session.connected || this.session.rate.remaining() > 0) break
       out[uri] = null
-      if (!this.session.connected) continue
       try {
         const path = link.kind === 'playlist' ? `/playlists/${link.id}` : `/albums/${link.id}`
         const answer = await this.session.call<{ name?: unknown }>({ method: 'GET', path, query: link.kind === 'playlist' ? { fields: 'name' } : {} })
@@ -187,7 +195,11 @@ export class SpotifyService {
         }
       } catch (err) {
         this.deps.log.warn(`spotify: no name for ${uri}: ${(err as Error).message}`)
-        if (err instanceof SpotifyError && (err.code === 'network' || err.code === 'not-connected' || err.code === 'auth')) break
+        // A passing failure is not an answer: leave the name out, so it is asked again later.
+        if (err instanceof SpotifyError && TRANSIENT.has(err.code)) {
+          delete out[uri]
+          if (err.code !== 'server') break
+        }
       }
     }
     return out

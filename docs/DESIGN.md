@@ -671,20 +671,35 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   the volume to 0 (or straight to the target when the fade-in is 0), starts the playlist (from its
   first track when `startFrom` is `beginning` and shuffle is off; with shuffle on Spotify picks the
   first track; `resume` carries on when Spotify is already on that playlist), then steps the volume
-  up over the fade-in.
+  up over the fade-in. Shuffle and repeat are best effort: one that is refused (other than for
+  Premium, the sign-in or the network, which end the cue) is tried again after play, then the cue
+  gets a warning and plays anyway.
 - **Stepped fades.** Spotify takes the volume as a whole percent, so a fade is a series of
   `PUT /me/player/volume` calls at most every 250 ms (4 a second), following the cue's curve. A new
-  ramp cancels the one running. A 429 answer waits its `Retry-After` (up to 5 s once per command;
-  longer fails that command); volume steps pause until then. A device with
-  `supports_volume: false` gets no ramps: the cue starts at once, and its end pauses when the
-  fade-out time is over; the cue shows a warning.
+  command cancels the ramp running. A 429 blocks every Spotify request of the account for its
+  `Retry-After` (one gate shared by the player and the cue list's name lookups, which stop at the
+  first 429 and ask nothing while it runs). A command waits out a block of up to 5 s once; a
+  longer one fails that command. A fade never runs past its end: a step the block would hold past
+  the fade's end is skipped, and a fade-out goes on to its pause on time (at most one step, 250 ms,
+  late) instead of waiting. A fade-in's last step waits for the block, since any newer command
+  cancels it. A device with `supports_volume: false` gets no ramps: the cue starts at once, and
+  its end pauses when the fade-out time is over; the cue shows a warning.
 - **End.** Fade-out steps down, then pauses, then puts the volume back to the cue's level so the
-  next manual play is not silent.
+  next manual play is not silent. A pause (and that volume restore) is always sent at least once,
+  whatever a `Retry-After` says: silencing the device matters more than another 429. The Web API
+  client tries a 5xx answer to a GET or PUT once more after 500 ms.
 - **Takeover, not replacement.** Spotify plays one thing at a time per account, so a starting
   Spotify cue takes over every live started Spotify instance (`takesOver`), whatever its release
   and even mid-fade-out. Those instances end at once without a stop command: the new cue changes
   what plays without pausing in between. On the same device the volume ramps from where it is; on
   another device the old device's volume is put back.
+- **Whatever ends the last Spotify instance silences the device.** What plays always belongs to
+  the newest instance: a start adopts it the moment it begins. So when that start is cancelled
+  before its own music begins (it is released, stopped or panicked during its first requests), the
+  command that cancelled it fades out, pauses or adopts the music that is really playing; when the
+  start fails, it pauses that music itself. A start that turned a device's volume down and then
+  did not play puts the cue's level back, and a fade-out cut short by a new cue on another device
+  gets its old device's level back.
 - **Failures never stall the show.** No network, not connected, a failed refresh, 403 (Premium
   needed), 404 (no active device), or a missing device end the cue cleanly with a clear message
   through `engine.spotifyProblem(instanceId, message, 'error')`, like a media error; a warning
@@ -693,7 +708,9 @@ It needs Spotify Premium and a Spotify app the operator registers themselves (RE
   ended is dropped.
 - **Test on device.** `spotify.test` plays the Inspector's cue on its device without firing it, and
   `spotify.testStop` pauses it. Refused while a Spotify cue is live or when not connected.
-- **Quit.** Main pauses a playing Spotify (at most 2 s) when the app quits.
+- **Quit.** Main pauses a playing Spotify (at most 2 s) when the app quits, including a cue that is
+  still starting (it is paused once its play has gone out). Waits for a `Retry-After` end as soon
+  as the player is disposed.
 - **Licensing.** Spotify's consumer terms are for personal, non-commercial use. Cue Control says so
   in Setup; playing Spotify to an audience is the operator's responsibility.
 
@@ -992,7 +1009,8 @@ and the localhost websocket to `connect-src`, for the Vite client.
 Renderers never talk to Spotify: every Spotify request is made by main (`net.fetch`), so the CSP
 above is unchanged. The Spotify sign-in listener (4.9) is the app's only HTTP listener: bound to
 127.0.0.1, one answer, at most 3 minutes. `CUE_SPOTIFY_ACCOUNTS_URL` and `CUE_SPOTIFY_API_URL`
-point main at the tests' fake Spotify server and are honoured only for `http://127.0.0.1` URLs.
+point main at the tests' fake Spotify server; they are honoured only in an unpackaged build
+(`!app.isPackaged`) and only for `http://127.0.0.1` URLs.
 
 ## 7. Lighting output
 

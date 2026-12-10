@@ -54,6 +54,10 @@ export class FakeSpotify {
   rateLimit = { count: 0, retryAfterS: 1 }
   /** Every refresh fails with invalid_grant (a revoked sign-in). */
   refreshFails = false
+  /** The next `count` Web API requests answer this 5xx. */
+  serverErrors = { count: 0, status: 503 }
+  /** The next `count` playlist/album name lookups answer 429 with this Retry-After (seconds). */
+  lookupRateLimit = { count: 0, retryAfterS: 30 }
   player: { deviceId: string | null; contextUri: string | null; playing: boolean; shuffle: boolean; repeat: string } = {
     deviceId: 'dev-laptop',
     contextUri: null,
@@ -203,6 +207,10 @@ export class FakeSpotify {
   private api(method: string, url: URL, body: unknown, res: ServerResponse): void {
     const path = url.pathname.slice(3)
     const q = url.searchParams
+    if (this.serverErrors.count > 0) {
+      this.serverErrors.count--
+      return this.apiError(res, this.serverErrors.status, 'Service unavailable')
+    }
     if (method === 'GET' && path === '/me') return this.json(res, 200, { id: 'listener', display_name: 'Test Listener', product: this.premium ? 'premium' : 'free' })
     if (method === 'GET' && path === '/me/player/devices') {
       return this.json(res, 200, {
@@ -224,6 +232,10 @@ export class FakeSpotify {
       return this.json(res, 200, { device: { id: d.id, name: d.name, volume_percent: d.volume }, is_playing: this.player.playing, shuffle_state: this.player.shuffle, repeat_state: this.player.repeat, context: this.player.contextUri ? { uri: this.player.contextUri } : null })
     }
     const playlist = /^\/(playlists|albums)\/([A-Za-z0-9]{22})$/.exec(path)
+    if (method === 'GET' && playlist && this.lookupRateLimit.count > 0) {
+      this.lookupRateLimit.count--
+      return this.apiError(res, 429, 'API rate limit exceeded', undefined, { 'Retry-After': String(this.lookupRateLimit.retryAfterS) })
+    }
     if (method === 'GET' && playlist) return this.json(res, 200, { name: `${playlist[1] === 'albums' ? 'Album' : 'Playlist'} ${playlist[2]?.slice(0, 4) ?? ''}` })
 
     if (method !== 'PUT' || !path.startsWith('/me/player')) return this.apiError(res, 404, 'Not found')
