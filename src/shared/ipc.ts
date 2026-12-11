@@ -8,7 +8,8 @@ import type { InvokeChannel, SendChannel, EventChannel } from './ipcChannels'
 import type { ShowProblem } from './problems'
 import type { ScriptLoadResult } from './script'
 import type { PlaylistTrack } from './playlist'
-import { MediaKindSchema, MIDI_CHANNEL_MAX, MIDI_CHANNEL_MIN, ShowSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
+import { MediaKindSchema, MIDI_CHANNEL_MAX, MIDI_CHANNEL_MIN, ShowSchema, SpotifyCueSchema, type AudioCue, type MediaKind, type MediaRef, type Show, type VideoCue } from './schema'
+import type { SpotifyConnectResult, SpotifyStatus, SpotifyTestResult } from './spotify'
 
 export * from './ipcChannels'
 
@@ -227,6 +228,22 @@ export const invokeRequestSchemas = {
   'playlist.pick': none,
   /** Lists the audio files of a playlist cue's folder. The folder is taken from the loaded show. */
   'playlist.list': z.object({ cueId: z.string().min(1).max(200) }),
+  /** This computer's Spotify connection (DESIGN.md 4.9). Tokens never leave main. */
+  'spotify.status': none,
+  /** The Client ID of the operator's own Spotify app ('' = none). A different one forgets the sign-in. */
+  'spotify.setClientId': z.object({ clientId: z.string().trim().max(64).regex(/^[A-Za-z0-9]*$/, 'A Client ID is letters and digits only') }),
+  /** Open the browser sign-in and wait for it (at most 3 minutes). */
+  'spotify.connect': none,
+  'spotify.cancelConnect': none,
+  /** Forget the sign-in on this computer. */
+  'spotify.disconnect': none,
+  /** List the account's Spotify Connect devices again. */
+  'spotify.devices': none,
+  /** Names of playlists / albums (normalised `spotify:` URIs) for the cue list; unknown ones are null. */
+  'spotify.lookup': z.object({ uris: z.array(z.string().max(200)).max(200) }),
+  /** The Inspector's "Test on device": play the cue's playlist now, without firing the cue. */
+  'spotify.test': z.object({ cue: SpotifyCueSchema }),
+  'spotify.testStop': none,
 } as const satisfies Record<InvokeChannel, z.ZodType>
 
 export interface InvokeResults {
@@ -269,6 +286,15 @@ export interface InvokeResults {
   'midi.test': MidiTestResult
   'playlist.pick': PlaylistPickResult
   'playlist.list': PlaylistListResult
+  'spotify.status': SpotifyStatus
+  'spotify.setClientId': SpotifyStatus
+  'spotify.connect': SpotifyConnectResult
+  'spotify.cancelConnect': void
+  'spotify.disconnect': SpotifyStatus
+  'spotify.devices': SpotifyStatus
+  'spotify.lookup': Record<string, string | null>
+  'spotify.test': SpotifyTestResult
+  'spotify.testStop': SpotifyTestResult
 }
 
 /** Cues of the loaded show whose media file cannot be read (missing, unreadable, or unresolvable). */
@@ -475,6 +501,8 @@ export interface EventPayloads {
   'midi.command': MidiHostCommand
   /** Main -> control: the MIDI output's state, whenever it changes. */
   'midi.status': MidiStatus
+  /** Main -> control: this computer's Spotify connection, whenever it changes. */
+  'spotify.status': SpotifyStatus
 }
 export type EventPayload<C extends EventChannel> = EventPayloads[C]
 

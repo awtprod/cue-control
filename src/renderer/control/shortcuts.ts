@@ -12,7 +12,7 @@ export const SHORTCUTS: ReadonlyArray<[string, string]> = [
   ['↑ ↓  Home End', 'Move through the cue list (Shift extends the selection)'],
   ['Enter', 'Set standby on the highlighted cue'],
   [`${mod}Enter`, 'Fire the highlighted cue and its followers'],
-  [`${mod}1  ${mod}2  ${mod}3  ${mod}4  ${mod}5`, 'Add an audio, video, light, MIDI or playlist cue'],
+  [`${mod}1  ${mod}2  ${mod}3  ${mod}4  ${mod}5  ${mod}6`, 'Add an audio, video, light, MIDI, playlist or Spotify cue'],
   [`${mod}Shift+N`, 'Add a scene'],
   [`${mod}D`, 'Duplicate the selected cues'],
   [`${mod}C  ${mod}X  ${mod}V`, 'Copy, cut, paste cues'],
@@ -134,8 +134,9 @@ export function handleShortcut(c: Controller, e: KeyboardEvent): void {
       case '3':
       case '4':
       case '5':
+      case '6':
         e.preventDefault()
-        c.addCue(k === '1' ? 'audio' : k === '2' ? 'video' : k === '3' ? 'light' : k === '4' ? 'midi' : 'playlist')
+        c.addCue(k === '1' ? 'audio' : k === '2' ? 'video' : k === '3' ? 'light' : k === '4' ? 'midi' : k === '5' ? 'playlist' : 'spotify')
         return
       case 'd':
         e.preventDefault()

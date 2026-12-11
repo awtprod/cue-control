@@ -1,5 +1,6 @@
 // Inline SVG icons. Cue types differ in shape, not only colour: a speaker, a film frame, a lamp,
-// a MIDI (5-pin DIN) socket, a stack of tracks with a note for a playlist.
+// a MIDI (5-pin DIN) socket, a stack of tracks with a note for a playlist, a note sent elsewhere
+// (Spotify).
 
 import type { CueType } from '../../../shared/schema'
 
@@ -77,12 +78,26 @@ export function SkipIcon({ size = 14 }: IconProps) {
   )
 }
 
+/**
+ * A Spotify cue: a music note with broadcast arcs, for "music played somewhere else, remotely".
+ * Deliberately not Spotify's logo.
+ */
+export function SpotifyIcon({ size = 18, className }: IconProps) {
+  return (
+    <svg {...base(size)} className={className}>
+      <path d="M10 5.5v9.2a3 3 0 1 1-1.8-2.75V4l7.3-1.6v2.4z" fill="currentColor" />
+      <path d="M16.2 10.2a4 4 0 0 1 0 5.6M18.6 7.8a7.4 7.4 0 0 1 0 10.4" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+    </svg>
+  )
+}
+
 export function TypeIcon({ type, size, className }: IconProps & { type: CueType }) {
   const cls = `type-icon ti-${type} ${className ?? ''}`
   if (type === 'audio') return <AudioIcon size={size} className={cls} />
   if (type === 'video') return <VideoIcon size={size} className={cls} />
   if (type === 'midi') return <MidiIcon size={size} className={cls} />
   if (type === 'playlist') return <PlaylistIcon size={size} className={cls} />
+  if (type === 'spotify') return <SpotifyIcon size={size} className={cls} />
   return <LightIcon size={size} className={cls} />
 }
 

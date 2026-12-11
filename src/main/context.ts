@@ -1,7 +1,7 @@
 // The context object every slice's register(ctx) receives. Slices use it instead of editing index.ts.
 
 import type { BrowserWindow, BrowserWindowConstructorOptions, WebContents } from 'electron'
-import type { EngineStatus, MediaCommand, MidiCommand } from '../shared/engine'
+import type { EngineStatus, MediaCommand, MidiCommand, SpotifyCommand } from '../shared/engine'
 import type {
   EventChannel,
   EventPayload,
@@ -92,6 +92,8 @@ export interface EngineEvents {
   onPanic(listener: () => void): () => void
   /** The engine's MIDI messages, in order (4.7). */
   onMidi(listener: (cmd: MidiCommand) => void): () => void
+  /** The engine's Spotify commands, in order (4.9). */
+  onSpotify(listener: (cmd: SpotifyCommand) => void): () => void
 }
 
 export interface MediaPaths {

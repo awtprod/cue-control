@@ -10,6 +10,7 @@ import { shallowArrayEqual } from '../state/store'
 import { useController, useScript, useSession, useStatus, useUi } from '../state/hooks'
 import { TypeIcon, UndoIcon } from './icons'
 import { MidiIndicator } from './MidiFields'
+import { SpotifyIndicator } from './SpotifyFields'
 
 const mod = window.cue.platform === 'darwin' ? '⌘' : 'Ctrl+'
 
@@ -61,6 +62,7 @@ export function FileBar() {
       </div>
       <div className="tool-actions">
         <MidiIndicator />
+        <SpotifyIndicator />
         <button type="button" aria-pressed={scriptOpen} className={scriptOpen ? 'on' : ''} onClick={() => c.scripts.toggleOpen()} data-testid="toggle-script" title="Show the script beside the cue list">
           Script
         </button>

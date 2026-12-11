@@ -5,10 +5,10 @@
 
 import { fadeInLevel, fadeOutLevel } from '../../shared/curves'
 import { HANDOFF_SAFETY_MS, lateOffsetMs } from '../../shared/mediaTiming'
-import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent, MidiCommand, TrackInfo } from '../../shared/engine'
+import type { EngineError, EngineStatus, FixtureState, InstanceState, InstanceStatus, MediaCommand, MediaEvent, MidiCommand, SpotifyCommand, TrackInfo } from '../../shared/engine'
 import { holdsNote, midiBytes, midiNoteKey, midiPortOf, midiSlot } from '../../shared/midi'
 import { own } from '../../shared/own'
-import type { Cue, Curve, MidiCue, Scene, Show, VideoCue } from '../../shared/schema'
+import type { Cue, Curve, MidiCue, Scene, Show, SpotifyCue, VideoCue } from '../../shared/schema'
 import { mixLayers, mixRaw, type MixLayer, type RawMix } from './mixer'
 import type { Engine, EngineOptions } from './types'
 
@@ -16,8 +16,9 @@ import type { Engine, EngineOptions } from './types'
 const WHOLE = '*'
 const MAX_ERRORS = 20
 /**
- * Finished MIDI instances remembered for late failure reports (a one-shot finishes before its send
- * is confirmed). Live ones are always remembered, on top of these.
+ * Finished MIDI and Spotify instances remembered for late failure reports (a one-shot finishes
+ * before its send is confirmed; a Spotify cue's pause comes after its fade-out). Live ones are
+ * always remembered, on top of these.
  */
 const MAX_RECENT_MIDI = 256
 /** Safety valve for the event loop. A real show never gets near this in one call. */
@@ -124,10 +125,18 @@ function isPlayed(cue: Readonly<Cue>): cue is Readonly<PlayedCue> {
   return isMedia(cue) || cue.type === 'playlist'
 }
 
+/** Cues something outside the engine plays and is told to fade or stop: the media players (isPlayed), Spotify. */
+function isPlayedOutside(cue: Readonly<Cue>): boolean {
+  return isPlayed(cue) || cue.type === 'spotify'
+}
+
 /** The media replacement slot (4.5): audio files and playlists share the audio slot; video has its own. */
 function mediaSlot(cue: Readonly<Cue>): 'audio' | 'video' | null {
   return cue.type === 'audio' || cue.type === 'playlist' ? 'audio' : cue.type === 'video' ? 'video' : null
 }
+
+/** Cues whose problems are reported from outside after the fact (midiProblem, spotifyProblem). */
+type ReportedType = 'midi' | 'spotify'
 
 /**
  * Live time from start to end of the fade-out, or null when the cue has no natural end (4.3).
@@ -135,7 +144,8 @@ function mediaSlot(cue: Readonly<Cue>): 'audio' | 'video' | null {
  */
 export function naturalLiveMs(cue: Readonly<Cue>, reportedDurationMs: number | null = null): number | null {
   if (cue.timing.durationMs !== null) return cue.timing.durationMs
-  if (cue.type === 'light') return null
+  // Spotify plays its playlist (on repeat) until something ends the cue (4.9).
+  if (cue.type === 'light' || cue.type === 'spotify') return null
   // A MIDI cue that holds a note lives until something ends it; any other MIDI cue is one message.
   if (cue.type === 'midi') return holdsNote(cue) ? null : 0
   // A playlist loops until released, or (not looping) ends with its last track: the player's `ended`.
@@ -221,6 +231,7 @@ class CueEngine implements Engine {
   private changedFlag = false
   private outbox: MediaCommand[] = []
   private midiOutbox: MidiCommand[] = []
+  private spotifyOutbox: SpotifyCommand[] = []
   private panicPending = false
   private flushing = false
   /**
@@ -240,8 +251,13 @@ class CueEngine implements Engine {
   private readonly replaceableMidi: Index<string> = new Map()
   /** Held MIDI notes by (port, channel, note): the note's off goes out when the last of them ends. */
   private readonly heldNotes: Index<string> = new Map()
-  /** MIDI instances that have started, newest last, so a failure reported after they finished still names its cue. */
-  private readonly recentMidi = new Map<string, Pick<EngineError, 'cueId' | 'sceneId' | 'name'>>()
+  /** Started Spotify instances (4.9): a starting one takes all of them over. */
+  private readonly liveSpotify = new Set<Instance>()
+  /**
+   * MIDI and Spotify instances that have started, newest last, so a failure reported after they
+   * finished still names its cue.
+   */
+  private readonly recentMidi = new Map<string, Pick<EngineError, 'cueId' | 'sceneId' | 'name'> & { type: ReportedType }>()
   /** Set while runUntil is working through what is due. */
   private queue: DueQueue | null = null
 
@@ -359,6 +375,9 @@ class CueEngine implements Engine {
 
   stopAll(): void {
     this.command((t) => {
+      // No Spotify cue is live, yet music may still play (a pause that failed): the controller
+      // pauses what it still tracks, and does nothing when nothing is (4.9). Live ones fade below.
+      if (this.liveSpotify.size === 0) this.spotifyOutbox.push({ kind: 'stop-all' })
       const ms = this.show.settings.panicFadeMs
       const all = this.snapshot()
       for (const a of all) a.suppressFollowers = true
@@ -404,7 +423,9 @@ class CueEngine implements Engine {
       for (const a of this.snapshot()) this.releaseNote(a)
       this.instances.clear()
       for (const index of [this.byCue, this.sceneChange, this.cueStart, this.replacedMedia.audio, this.replacedMedia.video, this.owners, this.replaceable, this.replaceableMidi, this.heldNotes]) index.clear()
+      this.liveSpotify.clear()
       this.outbox.push({ kind: 'stop-all' })
+      this.spotifyOutbox.push({ kind: 'stop-all' })
       this.panicPending = true
       this.changed()
     })
@@ -459,7 +480,7 @@ class CueEngine implements Engine {
     this.command((t) => {
       const a = this.instances.get(e.instanceId)
       if (!a) return // stale: the instance already finished
-      if (a.cue.type === 'midi') return // no player ever plays a MIDI cue
+      if (a.cue.type === 'midi' || a.cue.type === 'spotify') return // no player window ever plays these
       switch (e.kind) {
         case 'started':
           if (endsWithItsPicture(a.cue)) this.scheduleFromFirstFrame(a, t, e.durationMs, e.positionMs ?? null)
@@ -503,10 +524,18 @@ class CueEngine implements Engine {
   }
 
   midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void {
+    this.reportedProblem('midi', instanceId, message, severity)
+  }
+
+  spotifyProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void {
+    this.reportedProblem('spotify', instanceId, message, severity)
+  }
+
+  private reportedProblem(type: ReportedType, instanceId: string, message: string, severity: 'error' | 'warning'): void {
     this.command((t) => {
       const a = this.instances.get(instanceId)
       if (a !== undefined) {
-        if (a.cue.type !== 'midi') return
+        if (a.cue.type !== type) return
         if (severity === 'error') this.fail(a, message, t)
         else {
           this.report(a, message, t, true)
@@ -515,8 +544,9 @@ class CueEngine implements Engine {
         }
         return
       }
-      const info = this.recentMidi.get(instanceId)
-      if (info === undefined || this.errors.some((e) => e.instanceId === instanceId && e.message === message)) return
+      const recent = this.recentMidi.get(instanceId)
+      if (recent === undefined || recent.type !== type || this.errors.some((e) => e.instanceId === instanceId && e.message === message)) return
+      const info = { cueId: recent.cueId, sceneId: recent.sceneId, name: recent.name }
       this.errors.push({ instanceId, ...info, message, atMs: t, ...(severity === 'warning' ? { warning: true } : {}) })
       if (this.errors.length > MAX_ERRORS) this.errors = this.errors.slice(-MAX_ERRORS)
       this.log('warn', `cue "${info.name}" (${info.cueId}): ${message}`)
@@ -550,13 +580,16 @@ class CueEngine implements Engine {
     this.flushing = true
     try {
       for (let guard = 0; guard < 1_000; guard++) {
-        if (this.outbox.length === 0 && this.midiOutbox.length === 0 && !this.changedFlag && !this.panicPending) break
+        if (this.outbox.length === 0 && this.midiOutbox.length === 0 && this.spotifyOutbox.length === 0 && !this.changedFlag && !this.panicPending) break
         const cmds = this.outbox
         this.outbox = []
         for (const cmd of cmds) this.safeCall('onMediaCommand', () => this.opts.onMediaCommand?.(cmd))
         const midi = this.midiOutbox
         this.midiOutbox = []
         for (const cmd of midi) this.safeCall('onMidiCommand', () => this.opts.onMidiCommand?.(cmd))
+        const spotify = this.spotifyOutbox
+        this.spotifyOutbox = []
+        for (const cmd of spotify) this.safeCall('onSpotifyCommand', () => this.opts.onSpotifyCommand?.(cmd))
         if (this.panicPending) {
           this.panicPending = false
           this.safeCall('onPanic', () => this.opts.onPanic?.())
@@ -708,7 +741,8 @@ class CueEngine implements Engine {
       for (const a of [...(this.byCue.get(cue.id) ?? [])]) {
         if (!this.instances.has(a.id)) continue
         a.suppressFollowers = true
-        if (a.cue.type !== 'light' || a.startAt === null) this.done(a, t, { sendStop: true })
+        // A started Spotify cue plays on until the new instance starts and takes it over (no pause gap).
+        if ((a.cue.type !== 'light' && a.cue.type !== 'spotify') || a.startAt === null) this.done(a, t, { sendStop: true })
       }
       const next: Cue | undefined = scene && index >= 0 ? scene.cues[index + 1] : undefined
       const follower: Cue | null = next !== undefined && next.start.trigger !== 'go' ? next : null
@@ -910,6 +944,10 @@ class CueEngine implements Engine {
       this.startMidi(i, cue, t)
       return
     }
+    if (cue.type === 'spotify') {
+      this.startSpotify(i, cue, t)
+      return
+    }
     if (isMedia(cue) && cue.media === null) {
       this.fail(i, 'No media file', t)
       return
@@ -977,15 +1015,8 @@ class CueEngine implements Engine {
       return
     }
     i.midiPort = port
-    this.recentMidi.set(i.id, { cueId: cue.id, sceneId: i.sceneId, name: cue.name })
     // The oldest finished one goes; a cue still live keeps its entry however long it is held.
-    if (this.recentMidi.size > MAX_RECENT_MIDI) {
-      for (const id of this.recentMidi.keys()) {
-        if (this.instances.has(id)) continue
-        this.recentMidi.delete(id)
-        break
-      }
-    }
+    this.remember(i, 'midi')
     this.plan(i, naturalLiveMs(cue), true)
     this.changed()
     this.applyStartReleases(i, t)
@@ -999,6 +1030,45 @@ class CueEngine implements Engine {
     if (cue.release.on === 'replaced') indexAdd(this.replaceableMidi, midiSlot(port, cue.message.channel), i)
     this.reachFull(i, t)
     if (i.endAt !== null && i.endAt <= t) this.done(i, t, { sendStop: true })
+  }
+
+  /**
+   * A Spotify cue starts (4.9): its start releases apply, then it takes over every other started
+   * Spotify cue (one account plays one thing; whatever their release rule, including one fading
+   * out), which ends at once without being paused, and the controller is told to start it. Its
+   * level follows the usual envelope; the controller steps Spotify's volume along it.
+   */
+  private startSpotify(i: Instance, cue: Readonly<SpotifyCue>, t: number): void {
+    this.remember(i, 'spotify')
+    this.plan(i, naturalLiveMs(cue), true)
+    this.changed()
+    this.applyStartReleases(i, t)
+    if (!this.instances.has(i.id)) return
+    const takesOver: string[] = []
+    for (const a of [...this.liveSpotify]) {
+      if (a === i || !this.instances.has(a.id)) continue
+      takesOver.push(a.id)
+      a.exitSent = true // the new cue's start switches what plays: no pause for the old one
+      this.done(a, t, { sendStop: false })
+    }
+    if (!this.instances.has(i.id)) return // a follower of a taken-over cue restarted this one
+    this.liveSpotify.add(i)
+    this.spotifyOutbox.push({ kind: 'start', instanceId: i.id, cue, fadeInMs: i.fadeInMs, fadeInCurve: cue.timing.fadeInCurve, takesOver })
+    i.playSent = true
+    if (i.fadeInMs <= 0) this.reachFull(i, t)
+    if (i.endAt !== null && i.endAt <= t) this.done(i, t, { sendStop: true })
+  }
+
+  /** Keep the instance's cue for problems reported after it finished (the oldest finished one goes). */
+  private remember(i: Instance, type: ReportedType): void {
+    this.recentMidi.set(i.id, { cueId: i.cue.id, sceneId: i.sceneId, name: i.cue.name, type })
+    if (this.recentMidi.size > MAX_RECENT_MIDI) {
+      for (const id of this.recentMidi.keys()) {
+        if (this.instances.has(id)) continue
+        this.recentMidi.delete(id)
+        break
+      }
+    }
   }
 
   /** The instance's held note, if any, is no longer held by it: the off goes out when nobody else holds that note. */
@@ -1109,7 +1179,7 @@ class CueEngine implements Engine {
     const r = a.cue.release
     if (r.on === 'scene-change') indexDrop(this.sceneChange, a.sceneId, a)
     else if (r.on === 'cue-start') indexDrop(this.cueStart, r.cueId, a)
-    else if (r.on !== 'replaced') return
+    else if (r.on !== 'replaced' || a.cue.type === 'spotify') return // a Spotify cue is only ever taken over (startSpotify)
     else if (a.cue.type === 'midi') {
       if (a.midiPort !== null) indexDrop(this.replaceableMidi, midiSlot(a.midiPort, a.cue.message.channel), a)
     } else if (a.cue.type !== 'light') {
@@ -1270,7 +1340,7 @@ class CueEngine implements Engine {
       touched = true
     }
     if (!touched) return
-    if (isPlayed(a.cue)) {
+    if (isPlayedOutside(a.cue)) {
       if (ms <= 0) {
         this.done(a, t, { sendStop: true })
         return
@@ -1292,7 +1362,8 @@ class CueEngine implements Engine {
 
   private sendFadeOut(a: Instance, ms: number, curve: Curve, force: boolean): void {
     if (!a.playSent || (a.exitSent && !force)) return
-    this.outbox.push({ kind: 'fade-out', instanceId: a.id, fadeOutMs: ms, curve })
+    if (a.cue.type === 'spotify') this.spotifyOutbox.push({ kind: 'fade-out', instanceId: a.id, fadeOutMs: ms, curve })
+    else this.outbox.push({ kind: 'fade-out', instanceId: a.id, fadeOutMs: ms, curve })
     a.exitSent = true
   }
 
@@ -1375,8 +1446,10 @@ class CueEngine implements Engine {
     this.unindexRelease(a)
     for (const f of a.owned) indexDrop(this.owners, f, a)
     this.releaseNote(a)
+    this.liveSpotify.delete(a)
     if (opts.sendStop && a.playSent && !a.exitSent) {
-      this.outbox.push({ kind: 'stop', instanceId: a.id })
+      if (a.cue.type === 'spotify') this.spotifyOutbox.push({ kind: 'stop', instanceId: a.id })
+      else this.outbox.push({ kind: 'stop', instanceId: a.id })
       a.exitSent = true
     }
     this.releaseHoldersUnder(a, null, t)

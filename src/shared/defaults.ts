@@ -4,6 +4,8 @@
 // midi: release replaced, fades 0/0 (MIDI has no fades), a note on channel 1 (note 0 on channel 1
 // is avoided: some lighting software reads it as "toggle many buttons"), off at end, show's output.
 // playlist: release next-go, fade in 0, fade out 3000 ms s-curve, shuffle, loop, 3 s crossfade.
+// spotify: release next-go, fade in 0, fade out 5000 linear, duration null, the active device,
+// volume 70, from the beginning, no shuffle.
 
 import { newId } from './ids'
 import {
@@ -17,6 +19,7 @@ import {
   type Scene,
   type Show,
   type ShowSettings,
+  type SpotifyCue,
   type VideoCue,
   type VideoOutput,
 } from './schema'
@@ -190,5 +193,27 @@ export function createPlaylistCue(overrides: Partial<Omit<PlaylistCue, 'type'>> 
     outputDeviceId: null,
     ...overrides,
     type: 'playlist',
+  }
+}
+
+export function createSpotifyCue(overrides: Partial<Omit<SpotifyCue, 'type'>> = {}): SpotifyCue {
+  return {
+    id: newId(),
+    number: '',
+    name: 'Spotify cue',
+    notes: '',
+    color: null,
+    enabled: true,
+    start: { trigger: 'go' },
+    timing: timing({ fadeOutMs: 5_000 }),
+    release: { on: 'next-go' },
+    script: null,
+    playlist: '',
+    deviceName: null,
+    shuffle: false,
+    volumePercent: 70,
+    startFrom: 'beginning',
+    ...overrides,
+    type: 'spotify',
   }
 }

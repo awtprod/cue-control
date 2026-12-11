@@ -25,6 +25,7 @@ import { useController, useSession, useUi } from '../state/hooks'
 import type { SetupTab } from '../state/ui'
 import { BleFixtureSlot } from '../slots'
 import { MidiOutputSetting } from './MidiFields'
+import { SpotifySetup } from './SpotifyFields'
 import { Dialog } from './Dialog'
 import { DraftInput, NumberField, Select, TimeField, Toggle } from './fields'
 import { AudioDeviceSelect } from './MediaFields'
@@ -35,6 +36,7 @@ const TABS: Array<{ id: SetupTab; label: string }> = [
   { id: 'profiles', label: 'Fixture profiles' },
   { id: 'video', label: 'Video outputs' },
   { id: 'show', label: 'Show settings' },
+  { id: 'spotify', label: 'Spotify' },
 ]
 
 /** A failed invoke in plain words: Electron's "Error invoking remote method" wrapper removed, then the shared helper. */
@@ -699,6 +701,7 @@ export function SetupDialog() {
           {tab === 'profiles' && <ProfilesTab />}
           {tab === 'video' && <VideoTab />}
           {tab === 'show' && <ShowTab />}
+          {tab === 'spotify' && <SpotifySetup />}
         </div>
       </div>
     </Dialog>

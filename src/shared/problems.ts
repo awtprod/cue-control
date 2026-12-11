@@ -3,6 +3,7 @@
 import { findProfile } from './fixtures'
 import { midiPortOf } from './midi'
 import { DMX_UNIVERSE_SIZE, type Show } from './schema'
+import { parseSpotifyLink } from './spotify'
 
 export type ProblemSeverity = 'error' | 'warning'
 
@@ -29,6 +30,11 @@ export interface ProblemContext {
    * copy of the problems, a listing not back yet) is only checked for a missing folder choice.
    */
   playlists?: Readonly<Record<string, { tracks: number } | { error: string }>> | null
+  /**
+   * This computer's Spotify connection (app-level, not in the show), or null when not known (main's
+   * copy of the problems). With null, only the cues' own fields are checked.
+   */
+  spotify?: { clientId: boolean; connected: boolean } | null
 }
 
 export function findProblems(show: Show, context: ProblemContext = {}): ShowProblem[] {
@@ -38,6 +44,7 @@ export function findProblems(show: Show, context: ProblemContext = {}): ShowProb
   const dmxOutputIds = new Set(show.lighting.outputs.map((o) => o.id))
   const fixtureIds = new Set(show.lighting.fixtures.map((f) => f.id))
   const midiOutputs = context.midiOutputs == null ? null : new Set(context.midiOutputs)
+  const spotify = context.spotify ?? null
 
   for (const scene of show.scenes) {
     for (const cue of scene.cues) {
@@ -83,6 +90,12 @@ export function findProblems(show: Show, context: ProblemContext = {}): ShowProb
           else if (midiOutputs !== null && !midiOutputs.has(port)) add('warning', `MIDI output "${port}" is not connected.`)
           break
         }
+        case 'spotify':
+          if (cue.playlist === '') add('error', 'No playlist: paste a Spotify playlist or album link.')
+          else if (parseSpotifyLink(cue.playlist) === null) add('error', 'This is not a Spotify playlist or album link (copy it with Share > Copy link).')
+          if (spotify !== null && !spotify.clientId) add('error', 'Spotify is not set up on this computer: add your Client ID in Setup > Spotify.')
+          else if (spotify !== null && !spotify.connected) add('error', 'Spotify is not connected on this computer: Connect in Setup > Spotify.')
+          break
       }
     }
   }

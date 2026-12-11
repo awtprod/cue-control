@@ -4,8 +4,10 @@
 import type { EngineStatus } from '../../../shared/engine'
 import { invokeErrorMessage as message } from './invokeError'
 import type { CueApi, EventPayloads, MenuCommand, MidiStatus, MidiTestResult, ReprobeResult, ShowState } from '../../../shared/ipc'
+import type { ProblemContext } from '../../../shared/problems'
+import { parseSpotifyLink, type SpotifyConnectResult, type SpotifyStatus, type SpotifyTestResult } from '../../../shared/spotify'
 import { isTyping } from '../shortcuts'
-import { cuePath, isMediaCue, type Cue, type CueType, type MediaKind, type MediaRef, type MidiCue, type Scene, type ScriptAnchor, type Show } from '../../../shared/schema'
+import { cuePath, isMediaCue, type Cue, type CueType, type MediaKind, type MediaRef, type MidiCue, type Scene, type ScriptAnchor, type Show, type SpotifyCue } from '../../../shared/schema'
 import { copyCues, pasteCues, readClipboard } from '../model/clipboard'
 import { cueLabel } from '../model/describe'
 import { basename, formatMs } from '../model/format'
@@ -30,6 +32,12 @@ export class Controller {
   readonly status: Store<StatusState> = createStatusStore()
   /** The MIDI output as main last reported it; null until the first report. */
   readonly midi: Store<MidiStatus | null> = createStore<MidiStatus | null>(null)
+  /** This computer's Spotify connection as main last reported it; null until the first report. */
+  readonly spotify: Store<SpotifyStatus | null> = createStore<SpotifyStatus | null>(null)
+  /** Playlist and album names by `spotify:` URI, as far as main could look them up (null: unknown). */
+  readonly spotifyNames: Store<Readonly<Record<string, string | null>>> = createStore<Readonly<Record<string, string | null>>>({})
+  private problemContext: ProblemContext = {}
+  private spotifyLookup: Promise<void> | null = null
   private toastSeq = 0
   private clipboard: { text: string; filePath: string | null } | null = null
   private lastPlayheadScene: string | null = null
@@ -72,6 +80,7 @@ export class Controller {
       this.api.on('engine.status', (s) => this.onStatus(s)),
       this.api.on('menu.command', ({ command }) => this.runMenu(command)),
       this.api.on('midi.status', (s) => this.onMidiStatus(s)),
+      this.api.on('spotify.status', (s) => this.onSpotifyStatus(s)),
       this.reportPending(),
       this.scripts.connect(),
     ]
@@ -82,6 +91,13 @@ export class Controller {
         if (s !== undefined) this.onMidiStatus(s)
       },
       (err: unknown) => this.error(`Could not read the MIDI output's state: ${message(err)}`),
+    )
+    this.api.invoke('spotify.status').then(
+      (s) => {
+        // A main without the Spotify slice (older test doubles) answers nothing.
+        if (s !== undefined) this.onSpotifyStatus(s)
+      },
+      (err: unknown) => this.error(`Could not read the Spotify connection: ${message(err)}`),
     )
     this.api.invoke('transport.status').then(
       (s) => this.onStatus(s),
@@ -248,6 +264,7 @@ export class Controller {
 
   private afterReset(): void {
     void this.checkMedia()
+    void this.lookupSpotifyNames()
     // Another show (or the same file opened again): read its script afresh.
     void this.scripts.load()
     const show = this.session.show
@@ -259,7 +276,96 @@ export class Controller {
   private onMidiStatus(status: MidiStatus): void {
     this.midi.set(status)
     // "Not connected" problems are only known while the MIDI host is up and has reported its ports.
-    this.session.setProblemContext({ midiOutputs: status.host === 'ready' ? status.outputs : null })
+    this.problemContext = { ...this.problemContext, midiOutputs: status.host === 'ready' ? status.outputs : null }
+    this.session.setProblemContext(this.problemContext)
+  }
+
+  private onSpotifyStatus(status: SpotifyStatus): void {
+    const was = this.spotify.get()?.state
+    this.spotify.set(status)
+    this.problemContext = { ...this.problemContext, spotify: { clientId: status.clientId !== null, connected: status.state === 'connected' } }
+    this.session.setProblemContext(this.problemContext)
+    if (status.state === 'connected' && was !== 'connected') void this.lookupSpotifyNames()
+  }
+
+  /** Ask main for the names of the show's playlists and albums it does not know yet (for the cue list). */
+  async lookupSpotifyNames(): Promise<void> {
+    if (this.spotify.get()?.state !== 'connected') return
+    if (this.spotifyLookup !== null) return this.spotifyLookup
+    const known = this.spotifyNames.get()
+    const uris = new Set<string>()
+    for (const s of this.session.show.scenes) {
+      for (const q of s.cues) {
+        if (q.type !== 'spotify') continue
+        const link = parseSpotifyLink(q.playlist)
+        if (link !== null && !Object.hasOwn(known, link.uri)) uris.add(link.uri)
+      }
+    }
+    if (uris.size === 0) return
+    const run = this.api
+      .invoke('spotify.lookup', { uris: [...uris].slice(0, 200) })
+      .then((names) => this.spotifyNames.set((n) => ({ ...n, ...names })))
+      .catch((err: unknown) => this.error(`Could not look up Spotify playlist names: ${message(err)}`))
+      .finally(() => (this.spotifyLookup = null))
+    this.spotifyLookup = run
+    return run
+  }
+
+  async setSpotifyClientId(clientId: string): Promise<void> {
+    try {
+      this.onSpotifyStatus(await this.api.invoke('spotify.setClientId', { clientId }))
+    } catch (err) {
+      this.error(`Could not save the Spotify Client ID: ${message(err)}`)
+    }
+  }
+
+  /** Setup's Connect: the browser sign-in (main opens it and waits, at most 3 minutes). */
+  async connectSpotify(): Promise<SpotifyConnectResult | null> {
+    try {
+      const r = await this.api.invoke('spotify.connect')
+      this.onSpotifyStatus(r.status)
+      return r
+    } catch (err) {
+      this.error(`Could not connect to Spotify: ${message(err)}`)
+      return null
+    }
+  }
+
+  cancelSpotifyConnect(): void {
+    void this.api.invoke('spotify.cancelConnect').catch(() => undefined)
+  }
+
+  async disconnectSpotify(): Promise<void> {
+    try {
+      this.onSpotifyStatus(await this.api.invoke('spotify.disconnect'))
+    } catch (err) {
+      this.error(`Could not disconnect Spotify: ${message(err)}`)
+    }
+  }
+
+  async refreshSpotifyDevices(): Promise<void> {
+    try {
+      this.onSpotifyStatus(await this.api.invoke('spotify.devices'))
+    } catch (err) {
+      this.error(`Could not list Spotify devices: ${message(err)}`)
+    }
+  }
+
+  /** The Inspector's "Test on device": play the cue's playlist now without firing it. */
+  async testSpotify(cue: SpotifyCue): Promise<SpotifyTestResult> {
+    try {
+      return await this.api.invoke('spotify.test', { cue })
+    } catch (err) {
+      return { ok: false, error: message(err) }
+    }
+  }
+
+  async stopSpotifyTest(): Promise<SpotifyTestResult> {
+    try {
+      return await this.api.invoke('spotify.testStop')
+    } catch (err) {
+      return { ok: false, error: message(err) }
+    }
   }
 
   /** Setup's "Refresh": ask the system for its MIDI ports again. */
@@ -767,7 +873,7 @@ export class Controller {
     const lastSelected = this.selectedIds().at(-1)
     const afterCueId = scene.cues.some((cue) => cue.id === lastSelected) ? lastSelected : undefined
     const target = { sceneId: scene.id, afterCueId }
-    if (type === 'light' || type === 'midi') {
+    if (type === 'light' || type === 'midi' || type === 'spotify') {
       this.insertCue(type, null, target, at)
       return
     }

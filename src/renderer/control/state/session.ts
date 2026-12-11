@@ -354,8 +354,8 @@ export class ShowSession {
     this.needsReapply = false
     this.acked = state.show
     this.problemsFor = state.show
-    // Main's copy knows nothing of the MIDI ports connected here: check again when we do.
-    this.problems = this.problemContext.midiOutputs != null ? findProblems(state.show, this.problemContext) : state.problems
+    // Main's copy knows nothing of the MIDI ports connected here, nor of this computer's Spotify sign-in: check again when we do.
+    this.problems = this.problemContext.midiOutputs != null || this.problemContext.spotify != null ? findProblems(state.show, this.problemContext) : state.problems
     this.store.set(this.derive(createHistory(state.show), { filePath: state.filePath, mainDirty: state.dirty, syncError: null }))
   }
 

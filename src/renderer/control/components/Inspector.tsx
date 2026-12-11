@@ -21,6 +21,7 @@ import { LookEditor } from './LookEditor'
 import { AudioFields, VideoFields } from './MediaFields'
 import { MidiFields } from './MidiFields'
 import { PlaylistFields } from './PlaylistFields'
+import { SpotifyFields } from './SpotifyFields'
 import { SCENE_COLORS } from './SceneSidebar'
 
 function ColorSwatches({ value, onChange, label }: { value: string | null; onChange: (v: string | null) => void; label: string }) {
@@ -82,6 +83,8 @@ function LengthControl({ cue, onTiming }: { cue: Cue; onTiming: (p: Partial<CueT
           ? cue.loop
             ? 'Loops the folder until ended'
             : 'Until the last track ends'
+          : cue.type === 'spotify'
+            ? 'Until it is ended (the playlist repeats)'
         : cue.media === null
         ? 'Length of the file'
         : natural === null
@@ -211,6 +214,7 @@ function CueInspector({ cue, scene, index }: { cue: Cue; scene: Scene; index: nu
       {cue.type === 'light' && <LookEditor cue={cue} />}
       {cue.type === 'midi' && <MidiFields cue={cue} />}
       {cue.type === 'playlist' && <PlaylistFields cue={cue} />}
+      {cue.type === 'spotify' && <SpotifyFields cue={cue} />}
 
       <ScriptSection cue={cue} />
 

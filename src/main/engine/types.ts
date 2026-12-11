@@ -1,7 +1,7 @@
-import type { EngineStatus, FixtureState, MediaCommand, MediaEvent, MidiCommand } from '../../shared/engine'
+import type { EngineStatus, FixtureState, MediaCommand, MediaEvent, MidiCommand, SpotifyCommand } from '../../shared/engine'
 import type { Cue, Show } from '../../shared/schema'
 
-export type { EngineStatus, FixtureState, MediaCommand, MediaEvent, MidiCommand }
+export type { EngineStatus, FixtureState, MediaCommand, MediaEvent, MidiCommand, SpotifyCommand }
 
 /** DESIGN.md section 5. */
 export interface Engine {
@@ -39,6 +39,12 @@ export interface Engine {
    * 'warning' is reported without stopping anything. Unknown instances are ignored.
    */
   midiProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void
+  /**
+   * A Spotify cue instance's playback did not go as cued (4.9), reported by the Spotify controller.
+   * Same rules as midiProblem: 'error' on a live instance fails it (finished at once, its followers
+   * chain); on one that has finished it is reported in `errors`; 'warning' only reports.
+   */
+  spotifyProblem(instanceId: string, message: string, severity: 'error' | 'warning'): void
   /** Frozen copies of the cues of every live instance (for the media protocol allowlist). */
   activeCues(): readonly Cue[]
 }
@@ -55,6 +61,8 @@ export interface EngineOptions {
    * Note-offs of everything still held go out on stop, stopAll, panic and replacement.
    */
   onMidiCommand?: (cmd: MidiCommand) => void
+  /** Spotify commands (4.9), delivered after the engine state is settled, in order. */
+  onSpotifyCommand?: (cmd: SpotifyCommand) => void
   /** Called once after any call that changed instances, states, playhead, master or blackout. */
   onChange?: () => void
   /** Called after panic(), so the lighting loop can send a blackout frame at once. */

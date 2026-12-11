@@ -1,7 +1,7 @@
 // Pure, immutable edits of a show. Every function returns a new show (or the same object when
 // nothing changed) and never mutates its input. New cues and scenes come from shared/defaults.
 
-import { createAudioCue, createLightCue, createMidiCue, createPlaylistCue, createScene, createVideoCue, createVideoOutput } from '../../../shared/defaults'
+import { createAudioCue, createLightCue, createMidiCue, createPlaylistCue, createScene, createSpotifyCue, createVideoCue, createVideoOutput } from '../../../shared/defaults'
 import { newId } from '../../../shared/ids'
 import { cuePath, isMediaCue, withCuePath, type Cue, type CueRelease, type CueTiming, type CueTrigger, type CueType, type MediaRef, type Scene, type Show } from '../../../shared/schema'
 
@@ -217,6 +217,8 @@ export function makeCue(show: Show, type: CueType): Cue {
       return createMidiCue()
     case 'playlist':
       return createPlaylistCue()
+    case 'spotify':
+      return createSpotifyCue()
   }
 }
 
